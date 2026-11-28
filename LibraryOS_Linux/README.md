@@ -103,7 +103,7 @@ build/keyboard-tests
 bash -n build.sh
 ```
 
-packager 測試會檢查 FAT16 BPB、FAT 鏈結、目錄中的 `BOOTX64.EFI` 8.3 名稱、ISO9660 描述項、路徑表、目錄與 El Torito UEFI catalog。shell 測試會檢查 Enter、CRLF、Backspace、Ctrl-C、輸入溢位與命令列解析；keyboard 測試會檢查字母、Shift、Caps Lock、Ctrl-C、標點與 extended scancode。
+packager 測試會檢查 FAT16 BPB、FAT 鏈結、目錄中的 `BOOTX64.EFI` 8.3 名稱、ISO9660 描述項、路徑表、目錄與 El Torito UEFI catalog。shell 測試會檢查 Enter、CRLF、Backspace、Ctrl-C、輸入溢位、命令列解析、`uname` 選項、虛擬路徑與 `free` 單位；keyboard 測試會檢查字母、Shift、Caps Lock、Ctrl-C、標點與 extended scancode。
 
 ## 專案內可攜 QEMU 與 OVMF
 
@@ -167,8 +167,16 @@ LibraryOS: process exited with status 0
 
 - `help`：顯示命令清單。
 - `echo [text]`：印出後續文字。
-- `uname`：顯示 `LibraryOS`。
+- `uname [-a|-s|-r|-m]`：顯示系統名稱、版本、架構或完整資訊。
+- `pwd`：顯示虛擬根目錄 `/`。
+- `whoami`：顯示目前核心 shell 身分 `root`。
+- `ls [path]`：列出內建虛擬檔案；預設列出 `/`，也支援 `/etc`。
+- `cat <path>`：讀取 `/etc/os-release`；`/init` 會辨識為二進位檔。
+- `free [-b|-k|-m]`：以 bytes、KiB 或 MiB 顯示實體記憶體總量、已用量與可用量。
+- `clear`：清除 GOP 文字主控台，並向 serial terminal 送出 ANSI clear sequence。
 - `exit`：停止 CPU；需手動關閉 QEMU 視窗。
+
+這些是核心內建命令，不是額外啟動的使用者程式；`ls` 與 `cat` 操作的是現有迷你 VFS 的虛擬項目，不表示已有完整磁碟檔案系統。
 
 輸入支援 ASCII 字元、Enter（CR / LF）、Backspace 或 Delete，以及 Ctrl-C 取消目前輸入列。shell 會回顯輸入並在 Enter 後解析命令；它直接輪詢 PS/2 與 COM1，不依賴中斷，也不是使用者程序或 `read` syscall 的 tty 實作。
 
@@ -190,7 +198,7 @@ qemu-system-x86_64 \
 
 - 只支援靜態 `ET_EXEC`；不支援動態 linker、靜態 PIE / `ET_DYN`、glibc 完整啟動。
 - ELF 載入器會拒絕頁階重疊的 `PT_LOAD`，以及與固定初始堆疊重疊的載入段。
-- 迷你 VFS 只有 `/init` 與 `/etc/os-release`，沒有真正的磁碟檔案系統、pipe 或程序建立；`read` stdin 仍回傳 EOF，shell 的 PS/2 / COM1 輸入是獨立路徑。
+- 迷你 VFS 只有 `/init` 與 `/etc/os-release`，沒有真正的磁碟檔案系統、pipe 或程序建立；shell 的 `ls` / `cat` 只存取這些內建項目，`read` stdin 仍回傳 EOF，PS/2 / COM1 輸入是獨立路徑。
 - `mmap` 只有匿名私有映射；沒有 `munmap`、檔案映射、`MAP_FIXED` 或共享記憶體。
 - 單 CPU、單程序、無排程、無訊號、無網路、無中斷驅動；離開 UEFI 後保持中斷關閉，shell 以輪詢方式讀取 PS/2 與 COM1。
 - 鍵盤支援 i8042 / PS/2 scancode set 1 與 USB legacy emulation 的基本按鍵；尚無完整 USB 驅動、IRQ 鍵盤處理或方向鍵編輯。

@@ -87,6 +87,15 @@ pub fn write(bytes: &[u8]) {
     }
 }
 
+pub fn clear() {
+    serial_write(b"\x1b[2J\x1b[H");
+    unsafe {
+        if let Some(console) = (&mut *&raw mut ACTIVE_CONSOLE).as_mut() {
+            console.clear();
+        }
+    }
+}
+
 pub fn write_number(mut value: u64) {
     let mut buffer = [0u8; 20];
     let mut index = buffer.len();

@@ -22,12 +22,14 @@ pub const NO_EXECUTE: u64 = 1 << 63;
 pub struct PhysicalAllocator {
     bitmap: [u64; BITMAP_WORDS],
     free_pages: usize,
+    total_pages: usize,
     hint: usize,
 }
 
 pub static mut PHYSICAL_ALLOCATOR: PhysicalAllocator = PhysicalAllocator {
     bitmap: [0; BITMAP_WORDS],
     free_pages: 0,
+    total_pages: 0,
     hint: 0,
 };
 
@@ -63,11 +65,13 @@ impl PhysicalAllocator {
     }
 
     fn free_range(&mut self, start_frame: usize, end_frame: usize) {
+        let count = end_frame - start_frame;
+        self.total_pages += count;
+        self.free_pages += count;
         for frame in start_frame..end_frame {
             let word = frame / 64;
             let bit = frame % 64;
             self.bitmap[word] |= 1u64 << bit;
-            self.free_pages += 1;
         }
         if self.hint < start_frame {
             self.hint = start_frame;
@@ -139,6 +143,10 @@ impl PhysicalAllocator {
     pub fn free_bytes(&self) -> usize {
         self.free_pages * PAGE_SIZE
     }
+
+    pub fn total_bytes(&self) -> usize {
+        self.total_pages * PAGE_SIZE
+    }
 }
 
 pub unsafe fn init_physical(map: *const u8, map_size: usize, descriptor_size: usize) {
@@ -159,6 +167,10 @@ pub fn free_frame(address: u64) {
 
 pub fn free_bytes() -> usize {
     unsafe { (&*&raw const PHYSICAL_ALLOCATOR).free_bytes() }
+}
+
+pub fn total_bytes() -> usize {
+    unsafe { (&*&raw const PHYSICAL_ALLOCATOR).total_bytes() }
 }
 
 pub struct PageTables {

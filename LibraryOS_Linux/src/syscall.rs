@@ -25,7 +25,7 @@ const MAP_ANONYMOUS: u64 = 0x20;
 const MMAP_BASE: u64 = 0x0000_7000_0000_0000;
 const MAX_MMAP_LENGTH: u64 = 1024 * 1024 * 1024;
 
-const OS_RELEASE: &[u8] =
+pub(crate) const OS_RELEASE: &[u8] =
     b"NAME=\"LibraryOS\"\nPRETTY_NAME=\"LibraryOS 0.1\"\nID=libraryos\nVERSION_ID=0.1\n";
 
 #[repr(C)]

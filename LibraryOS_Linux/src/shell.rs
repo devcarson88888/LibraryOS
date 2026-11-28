@@ -1,7 +1,11 @@
-use crate::{arch::x86_64, console, keyboard};
+use crate::{arch::x86_64, console, keyboard, memory, syscall::OS_RELEASE};
 
 const MAX_LINE_LENGTH: usize = 256;
 const PROMPT: &[u8] = b"libraryos> ";
+const OS_NAME: &[u8] = b"LibraryOS";
+const OS_VERSION: &[u8] = b"0.1";
+const ARCH_NAME: &[u8] = b"x86_64";
+const UNAME_ALL: &[u8] = b"LibraryOS 0.1 x86_64";
 
 pub fn run() -> ! {
     let mut shell = Shell::new();
@@ -49,13 +53,19 @@ fn execute(line: &[u8]) -> bool {
     match name {
         b"" => {}
         b"help" => console::write(
-            b"LibraryOS shell commands:\r\n  help          Show this help\r\n  echo [text]   Print text\r\n  uname         Print the OS name\r\n  exit          Halt the kernel\r\n",
+            b"LibraryOS shell commands:\r\n  help                Show this help\r\n  echo [text]         Print text\r\n  uname [-a|-s|-r|-m] Print system information\r\n  pwd                 Print the virtual root path\r\n  whoami              Print the current kernel user\r\n  ls [path]           List built-in virtual files\r\n  cat <path>          Print /etc/os-release\r\n  free [-b|-k|-m]     Print memory usage\r\n  clear               Clear the console\r\n  exit                Halt the kernel\r\n",
         ),
         b"echo" => {
             console::write(arguments);
             console::write(b"\r\n");
         }
-        b"uname" => console::write(b"LibraryOS\r\n"),
+        b"uname" => print_uname(arguments),
+        b"pwd" => console::write(b"/\r\n"),
+        b"whoami" => console::write(b"root\r\n"),
+        b"ls" => print_listing(arguments),
+        b"cat" => print_cat(arguments),
+        b"free" => print_free(arguments),
+        b"clear" => console::clear(),
         b"exit" => {
             console::write(b"LibraryOS: shell halted\r\n");
             return false;
@@ -67,6 +77,122 @@ fn execute(line: &[u8]) -> bool {
         }
     }
     true
+}
+
+fn print_uname(arguments: &[u8]) {
+    let Some(value) = uname_value(arguments) else {
+        console::write(b"uname: invalid option\r\n");
+        return;
+    };
+    console::write(value);
+    console::write(b"\r\n");
+}
+
+fn uname_value(arguments: &[u8]) -> Option<&'static [u8]> {
+    match arguments {
+        b"" | b"-s" => Some(OS_NAME),
+        b"-r" => Some(OS_VERSION),
+        b"-m" => Some(ARCH_NAME),
+        b"-a" => Some(UNAME_ALL),
+        _ => None,
+    }
+}
+
+fn print_listing(arguments: &[u8]) {
+    let path = if arguments.is_empty() {
+        b"/".as_slice()
+    } else {
+        arguments
+    };
+    match virtual_path(path) {
+        Some(VirtualPath::Root) => console::write(b"etc/\r\ninit\r\n"),
+        Some(VirtualPath::Etc) => console::write(b"os-release\r\n"),
+        Some(VirtualPath::OsRelease | VirtualPath::Init) => {
+            console::write(path);
+            console::write(b"\r\n");
+        }
+        None => print_path_error(b"ls", path, b"No such file or directory"),
+    }
+}
+
+fn print_cat(arguments: &[u8]) {
+    if arguments.is_empty() {
+        console::write(b"cat: missing file operand\r\n");
+        return;
+    }
+    match virtual_path(arguments) {
+        Some(VirtualPath::OsRelease) => {
+            let text = OS_RELEASE.strip_suffix(b"\n").unwrap_or(OS_RELEASE);
+            for line in text.split(|&byte| byte == b'\n') {
+                console::write(line);
+                console::write(b"\r\n");
+            }
+        }
+        Some(VirtualPath::Init) => print_path_error(b"cat", arguments, b"binary file"),
+        Some(VirtualPath::Root | VirtualPath::Etc) => {
+            print_path_error(b"cat", arguments, b"Is a directory")
+        }
+        None => print_path_error(b"cat", arguments, b"No such file or directory"),
+    }
+}
+
+fn print_free(arguments: &[u8]) {
+    let Some((divisor, unit)) = memory_unit(arguments) else {
+        console::write(b"free: invalid option\r\n");
+        return;
+    };
+    let total_bytes = memory::total_bytes() as u64;
+    let free_bytes = memory::free_bytes() as u64;
+    let used_bytes = total_bytes.saturating_sub(free_bytes);
+    console::write(b"Mem: ");
+    console::write_number(total_bytes / divisor);
+    console::write(b" ");
+    console::write(unit);
+    console::write(b" total, ");
+    console::write_number(used_bytes / divisor);
+    console::write(b" ");
+    console::write(unit);
+    console::write(b" used, ");
+    console::write_number(free_bytes / divisor);
+    console::write(b" ");
+    console::write(unit);
+    console::write(b" free\r\n");
+}
+
+fn memory_unit(arguments: &[u8]) -> Option<(u64, &'static [u8])> {
+    match arguments {
+        b"" | b"-k" => Some((1024, b"KiB".as_slice())),
+        b"-m" => Some((1024 * 1024, b"MiB".as_slice())),
+        b"-b" => Some((1, b"B".as_slice())),
+        _ => None,
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum VirtualPath {
+    Root,
+    Etc,
+    OsRelease,
+    Init,
+}
+
+fn virtual_path(path: &[u8]) -> Option<VirtualPath> {
+    match path {
+        b"" | b"/" => Some(VirtualPath::Root),
+        b"/etc" | b"/etc/" => Some(VirtualPath::Etc),
+        b"/etc/os-release" => Some(VirtualPath::OsRelease),
+        b"/init" | b"init" => Some(VirtualPath::Init),
+        _ => None,
+    }
+}
+
+fn print_path_error(command: &[u8], path: &[u8], message: &[u8]) {
+    console::write(command);
+    console::write(b": ");
+    console::write(path);
+    console::write(b": ");
+    console::write(message);
+    console::write(b"\r\n");
 }
 
 fn split_command(line: &[u8]) -> (&[u8], &[u8]) {
@@ -178,7 +304,10 @@ impl Shell {
 
 #[cfg(test)]
 mod tests {
-    use super::{split_command, InputAction, Shell, MAX_LINE_LENGTH};
+    use super::{
+        memory_unit, split_command, uname_value, virtual_path, InputAction, Shell, VirtualPath,
+        MAX_LINE_LENGTH,
+    };
 
     #[test]
     fn carriage_return_executes_and_following_line_feed_is_ignored() {
@@ -228,5 +357,37 @@ mod tests {
             split_command(b"  echo   hello world "),
             (b"echo".as_slice(), b"hello world".as_slice())
         );
+    }
+
+    #[test]
+    fn uname_options_return_the_expected_fields() {
+        assert_eq!(uname_value(b""), Some(b"LibraryOS".as_slice()));
+        assert_eq!(uname_value(b"-s"), Some(b"LibraryOS".as_slice()));
+        assert_eq!(uname_value(b"-r"), Some(b"0.1".as_slice()));
+        assert_eq!(uname_value(b"-m"), Some(b"x86_64".as_slice()));
+        assert_eq!(uname_value(b"-a"), Some(b"LibraryOS 0.1 x86_64".as_slice()));
+        assert_eq!(uname_value(b"-x"), None);
+    }
+
+    #[test]
+    fn virtual_paths_match_the_builtin_filesystem() {
+        assert_eq!(virtual_path(b"/"), Some(VirtualPath::Root));
+        assert_eq!(virtual_path(b"/etc"), Some(VirtualPath::Etc));
+        assert_eq!(
+            virtual_path(b"/etc/os-release"),
+            Some(VirtualPath::OsRelease)
+        );
+        assert_eq!(virtual_path(b"/init"), Some(VirtualPath::Init));
+        assert_eq!(virtual_path(b"init"), Some(VirtualPath::Init));
+        assert_eq!(virtual_path(b"/missing"), None);
+    }
+
+    #[test]
+    fn free_options_select_bytes_kibibytes_or_mebibytes() {
+        assert_eq!(memory_unit(b""), Some((1024, b"KiB".as_slice())));
+        assert_eq!(memory_unit(b"-k"), Some((1024, b"KiB".as_slice())));
+        assert_eq!(memory_unit(b"-m"), Some((1024 * 1024, b"MiB".as_slice())));
+        assert_eq!(memory_unit(b"-b"), Some((1, b"B".as_slice())));
+        assert_eq!(memory_unit(b"-x"), None);
     }
 }
