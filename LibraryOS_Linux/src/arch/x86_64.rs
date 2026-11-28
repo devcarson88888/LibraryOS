@@ -41,22 +41,24 @@ syscall_entry:
     push rdx
     push rsi
     push rdi
-    sub rsp, 8
+    sub rsp, 40
 
-    lea rdi, [rsp + 8]
+    lea rcx, [rsp + 40]
     call rust_syscall_dispatch
-    add rsp, 8
+    mov qword ptr [rsp + 72], rax
+    add rsp, 40
 
     pop rdi
     pop rsi
     pop rdx
     pop rcx
-    pop r11
-    pop r10
-    pop r9
+    pop rax
     pop r8
-    pop rbp
+    pop r9
+    pop r10
+    pop r11
     pop rbx
+    pop rbp
     pop r12
     pop r13
     pop r14
@@ -116,8 +118,8 @@ ISR_NOERR 31
 
 isr_common:
     cli
-    mov rdi, rsp
-    sub rsp, 8
+    sub rsp, 40
+    lea rcx, [rsp + 40]
     call exception_handler
 1:
     hlt
@@ -320,8 +322,7 @@ pub unsafe fn init(kernel_stack_top: u64) {
 
     let features = __cpuid_count(7, 0);
     if features.ebx & (1 << 7) != 0 {
-        let cr4 = read_cr4();
-        write_cr4(cr4 | (1 << 20));
+        write_cr4(read_cr4() | (1 << 20));
     }
 
     write_msr(IA32_EFER, read_msr(IA32_EFER) | EFER_SCE | EFER_NXE);

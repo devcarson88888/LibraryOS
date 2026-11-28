@@ -7,6 +7,9 @@ EFI="$ROOT/target/x86_64-unknown-uefi/release/libraryos.efi"
 INIT="$BUILD/init"
 DISK="$BUILD/LibraryOS.img"
 ISO="$BUILD/LibraryOS.iso"
+LOCAL_QEMU="$BUILD/tools/qemu/qemu-system-x86_64.exe"
+LOCAL_OVMF_CODE="$BUILD/tools/ovmf/OVMF_CODE.fd"
+LOCAL_OVMF_VARS="$BUILD/tools/ovmf/OVMF_VARS.fd"
 MODE="${1:-build}"
 
 usage() {
@@ -15,6 +18,7 @@ usage() {
     printf '  run    Build, then boot the ESP disk in QEMU + OVMF\n'
     printf '  test   Build, then run a QEMU smoke test and check output markers\n'
     printf '\nEnvironment: OVMF_CODE, OVMF_VARS, LIBRARYOS_BOOT=disk|iso\n'
+    printf 'Local QEMU/OVMF under build/tools are used automatically when present.\n'
 }
 
 native_path() {
@@ -62,6 +66,10 @@ find_ovmf() {
         printf '%s' "$OVMF_CODE"
         return
     fi
+    if [[ -f "$LOCAL_OVMF_CODE" ]]; then
+        printf '%s' "$LOCAL_OVMF_CODE"
+        return
+    fi
     local candidate
     for candidate in \
         /usr/share/OVMF/OVMF_CODE.fd \
@@ -82,6 +90,10 @@ find_ovmf_vars() {
         printf '%s' "$OVMF_VARS"
         return
     fi
+    if [[ -f "$LOCAL_OVMF_VARS" ]]; then
+        printf '%s' "$LOCAL_OVMF_VARS"
+        return
+    fi
     local code="$1"
     local candidate
     for candidate in \
@@ -99,11 +111,24 @@ find_ovmf_vars() {
     return 1
 }
 
+find_qemu() {
+    if command -v qemu-system-x86_64 >/dev/null; then
+        command -v qemu-system-x86_64
+        return
+    fi
+    if [[ -f "$LOCAL_QEMU" ]]; then
+        printf '%s' "$LOCAL_QEMU"
+        return
+    fi
+    return 1
+}
+
 qemu_command() {
     local serial="$1"
-    local code vars boot
+    local code vars boot qemu
+    qemu="$(find_qemu)" || { printf 'error: local build/tools QEMU or PATH qemu-system-x86_64 is required\n' >&2; exit 1; }
     code="$(find_ovmf)" || { printf 'error: OVMF_CODE.fd not found; set OVMF_CODE\n' >&2; exit 1; }
-    QEMU=(qemu-system-x86_64
+    QEMU=("$qemu"
         -machine q35
         -m 256M
         -cpu max
@@ -127,16 +152,16 @@ qemu_command() {
 }
 
 run_qemu() {
-    command -v qemu-system-x86_64 >/dev/null || { printf 'error: qemu-system-x86_64 is required\n' >&2; exit 1; }
     qemu_command stdio
     printf 'Booting LibraryOS; close QEMU or press Ctrl-C to stop.\n'
     exec "${QEMU[@]}"
 }
 
 test_qemu() {
-    command -v qemu-system-x86_64 >/dev/null || { printf 'error: qemu-system-x86_64 is required\n' >&2; exit 1; }
-    local log="$BUILD/qemu-serial.log"
-    rm -f "$log"
+    local boot="${LIBRARYOS_BOOT:-disk}"
+    local log="$BUILD/qemu-serial-$boot.log"
+    local latest="$BUILD/qemu-serial.log"
+    rm -f "$log" "$latest"
     qemu_command "file:$(native_path "$log")"
     "${QEMU[@]}" &
     local pid=$!
@@ -145,12 +170,14 @@ test_qemu() {
         if [[ -f "$log" ]] && grep -q 'LibraryOS: process exited with status 0' "$log"; then
             kill "$pid" 2>/dev/null || true
             wait "$pid" 2>/dev/null || true
+            cp "$log" "$latest"
             printf 'QEMU smoke test passed.\n\n'
             cat "$log"
             return 0
         fi
         if ! kill -0 "$pid" 2>/dev/null; then
             wait "$pid" || true
+            [[ ! -f "$log" ]] || cp "$log" "$latest"
             printf 'QEMU exited before the success marker.\n\n' >&2
             cat "$log" 2>/dev/null || true
             return 1
@@ -159,6 +186,7 @@ test_qemu() {
     done
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
+    [[ ! -f "$log" ]] || cp "$log" "$latest"
     printf 'QEMU smoke test timed out.\n\n' >&2
     cat "$log" 2>/dev/null || true
     return 1

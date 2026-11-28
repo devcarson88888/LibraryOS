@@ -221,8 +221,9 @@ impl PageTables {
 
         unsafe {
             let pml4 = self.root as *mut u64;
-            let pdp = self.ensure_table(pml4, pml4_index)? as *mut u64;
-            let pd = self.ensure_table(pdp, pdp_index)? as *mut u64;
+            let user = flags & USER != 0;
+            let pdp = self.ensure_table(pml4, pml4_index, user)? as *mut u64;
+            let pd = self.ensure_table(pdp, pdp_index, user)? as *mut u64;
             let pd_entry = pd.add(pd_index).read_volatile();
             let pt = if pd_entry & HUGE != 0 {
                 let table = allocate_frame().ok_or("page table allocation failed")? as *mut u64;
@@ -241,11 +242,12 @@ impl PageTables {
                         .add(index)
                         .write_volatile((large_base + (index * PAGE_SIZE) as u64) | inherited);
                 }
-                pd.add(pd_index)
-                    .write_volatile(table as u64 | PRESENT | WRITABLE);
+                pd.add(pd_index).write_volatile(
+                    table as u64 | PRESENT | WRITABLE | if user { USER } else { 0 },
+                );
                 table
             } else {
-                self.ensure_table(pd, pd_index)? as *mut u64
+                self.ensure_table(pd, pd_index, user)? as *mut u64
             };
             pt.add(pt_index)
                 .write_volatile(physical_address | PRESENT | flags);
@@ -254,17 +256,27 @@ impl PageTables {
         Ok(())
     }
 
-    unsafe fn ensure_table(&self, parent: *mut u64, index: usize) -> Result<u64, &'static str> {
+    unsafe fn ensure_table(
+        &self,
+        parent: *mut u64,
+        index: usize,
+        user: bool,
+    ) -> Result<u64, &'static str> {
         let entry = parent.add(index).read_volatile();
         if entry & PRESENT != 0 {
             if entry & HUGE != 0 {
                 return Err("unexpected huge page in page-table hierarchy");
             }
+            if user && entry & USER == 0 {
+                parent.add(index).write_volatile(entry | USER);
+            }
             return Ok(entry & 0x000f_ffff_ffff_f000);
         }
         let table = allocate_frame().ok_or("page table allocation failed")?;
         zero_physical(table);
-        parent.add(index).write_volatile(table | PRESENT | WRITABLE);
+        parent
+            .add(index)
+            .write_volatile(table | PRESENT | WRITABLE | if user { USER } else { 0 });
         Ok(table)
     }
 

@@ -16,9 +16,7 @@ mod uefi;
 use arch::x86_64;
 use console::FramebufferConsole;
 use memory::PageTables;
-use uefi::{
-    AllocateType, EfiStatus, MemoryType, SystemTable, EFI_BUFFER_TOO_SMALL, EFI_ERROR, EFI_SUCCESS,
-};
+use uefi::{EfiStatus, MemoryType, SystemTable, EFI_ERROR, EFI_SUCCESS};
 
 const INIT_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/init"));
 
@@ -57,8 +55,7 @@ pub unsafe extern "win64" fn efi_main(
     let init = load_init_or_embedded(image_handle, boot_services, &uefi_console);
     let (memory_map, memory_map_size, memory_map_key, descriptor_size) =
         get_memory_map(boot_services);
-
-    let status = (boot_services.exit_boot_services())(boot_services, image_handle, memory_map_key);
+    let status = (boot_services.exit_boot_services())(image_handle, memory_map_key);
     if status != EFI_SUCCESS {
         console::serial_write(b"LibraryOS: ExitBootServices failed\n");
         return EFI_ERROR | status & 0xffff_ffff;
@@ -130,7 +127,6 @@ unsafe fn load_init(
 ) -> Result<&'static [u8], ()> {
     let mut loaded_image_pointer: *mut core::ffi::c_void = core::ptr::null_mut();
     let status = (boot_services.handle_protocol())(
-        boot_services,
         image_handle,
         &uefi::LOADED_IMAGE_GUID,
         &mut loaded_image_pointer,
@@ -141,7 +137,6 @@ unsafe fn load_init(
     let loaded_image = &*(loaded_image_pointer as *const uefi::LoadedImage);
     let mut filesystem: *mut core::ffi::c_void = core::ptr::null_mut();
     let status = (boot_services.handle_protocol())(
-        boot_services,
         loaded_image.device_handle,
         &uefi::SIMPLE_FILE_SYSTEM_GUID,
         &mut filesystem,
@@ -198,15 +193,8 @@ unsafe fn load_init(
         return Err(());
     }
 
-    let pages = file_size.div_ceil(4096);
-    let mut address = 0xffff_ffffu64;
-    let status = (boot_services.allocate_pages())(
-        boot_services,
-        AllocateType::MaxAddress,
-        MemoryType::LoaderData,
-        pages,
-        &mut address,
-    );
+    let mut address: *mut core::ffi::c_void = core::ptr::null_mut();
+    let status = (boot_services.allocate_pool())(MemoryType::LoaderData, file_size, &mut address);
     if status != EFI_SUCCESS {
         let _ = (file.close)(file);
         let _ = (root.close)(root);
@@ -214,48 +202,41 @@ unsafe fn load_init(
     }
 
     let mut read_size = file_size;
-    let status = (file.read)(file, &mut read_size, address as *mut core::ffi::c_void);
+    let status = (file.read)(file, &mut read_size, address);
     let _ = (file.close)(file);
     let _ = (root.close)(root);
     if status != EFI_SUCCESS || read_size != file_size {
-        let _ = (boot_services.free_pages())(boot_services, address, pages);
+        let _ = (boot_services.free_pool())(address);
         return Err(());
     }
 
     Ok(core::slice::from_raw_parts(address as *const u8, file_size))
 }
 
-unsafe fn get_memory_map(boot_services: &mut uefi::BootServices) -> (*const u8, usize, u64, usize) {
-    let mut capacity = 32 * 1024usize;
-    loop {
-        let mut address = 0xffff_ffffu64;
-        let status = (boot_services.allocate_pages())(
-            boot_services,
-            AllocateType::MaxAddress,
-            MemoryType::LoaderData,
-            capacity / 4096,
-            &mut address,
-        );
-        assert_eq!(status, EFI_SUCCESS, "memory map allocation failed");
+static mut MEMORY_MAP_BUFFER: [u8; 32 * 1024] = [0; 32 * 1024];
 
-        let mut size = capacity;
-        let mut key = 0u64;
-        let mut descriptor_size = 0usize;
-        let status = (boot_services.get_memory_map())(
-            boot_services,
-            &mut size,
-            address as *mut uefi::MemoryDescriptor,
-            &mut key,
-            &mut descriptor_size,
-        );
-        if status == EFI_SUCCESS {
-            return (address as *const u8, size, key, descriptor_size);
-        }
-        let _ = (boot_services.free_pages())(boot_services, address, capacity / 4096);
-        if status != EFI_BUFFER_TOO_SMALL || size <= capacity {
-            console::serial_write(b"LibraryOS: GetMemoryMap failed\n");
-            x86_64::halt_forever();
-        }
-        capacity = (size + 4095) & !4095;
+unsafe fn get_memory_map(boot_services: &mut uefi::BootServices) -> (*const u8, usize, u64, usize) {
+    let address = core::ptr::addr_of_mut!(MEMORY_MAP_BUFFER).cast::<uefi::MemoryDescriptor>();
+    let mut size = 32 * 1024;
+    let mut key = 0u64;
+    let mut descriptor_size = 0usize;
+    let mut descriptor_version = 0u32;
+    let status = (boot_services.get_memory_map())(
+        &mut size,
+        address,
+        &mut key,
+        &mut descriptor_size,
+        &mut descriptor_version,
+    );
+    if status != EFI_SUCCESS {
+        console::serial_write(b"LibraryOS: GetMemoryMap failed, status=");
+        console::write_number(status as u64);
+        console::serial_write(b" required=");
+        console::write_number(size as u64);
+        console::serial_write(b" version=");
+        console::write_number(descriptor_version as u64);
+        console::serial_write(b"\n");
+        x86_64::halt_forever();
     }
+    (address.cast::<u8>(), size, key, descriptor_size)
 }

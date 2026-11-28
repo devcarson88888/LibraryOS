@@ -1,0 +1,10 @@
+/target/
+/build/
+/assets/
+
+*.img
+*.iso
+*.fd
+*.efi
+*.elf
+*.pdb

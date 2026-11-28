@@ -62,7 +62,7 @@ LibraryOS/
 - OVMF：`OVMF_CODE.fd`，建議搭配 `OVMF_VARS.fd`。
 - Git Bash / WSL / Linux shell 來執行 `build.sh`。
 
-不需要 Linux kernel source、GNU `mtools`、`xorriso`、C compiler 或外部 Rust crate。`tools/mkimage.rs` 會直接產生 FAT16 ESP 磁碟與帶 El Torito UEFI catalog 的 ISO9660。
+不需要 Linux kernel source、GNU `mtools`、`xorriso`、C compiler 或外部 Rust crate。`tools/mkimage.rs` 會直接產生 FAT16 ESP 磁碟與 ISO9660；ISO 的 El Torito UEFI boot image 是內嵌的 4 MiB FAT16 ESP 映像，可被 OVMF 當作虛擬磁碟開機。
 
 ## 建置
 
@@ -77,7 +77,7 @@ bash build.sh
 - `target/x86_64-unknown-uefi/release/libraryos.efi`：UEFI PE32+ 應用程式。
 - `build/init`：靜態 Linux x86_64 ELF 範例。
 - `build/LibraryOS.img`：MBR + 64 MiB FAT16 EFI System Partition。
-- `build/LibraryOS.iso`：可被 OVMF El Torito 啟動的 ISO9660。
+- `build/LibraryOS.iso`：ISO9660，內嵌 4 MiB FAT16 ESP 作為 OVMF El Torito boot image。
 - `build/staging/`：與上述映像內容相同的檔案樹。
 
 只執行 `cargo build --release` 也會編譯 EFI 和內嵌的 init ELF，但不會打包磁碟 / ISO。
@@ -88,13 +88,25 @@ bash build.sh
 
 ```bash
 cargo fmt -- --check
-cargo clippy --release -- -D warnings
+cargo clippy --release --target x86_64-unknown-uefi -- -D warnings
 rustc --test tools/mkimage.rs --edition=2021 -o build/mkimage-tests
 build/mkimage-tests
 bash -n build.sh
 ```
 
 packager 測試會檢查 FAT16 BPB、FAT 鏈結、目錄中的 `BOOTX64.EFI` 8.3 名稱、ISO9660 描述項、路徑表、目錄與 El Torito UEFI catalog。
+
+## 專案內可攜 QEMU 與 OVMF
+
+不需要全域安裝 QEMU 或 OVMF。把可攜版工具放在以下目錄後，`build.sh` 會自動優先使用：
+
+```text
+build/tools/qemu/qemu-system-x86_64.exe
+build/tools/ovmf/OVMF_CODE.fd
+build/tools/ovmf/OVMF_VARS.fd
+```
+
+目前準備的是 QEMU 9.0.93 可攜版，以及 2 MiB 的 OVMF split code/vars flash。`build/tools/` 屬於本機建置產物，已由 `.gitignore` 排除；如需在其他機器重現，可自行準備相同目錄結構，或繼續用 `OVMF_CODE`、`OVMF_VARS` 與 `PATH` 指定系統工具。
 
 ## QEMU + OVMF 測試
 
@@ -136,7 +148,7 @@ exit: 0
 LibraryOS: process exited with status 0
 ```
 
-序列輸出位於 `build/qemu-serial.log`。GOP 文字主控台需要 QEMU 顯示裝置；`-display none` 時仍可完整檢查 serial log。
+序列輸出位於 `build/qemu-serial.log`；磁碟與 ISO 測試另分別保留 `build/qemu-serial-disk.log` 和 `build/qemu-serial-iso.log`。GOP 文字主控台需要 QEMU 顯示裝置；`-display none` 時仍可完整檢查 serial log。
 
 ## 手動 QEMU 指令
 

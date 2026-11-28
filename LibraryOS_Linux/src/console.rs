@@ -143,7 +143,6 @@ pub struct FramebufferInfo {
 pub unsafe fn locate_framebuffer(boot_services: &mut BootServices) -> Option<FramebufferInfo> {
     let mut protocol: *mut core::ffi::c_void = core::ptr::null_mut();
     let status = (boot_services.locate_protocol())(
-        boot_services,
         &GRAPHICS_OUTPUT_PROTOCOL_GUID,
         core::ptr::null_mut(),
         &mut protocol,

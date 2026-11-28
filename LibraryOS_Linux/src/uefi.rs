@@ -5,7 +5,6 @@ pub type EfiStatus = usize;
 
 pub const EFI_SUCCESS: EfiStatus = 0;
 pub const EFI_ERROR: EfiStatus = 1usize << 63;
-pub const EFI_BUFFER_TOO_SMALL: EfiStatus = EFI_ERROR | 5;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -77,46 +76,47 @@ pub struct BootServices {
 impl BootServices {
     pub unsafe fn allocate_pages(
         &mut self,
-    ) -> unsafe extern "win64" fn(*mut Self, AllocateType, MemoryType, usize, *mut u64) -> EfiStatus
-    {
+    ) -> unsafe extern "win64" fn(AllocateType, MemoryType, usize, *mut u64) -> EfiStatus {
         mem::transmute(self.functions[2])
     }
 
-    pub unsafe fn free_pages(
+    pub unsafe fn allocate_pool(
         &mut self,
-    ) -> unsafe extern "win64" fn(*mut Self, u64, usize) -> EfiStatus {
-        mem::transmute(self.functions[3])
+    ) -> unsafe extern "win64" fn(MemoryType, usize, *mut *mut c_void) -> EfiStatus {
+        mem::transmute(self.functions[5])
+    }
+
+    pub unsafe fn free_pool(&mut self) -> unsafe extern "win64" fn(*mut c_void) -> EfiStatus {
+        mem::transmute(self.functions[6])
     }
 
     pub unsafe fn get_memory_map(
         &mut self,
     ) -> unsafe extern "win64" fn(
-        *mut Self,
         *mut usize,
         *mut MemoryDescriptor,
         *mut u64,
         *mut usize,
+        *mut u32,
     ) -> EfiStatus {
         mem::transmute(self.functions[4])
     }
 
     pub unsafe fn handle_protocol(
         &mut self,
-    ) -> unsafe extern "win64" fn(*mut Self, *mut c_void, *const Guid, *mut *mut c_void) -> EfiStatus
-    {
+    ) -> unsafe extern "win64" fn(*mut c_void, *const Guid, *mut *mut c_void) -> EfiStatus {
         mem::transmute(self.functions[16])
     }
 
     pub unsafe fn locate_protocol(
         &mut self,
-    ) -> unsafe extern "win64" fn(*mut Self, *const Guid, *mut c_void, *mut *mut c_void) -> EfiStatus
-    {
+    ) -> unsafe extern "win64" fn(*const Guid, *mut c_void, *mut *mut c_void) -> EfiStatus {
         mem::transmute(self.functions[37])
     }
 
     pub unsafe fn exit_boot_services(
         &mut self,
-    ) -> unsafe extern "win64" fn(*mut Self, *mut c_void, u64) -> EfiStatus {
+    ) -> unsafe extern "win64" fn(*mut c_void, u64) -> EfiStatus {
         mem::transmute(self.functions[26])
     }
 }
