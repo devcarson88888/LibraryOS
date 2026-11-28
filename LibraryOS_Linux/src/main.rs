@@ -9,6 +9,7 @@ use core::panic::PanicInfo;
 mod arch;
 mod console;
 mod elf;
+mod font;
 mod keyboard;
 mod memory;
 mod shell;
