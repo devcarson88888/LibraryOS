@@ -46,15 +46,20 @@ impl Keyboard {
     }
 
     pub fn poll(&mut self) -> Option<u8> {
-        let status = unsafe { x86_64::inb(STATUS_PORT) };
-        if status & OUTPUT_FULL == 0 {
-            return None;
+        for _ in 0..32 {
+            let status = unsafe { x86_64::inb(STATUS_PORT) };
+            if status & OUTPUT_FULL == 0 {
+                return None;
+            }
+            if status & (AUXILIARY | CONTROLLER_ERROR) != 0 {
+                unsafe { x86_64::inb(DATA_PORT) };
+                continue;
+            }
+            if let Some(byte) = self.decode(unsafe { x86_64::inb(DATA_PORT) }) {
+                return Some(byte);
+            }
         }
-        if status & (AUXILIARY | CONTROLLER_ERROR) != 0 {
-            unsafe { x86_64::inb(DATA_PORT) };
-            return None;
-        }
-        self.decode(unsafe { x86_64::inb(DATA_PORT) })
+        None
     }
 
     fn decode(&mut self, code: u8) -> Option<u8> {

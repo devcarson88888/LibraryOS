@@ -207,11 +207,20 @@ pub struct FramebufferConsole {
     width: usize,
     height: usize,
     stride: usize,
-    pixel_format: u32,
+    background_color: u32,
+    foreground_color: u32,
     cursor_x: usize,
     cursor_y: usize,
     columns: usize,
     rows: usize,
+}
+
+fn encode_color(pixel_format: u32, red: u8, green: u8, blue: u8) -> u32 {
+    if pixel_format == 0 {
+        (blue as u32) | ((green as u32) << 8) | ((red as u32) << 16)
+    } else {
+        (red as u32) | ((green as u32) << 8) | ((blue as u32) << 16)
+    }
 }
 
 impl FramebufferConsole {
@@ -236,7 +245,8 @@ impl FramebufferConsole {
             width,
             height,
             stride,
-            pixel_format: info.pixel_format,
+            background_color: encode_color(info.pixel_format, 0x0b, 0x10, 0x20),
+            foreground_color: encode_color(info.pixel_format, 0xe6, 0xed, 0xf3),
             cursor_x: 0,
             cursor_y: 0,
             columns: width / Self::CHAR_WIDTH,
@@ -245,11 +255,7 @@ impl FramebufferConsole {
     }
 
     pub fn clear(&mut self) {
-        for y in 0..self.height {
-            for x in 0..self.width {
-                self.put_pixel(x, y, 0x0b, 0x10, 0x20);
-            }
-        }
+        self.fill_rectangle(0, 0, self.width, self.height, self.background_color);
         self.cursor_x = 0;
         self.cursor_y = 0;
     }
@@ -284,31 +290,31 @@ impl FramebufferConsole {
         }
     }
 
-    fn put_pixel(&self, x: usize, y: usize, red: u8, green: u8, blue: u8) {
+    fn fill_rectangle(&self, x: usize, y: usize, width: usize, height: usize, color: u32) {
         if x >= self.width || y >= self.height {
             return;
         }
-        let color = if self.pixel_format == 0 {
-            (blue as u32) | ((green as u32) << 8) | ((red as u32) << 16)
-        } else {
-            (red as u32) | ((green as u32) << 8) | ((blue as u32) << 16)
-        };
+        let right = (x + width).min(self.width);
+        let bottom = (y + height).min(self.height);
         unsafe {
-            self.base
-                .add((y * self.stride + x) * 4)
-                .cast::<u32>()
-                .write_volatile(color);
+            for row in y..bottom {
+                let mut pixel = self.base.add((row * self.stride + x) * 4).cast::<u32>();
+                for _ in x..right {
+                    pixel.write_volatile(color);
+                    pixel = pixel.add(1);
+                }
+            }
         }
     }
 
     fn clear_cell(&mut self, column: usize, row: usize) {
-        let start_x = column * Self::CHAR_WIDTH;
-        let start_y = row * Self::CHAR_HEIGHT;
-        for y in start_y..(start_y + Self::CHAR_HEIGHT).min(self.height) {
-            for x in start_x..(start_x + Self::CHAR_WIDTH).min(self.width) {
-                self.put_pixel(x, y, 0x0b, 0x10, 0x20);
-            }
-        }
+        self.fill_rectangle(
+            column * Self::CHAR_WIDTH,
+            row * Self::CHAR_HEIGHT,
+            Self::CHAR_WIDTH,
+            Self::CHAR_HEIGHT,
+            self.background_color,
+        );
     }
 
     fn draw_glyph(&self, column: usize, row: usize, byte: u8) {
@@ -319,12 +325,16 @@ impl FramebufferConsole {
         };
         let start_x = column * Self::CHAR_WIDTH + Self::SCALE;
         let start_y = row * Self::CHAR_HEIGHT + Self::SCALE;
-        for dy in 0..Self::CHAR_HEIGHT - Self::SCALE * 2 {
-            for dx in 0..Self::CHAR_WIDTH - Self::SCALE * 2 {
-                let font_x = dx / Self::SCALE;
-                let font_y = dy / Self::SCALE;
-                if font_x < 5 && font_y < 7 && glyph[font_x] & (1 << font_y) != 0 {
-                    self.put_pixel(start_x + dx, start_y + dy, 0xe6, 0xed, 0xf3);
+        for (font_x, column_bits) in glyph.iter().enumerate() {
+            for font_y in 0..7 {
+                if column_bits & (1 << font_y) != 0 {
+                    self.fill_rectangle(
+                        start_x + font_x * Self::SCALE,
+                        start_y + font_y * Self::SCALE,
+                        Self::SCALE,
+                        Self::SCALE,
+                        self.foreground_color,
+                    );
                 }
             }
         }
@@ -332,19 +342,20 @@ impl FramebufferConsole {
 
     fn scroll(&mut self) {
         let row_height = self.height / self.rows;
-        let row_bytes = row_height * self.stride * 4;
+        let row_pixels = row_height * self.stride;
+        let framebuffer_pixels = self.height * self.stride;
+        let copy_pixels = (self.height - row_height) * self.stride;
         unsafe {
-            for offset in 0..(self.height - row_height) * self.stride * 4 {
-                let value = self.base.add(row_bytes + offset).read_volatile();
-                self.base.add(offset).write_volatile(value);
-            }
-            for offset in
-                (self.height - row_height) * self.stride * 4..self.height * self.stride * 4
-            {
-                self.base
+            let framebuffer = self.base.cast::<u32>();
+            for offset in 0..copy_pixels {
+                framebuffer
                     .add(offset)
-                    .cast::<u32>()
-                    .write_volatile(0x000b1020);
+                    .write_volatile(framebuffer.add(row_pixels + offset).read_volatile());
+            }
+            for offset in copy_pixels..framebuffer_pixels {
+                framebuffer
+                    .add(offset)
+                    .write_volatile(self.background_color);
             }
         }
         self.cursor_y = self.rows - 1;
