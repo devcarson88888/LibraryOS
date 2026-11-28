@@ -152,7 +152,7 @@ build/keyboard-tests
 bash -n build.sh
 ```
 
-packager 測試檢查 FAT16 BPB、FAT 鏈結、8.3 名稱、ISO9660 描述項、路徑表、目錄、El Torito catalog 與完整 ESP 內容；shell 測試檢查輸入與命令列解析；keyboard 測試檢查 scancode 解碼。
+packager 測試檢查 FAT16 BPB、FAT 鏈結、8.3 名稱、ISO9660 描述項、路徑表、目錄、El Torito catalog 與完整 ESP 內容；shell 測試檢查輸入、quoted token、目錄 / 變數 / alias 狀態、文字命令、printf 與錯誤狀態；keyboard 測試檢查 scancode 解碼。
 
 ## 專案內可攜 QEMU 與 OVMF
 
@@ -191,22 +191,52 @@ bash build.sh test
 
 ## 核心互動 shell
 
-`bash build.sh run` 會開啟 QEMU 圖形視窗並使用 `-serial stdio`；滑鼠點擊視窗取得焦點後，鍵盤會經由 PS/2 進入 shell，不需要把指令打進 terminal。內建 init 執行 `exit` 後會保留結束狀態 marker，接著進入核心 shell。
+`bash build.sh run` 會開啟 QEMU 圖形視窗並使用 `-serial stdio`；滑鼠點擊視窗取得焦點後，鍵盤會經由 PS-2 進入 shell，不需要把指令打進 terminal。內建 init 執行 `exit` 後會保留結束狀態 marker，接著進入核心 shell。
 
-目前命令：
+shell 是有狀態的內核元件，不是使用者程序。它維護自己的工作目錄、目錄堆疊、變數、alias、history、最後狀態與 umask；這些 shell 變數不會傳入先前執行的 Linux init。
 
-- `help`：顯示命令清單。
-- `echo [text]`：印出後續文字。
-- `uname [-a|-s|-r|-m]`：顯示系統名稱、版本、架構或完整資訊。
-- `pwd`：顯示 `/`。
-- `whoami`：顯示 `root`。
-- `ls [path]`：列出 VFS 目錄。
-- `cat <path>`：讀取文字檔；二進位檔只顯示提示。
-- `free [-b|-k|-m]`：顯示實體記憶體總量、已用量與可用量。
-- `clear`：清除 GOP 主控台並向 serial 送出 ANSI clear sequence。
-- `exit`：停止 CPU；需手動關閉 QEMU 視窗。
+目前實作的命令：
 
-輸入支援 ASCII、Enter、Backspace / Delete 與 Ctrl-C。shell 直接輪詢 PS/2 與 COM1，不是使用者程序，也不是 `read` syscall 的 tty 實作。
+- 基礎：`help`、`:`、`true`、`false`、`echo`、`printf`、`clear`、`exit`、`logout`。
+- 目錄：`pwd`、`cd`、`pushd`、`popd`、`dirs`；支援相對路徑、絕對路徑、`cd -` 與 `OLDPWD` / `PWD`。
+- 唯讀 VFS 文字工具：`ls`、`cat`、`head`、`tail`、`wc`、`grep`。`grep` 是固定字串比對，支援 `-i`、`-n`、`-v`，沒有 regex。
+- 測試：`test` 與 `[ ... ]`，支援字串、整數比較、`-z`、`-n`、`-e`、`-f`、`-d`、`-s` 與 `!`。
+- 系統資訊：`uname`、`whoami`、`free`、`ulimit`、`umask`、`times`、`hash`。
+- 變數：`export`、`readonly`、`declare`、`typeset`、`unset`、`set`、`env`、`printenv`、`printf -v`、`let`。
+- Alias / 歷史：`alias`、`unalias`、`history`、`history -c`、`type`、`command`。
+- 執行 / 輸入：`eval`、`.`、`source`、`read`、`time`。
+
+例如：
+
+```text
+libraryos> cd /etc
+libraryos> pwd
+/etc
+libraryos> export COLOR=blue
+libraryos> printf -v NUMBER 42
+libraryos> echo "$COLOR $NUMBER"
+blue 42
+libraryos> alias ll='ls /etc'
+libraryos> ll
+os-release
+libraryos> grep -n 'NAME="LibraryOS"' /etc/os-release
+1:NAME="LibraryOS"
+libraryos> [ 2 -gt 1 ]
+libraryos> echo $?
+0
+```
+
+輸入支援 ASCII、Enter、Backspace / Delete 與 Ctrl-C。單行上限 256 bytes，最多 16 個字、每字 128 bytes；支援單引號、雙引號、空引號字與反斜線轉義。shell 直接輪詢 PS/2 與 COM1，不是 `read` syscall 的 tty 實作。
+
+Bash 風格的程序與語言功能仍有限制：
+
+- `jobs`、`fg`、`bg`、`wait`、`disown`、`suspend`、`kill` 會明確回報單程序內核沒有 jobs；`exec` 與外部程序執行不可用。
+- `if`、`for`、`while`、`until`、`case`、`select`、`function` 等多行語法，以及 `break`、`continue`、`return`、`shift`、`getopts`、`local`、`trap`、`shopt`、`compgen`、`bind` 等目前不可用。
+- 沒有 pipeline、重定向、命令分隔、算術運算式或完整 Bash 擴張；`let` 只接受整數常值指定，`time` 可執行內建命令但不提供時間量測。
+- `ulimit` 只能查詢，不能修改限制；`set` 不帶參數時列出 shell 變數；`hash -r` 可接受但沒有外部命令快取。
+- `source` 只讀取唯讀 VFS 文字檔，每行執行一個命令，不支援多行區塊。
+- VFS 唯讀，因此 `mkdir`、`rmdir`、`rm`、`touch`、`cp`、`mv`、`chmod` 等會回報檔案系統唯讀。
+- `exit` 停止 CPU；需手動關閉 QEMU 視窗。
 
 ## 目前限制
 

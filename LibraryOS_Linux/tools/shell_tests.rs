@@ -1,9 +1,28 @@
 #![allow(dead_code)]
 
 mod console {
-    pub fn write(_bytes: &[u8]) {}
-    pub fn write_number(_value: u64) {}
-    pub fn clear() {}
+    use std::cell::RefCell;
+
+    thread_local! {
+        static OUTPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+    }
+
+    pub fn write(bytes: &[u8]) {
+        OUTPUT.with(|output| output.borrow_mut().extend_from_slice(bytes));
+    }
+
+    pub fn write_number(value: u64) {
+        write(value.to_string().as_bytes());
+    }
+
+    pub fn clear() {
+        OUTPUT.with(|output| output.borrow_mut().clear());
+    }
+
+    pub fn take_output() -> Vec<u8> {
+        OUTPUT.with(|output| std::mem::take(&mut *output.borrow_mut()))
+    }
+
     pub fn serial_read_byte() -> Option<u8> {
         None
     }
@@ -22,6 +41,90 @@ mod memory {
 mod syscall {
     pub const OS_RELEASE: &[u8] =
         b"NAME=\"LibraryOS\"\nPRETTY_NAME=\"LibraryOS 0.1\"\nID=libraryos\nVERSION_ID=0.1\n";
+}
+
+mod vfs {
+    pub const MAX_DIRECTORY_ENTRIES: usize = 16;
+
+    #[derive(Clone, Copy)]
+    pub struct DirectoryEntry {
+        pub name: [u8; 64],
+        pub name_length: usize,
+        pub directory: bool,
+    }
+
+    pub fn canonicalize(path: &[u8]) -> Option<([u8; 256], usize)> {
+        if !path.starts_with(b"/") || path.len() >= 256 {
+            return None;
+        }
+        let mut output = [0u8; 256];
+        output[..path.len()].copy_from_slice(path);
+        if output[..path.len()].contains(&b'.') {
+            let mut parts = [[0u8; 64]; 8];
+            let mut lengths = [0usize; 8];
+            let mut count = 0usize;
+            for part in path.split(|&byte| byte == b'/') {
+                if part.is_empty() || part == b"." {
+                    continue;
+                }
+                if part == b".." {
+                    count = count.saturating_sub(1);
+                    continue;
+                }
+                parts[count][..part.len()].copy_from_slice(part);
+                lengths[count] = part.len();
+                count += 1;
+            }
+            let mut length = 1usize;
+            output = [0u8; 256];
+            output[0] = b'/';
+            for index in 0..count {
+                if length != 1 {
+                    output[length] = b'/';
+                    length += 1;
+                }
+                output[length..length + lengths[index]]
+                    .copy_from_slice(&parts[index][..lengths[index]]);
+                length += lengths[index];
+            }
+            return Some((output, length));
+        }
+        Some((output, path.len()))
+    }
+
+    pub fn lookup(path: &[u8]) -> Option<&'static [u8]> {
+        match path {
+            b"/etc/os-release" => Some(b"NAME=LibraryOS\n"),
+            b"/init" => Some(&[0x7f, b'E', b'L', b'F']),
+            _ => None,
+        }
+    }
+
+    pub fn is_directory(path: &[u8]) -> bool {
+        matches!(path, b"/" | b"/etc" | b"/lib" | b"/lib64" | b"/tmp")
+    }
+
+    pub fn directory_entries(
+        path: &[u8],
+    ) -> Option<([DirectoryEntry; MAX_DIRECTORY_ENTRIES], usize)> {
+        if !is_directory(path) {
+            return None;
+        }
+        let mut entries = [DirectoryEntry {
+            name: [0; 64],
+            name_length: 0,
+            directory: false,
+        }; MAX_DIRECTORY_ENTRIES];
+        let (name, directory) = match path {
+            b"/" => (b"etc".as_slice(), true),
+            b"/etc" => (b"os-release".as_slice(), false),
+            _ => return Some((entries, 0)),
+        };
+        entries[0].name[..name.len()].copy_from_slice(name);
+        entries[0].name_length = name.len();
+        entries[0].directory = directory;
+        Some((entries, 1))
+    }
 }
 
 mod arch {
