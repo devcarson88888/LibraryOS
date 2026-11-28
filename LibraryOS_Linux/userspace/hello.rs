@@ -146,11 +146,15 @@ extern "C" fn libraryos_main() -> ! {
         if !write_all(1, RUN_MARKER.as_ptr(), RUN_MARKER.len()) {
             fail(WRITE_ERROR);
         }
-        if sys_write(1, core::ptr::null(), 0) != 0
-            || sys_write(1, usize::MAX as *const u8, 1) != EFAULT
-            || sys_write(usize::MAX, RUN_MARKER.as_ptr(), RUN_MARKER.len()) != EBADF
-        {
-            fail(WRITE_ERROR);
+        if sys_write(1, core::ptr::null(), 0) != 0 {
+            fail(b"write: zero-length failed\n");
+        }
+        let invalid_buffer_result = sys_write(1, usize::MAX as *const u8, 1);
+        if invalid_buffer_result != EFAULT {
+            fail(b"write: invalid buffer check failed\n");
+        }
+        if sys_write(usize::MAX, RUN_MARKER.as_ptr(), RUN_MARKER.len()) != EBADF {
+            fail(b"write: invalid fd check failed\n");
         }
 
         let fd = sys_open(OS_RELEASE_PATH.as_ptr(), O_RDONLY);

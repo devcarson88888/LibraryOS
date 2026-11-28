@@ -15,11 +15,12 @@ mod memory;
 mod shell;
 mod syscall;
 mod uefi;
+mod vfs;
 
 use arch::x86_64;
 use console::FramebufferConsole;
 use memory::PageTables;
-use uefi::{EfiStatus, MemoryType, SystemTable, EFI_ERROR, EFI_SUCCESS};
+use uefi::{EfiStatus, SystemTable, EFI_ERROR, EFI_SUCCESS};
 
 const INIT_BYTES: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/init"));
 
@@ -55,7 +56,18 @@ pub unsafe extern "win64" fn efi_main(
     uefi_console.print(b"LibraryOS: not Linux; Linux x86_64 ABI compatibility layer\n");
 
     let framebuffer = console::locate_framebuffer(boot_services);
-    let init = load_init_or_embedded(image_handle, boot_services, &uefi_console);
+    let init = match unsafe { vfs::preload(image_handle, boot_services, &uefi_console) } {
+        Ok(init) => init,
+        Err(()) => {
+            uefi_console.print(b"LibraryOS: using embedded init ELF and minimal VFS\n");
+            INIT_BYTES
+        }
+    };
+    vfs::add_embedded(b"/init", init);
+    vfs::add_embedded(
+        b"/etc/os-release",
+        b"NAME=\"LibraryOS\"\nID=libraryos\nVERSION_ID=\"0.1\"\nPRETTY_NAME=\"LibraryOS\"\n",
+    );
     let (memory_map, memory_map_size, memory_map_key, descriptor_size) =
         get_memory_map(boot_services);
     let status = (boot_services.exit_boot_services())(image_handle, memory_map_key);
@@ -90,7 +102,7 @@ pub unsafe extern "win64" fn efi_main(
     console::write(b"LibraryOS: physical memory: ");
     console::write_number(memory::free_bytes() as u64);
     console::write(b" bytes available\n");
-    console::write(b"LibraryOS: loading static Linux ELF...\n");
+    console::write(b"LibraryOS: loading Linux ELF...\n");
 
     x86_64::init(kernel_stack_top);
     let loaded = match elf::load(init) {
@@ -103,117 +115,8 @@ pub unsafe extern "win64" fn efi_main(
         }
     };
 
-    syscall::init(init);
+    syscall::init(init, loaded.program_break);
     x86_64::enter_user(loaded.entry, loaded.stack_pointer);
-}
-
-unsafe fn load_init_or_embedded(
-    image_handle: *mut core::ffi::c_void,
-    boot_services: &mut uefi::BootServices,
-    console: &console::UefiConsole,
-) -> &'static [u8] {
-    match load_init(image_handle, boot_services) {
-        Ok(data) => {
-            console.print(b"LibraryOS: loaded \\LIBOS\\init from ESP\n");
-            data
-        }
-        Err(()) => {
-            console.print(b"LibraryOS: using embedded static init ELF\n");
-            INIT_BYTES
-        }
-    }
-}
-
-unsafe fn load_init(
-    image_handle: *mut core::ffi::c_void,
-    boot_services: &mut uefi::BootServices,
-) -> Result<&'static [u8], ()> {
-    let mut loaded_image_pointer: *mut core::ffi::c_void = core::ptr::null_mut();
-    let status = (boot_services.handle_protocol())(
-        image_handle,
-        &uefi::LOADED_IMAGE_GUID,
-        &mut loaded_image_pointer,
-    );
-    if status != EFI_SUCCESS || loaded_image_pointer.is_null() {
-        return Err(());
-    }
-    let loaded_image = &*(loaded_image_pointer as *const uefi::LoadedImage);
-    let mut filesystem: *mut core::ffi::c_void = core::ptr::null_mut();
-    let status = (boot_services.handle_protocol())(
-        loaded_image.device_handle,
-        &uefi::SIMPLE_FILE_SYSTEM_GUID,
-        &mut filesystem,
-    );
-    if status != EFI_SUCCESS || filesystem.is_null() {
-        return Err(());
-    }
-
-    let filesystem = &mut *(filesystem as *mut uefi::SimpleFileSystem);
-    let mut root: *mut uefi::File = core::ptr::null_mut();
-    if (filesystem.open_volume)(filesystem, &mut root) != EFI_SUCCESS || root.is_null() {
-        return Err(());
-    }
-    let root = &mut *root;
-
-    let path: [u16; 12] = [
-        b'\\' as u16,
-        b'L' as u16,
-        b'I' as u16,
-        b'B' as u16,
-        b'O' as u16,
-        b'S' as u16,
-        b'\\' as u16,
-        b'i' as u16,
-        b'n' as u16,
-        b'i' as u16,
-        b't' as u16,
-        0,
-    ];
-    let mut file: *mut uefi::File = core::ptr::null_mut();
-    if (root.open)(root, path.as_ptr(), 1, 0, &mut file) != EFI_SUCCESS || file.is_null() {
-        let _ = (root.close)(root);
-        return Err(());
-    }
-    let file = &mut *file;
-
-    let mut info_buffer = [0u8; 256];
-    let mut info_size = info_buffer.len();
-    if (file.get_info)(
-        file,
-        &uefi::FILE_INFO_GUID,
-        &mut info_size,
-        info_buffer.as_mut_ptr().cast(),
-    ) != EFI_SUCCESS
-    {
-        let _ = (file.close)(file);
-        let _ = (root.close)(root);
-        return Err(());
-    }
-    let file_size = u64::from_le_bytes(info_buffer[8..16].try_into().unwrap()) as usize;
-    if file_size == 0 || file_size > 64 * 1024 * 1024 {
-        let _ = (file.close)(file);
-        let _ = (root.close)(root);
-        return Err(());
-    }
-
-    let mut address: *mut core::ffi::c_void = core::ptr::null_mut();
-    let status = (boot_services.allocate_pool())(MemoryType::LoaderData, file_size, &mut address);
-    if status != EFI_SUCCESS {
-        let _ = (file.close)(file);
-        let _ = (root.close)(root);
-        return Err(());
-    }
-
-    let mut read_size = file_size;
-    let status = (file.read)(file, &mut read_size, address);
-    let _ = (file.close)(file);
-    let _ = (root.close)(root);
-    if status != EFI_SUCCESS || read_size != file_size {
-        let _ = (boot_services.free_pool())(address);
-        return Err(());
-    }
-
-    Ok(core::slice::from_raw_parts(address as *const u8, file_size))
 }
 
 static mut MEMORY_MAP_BUFFER: [u8; 32 * 1024] = [0; 32 * 1024];

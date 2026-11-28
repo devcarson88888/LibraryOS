@@ -292,6 +292,77 @@ impl PageTables {
         Ok(table)
     }
 
+    pub fn set_page_flags(&mut self, virtual_address: u64, flags: u64) -> Result<(), &'static str> {
+        if !virtual_address.is_multiple_of(PAGE_SIZE as u64) {
+            return Err("unaligned page protection change");
+        }
+        let pml4_index = ((virtual_address >> 39) & 0x1ff) as usize;
+        let pdp_index = ((virtual_address >> 30) & 0x1ff) as usize;
+        let pd_index = ((virtual_address >> 21) & 0x1ff) as usize;
+        let pt_index = ((virtual_address >> 12) & 0x1ff) as usize;
+        unsafe {
+            let pml4 = self.root as *mut u64;
+            let pdp_entry = pml4.add(pml4_index).read_volatile();
+            if pdp_entry & PRESENT == 0 {
+                return Err("page is not mapped");
+            }
+            let pdp = (pdp_entry & 0x000f_ffff_ffff_f000) as *mut u64;
+            let pd_entry = pdp.add(pdp_index).read_volatile();
+            if pd_entry & PRESENT == 0 || pd_entry & HUGE != 0 {
+                return Err("page is not a 4 KiB user mapping");
+            }
+            let pd = (pd_entry & 0x000f_ffff_ffff_f000) as *mut u64;
+            let pt_entry = pd.add(pd_index).read_volatile();
+            if pt_entry & PRESENT == 0 || pt_entry & HUGE != 0 {
+                return Err("page table is not present");
+            }
+            let pt = (pt_entry & 0x000f_ffff_ffff_f000) as *mut u64;
+            let entry = pt.add(pt_index).read_volatile();
+            if entry & PRESENT == 0 {
+                return Err("page is not mapped");
+            }
+            pt.add(pt_index)
+                .write_volatile((entry & 0x000f_ffff_ffff_f000) | PRESENT | flags);
+            invalidate(virtual_address);
+        }
+        Ok(())
+    }
+
+    pub fn unmap_page(&mut self, virtual_address: u64) -> Option<u64> {
+        if !virtual_address.is_multiple_of(PAGE_SIZE as u64) {
+            return None;
+        }
+        let pml4_index = ((virtual_address >> 39) & 0x1ff) as usize;
+        let pdp_index = ((virtual_address >> 30) & 0x1ff) as usize;
+        let pd_index = ((virtual_address >> 21) & 0x1ff) as usize;
+        let pt_index = ((virtual_address >> 12) & 0x1ff) as usize;
+        unsafe {
+            let pml4 = self.root as *const u64;
+            let pdp_entry = pml4.add(pml4_index).read_volatile();
+            if pdp_entry & PRESENT == 0 {
+                return None;
+            }
+            let pdp = (pdp_entry & 0x000f_ffff_ffff_f000) as *const u64;
+            let pd_entry = pdp.add(pdp_index).read_volatile();
+            if pd_entry & PRESENT == 0 || pd_entry & HUGE != 0 {
+                return None;
+            }
+            let pd = (pd_entry & 0x000f_ffff_ffff_f000) as *const u64;
+            let pt_entry = pd.add(pd_index).read_volatile();
+            if pt_entry & PRESENT == 0 || pt_entry & HUGE != 0 {
+                return None;
+            }
+            let pt = (pt_entry & 0x000f_ffff_ffff_f000) as *mut u64;
+            let entry = pt.add(pt_index).read_volatile();
+            if entry & PRESENT == 0 {
+                return None;
+            }
+            pt.add(pt_index).write_volatile(0);
+            invalidate(virtual_address);
+            Some(entry & 0x000f_ffff_ffff_f000)
+        }
+    }
+
     pub fn translate(&self, virtual_address: u64) -> Option<(u64, u64)> {
         let pml4_index = ((virtual_address >> 39) & 0x1ff) as usize;
         let pdp_index = ((virtual_address >> 30) & 0x1ff) as usize;
@@ -329,6 +400,87 @@ impl PageTables {
             ))
         }
     }
+}
+
+pub fn set_page_flags(virtual_address: u64, flags: u64) -> Result<(), &'static str> {
+    unsafe { (&mut *&raw mut PAGE_TABLES).set_page_flags(virtual_address, flags) }
+}
+
+pub fn unmap_page(virtual_address: u64) -> Option<u64> {
+    unsafe { (&mut *&raw mut PAGE_TABLES).unmap_page(virtual_address) }
+}
+
+pub fn unmap_user_range(start: u64, length: usize) {
+    if length == 0 {
+        return;
+    }
+    let mut page = start & !(PAGE_SIZE as u64 - 1);
+    let end = match (start as usize).checked_add(length) {
+        Some(end) => end as u64,
+        None => return,
+    };
+    while page < end {
+        if let Some(frame) = unmap_page(page) {
+            free_frame(frame);
+        }
+        page = match page.checked_add(PAGE_SIZE as u64) {
+            Some(next) => next,
+            None => break,
+        };
+    }
+}
+
+pub fn protect_user_range(start: u64, length: usize, flags: u64) -> Result<(), &'static str> {
+    if length == 0 {
+        return Ok(());
+    }
+    if !start.is_multiple_of(PAGE_SIZE as u64) {
+        return Err("unaligned protection range");
+    }
+    let mut page = start;
+    let end = (start as usize)
+        .checked_add(length)
+        .ok_or("protection range overflows")? as u64;
+    while page < end {
+        if !unsafe { user_buffer_ok(page, PAGE_SIZE, USER) } {
+            return Err("protection range is not user memory");
+        }
+        page = match page.checked_add(PAGE_SIZE as u64) {
+            Some(next) => next,
+            None => return Err("protection range overflows"),
+        };
+    }
+    page = start;
+    while page < end {
+        set_page_flags(page, flags)?;
+        page += PAGE_SIZE as u64;
+    }
+    Ok(())
+}
+
+pub fn user_range_free(start: u64, length: usize) -> bool {
+    if length == 0 || !start.is_multiple_of(PAGE_SIZE as u64) {
+        return false;
+    }
+    let Some(end) = (start as usize).checked_add(length) else {
+        return false;
+    };
+    let tables = unsafe { &*&raw const PAGE_TABLES };
+    let mut page = start;
+    while (page as usize) < end {
+        if tables.translate(page).is_some() {
+            return false;
+        }
+        page = match page.checked_add(PAGE_SIZE as u64) {
+            Some(next) => next,
+            None => return false,
+        };
+    }
+    true
+}
+
+pub fn translate(virtual_address: u64) -> Option<(u64, u64)> {
+    unsafe { (&*&raw const PAGE_TABLES).translate(virtual_address) }
 }
 
 pub unsafe fn user_buffer_ok(address: u64, length: usize, required_flags: u64) -> bool {

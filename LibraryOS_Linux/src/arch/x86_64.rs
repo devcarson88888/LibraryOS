@@ -364,6 +364,14 @@ fn encode_tss(tss: &TaskStateSegment) -> (u64, u64) {
     (low, high)
 }
 
+pub unsafe fn write_fs_base(value: u64) {
+    write_msr(IA32_FS_BASE, value);
+}
+
+pub unsafe fn write_gs_base(value: u64) {
+    write_msr(IA32_KERNEL_GS_BASE, value);
+}
+
 unsafe fn read_msr(msr: u32) -> u64 {
     let (low, high): (u32, u32);
     asm!(
@@ -413,6 +421,8 @@ extern "C" fn exception_handler(frame: *const ExceptionFrame) {
     console::write_number(frame.rip);
     console::write(b" cr2=");
     console::write_number(unsafe { read_cr2() });
+    console::write(b" rsp=");
+    console::write_number(frame.rsp);
     console::write(b"\n");
     halt_forever();
 }

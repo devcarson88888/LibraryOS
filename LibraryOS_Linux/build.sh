@@ -18,6 +18,11 @@ usage() {
     printf '  run    Build, then boot the ESP disk in QEMU + OVMF\n'
     printf '  test   Build, then run a QEMU smoke test and check output markers\n'
     printf '\nEnvironment: OVMF_CODE, OVMF_VARS, LIBRARYOS_BOOT=disk|iso\n'
+    printf '  LIBRARYOS_INIT       Override the Linux init ELF\n'
+    printf '  LIBRARYOS_ROOTFS     Package shared libraries from a rootfs directory\n'
+    printf '  LIBRARYOS_LD         Explicit dynamic loader ELF\n'
+    printf '  LIBRARYOS_LIBC       Explicit C library ELF\n'
+    printf '  LIBRARYOS_EXPECT     Additional fixed output marker required by test\n'
     printf 'Local QEMU/OVMF under build/tools are used automatically when present.\n'
 }
 
@@ -27,6 +32,26 @@ native_path() {
         /d/*) printf 'D:%s' "${1:2}" ;;
         /e/*) printf 'E:%s' "${1:2}" ;;
         *) printf '%s' "$1" ;;
+    esac
+}
+
+library_alias() {
+    local lower="${1,,}"
+    local stem
+    case "$lower" in
+        ld-*|ld.*) printf 'LD.SO' ;;
+        libc*) printf 'LIBC.SO' ;;
+        libm*) printf 'LIBM.SO' ;;
+        libpthread*) printf 'LIBPTHR.SO' ;;
+        libdl*) printf 'LIBDL.SO' ;;
+        librt*) printf 'LIBRT.SO' ;;
+        libgcc_s*) printf 'LIBGCC.SO' ;;
+        lib*)
+            stem="${lower%%.*}"
+            [[ ${#stem} -ge 3 && ${#stem} -le 8 ]] || return 1
+            printf '%s.SO' "${stem^^}"
+            ;;
+        *) return 1 ;;
     esac
 }
 
@@ -45,20 +70,78 @@ build_images() {
         exit 1
     fi
 
+    local init="${LIBRARYOS_INIT:-$INIT}"
+    local -a extra_args=()
+    local -A seen_aliases=()
+    local rootfs="${LIBRARYOS_ROOTFS:-}"
+    local library alias
+
+    add_library() {
+        local path="$1"
+        local forced_alias="${2:-}"
+        [[ -f "$path" ]] || { printf 'error: library not found: %s\n' "$path" >&2; exit 1; }
+        if [[ -n "$forced_alias" ]]; then
+            alias="$forced_alias"
+        else
+            alias="$(library_alias "${path##*/}")" || {
+                printf 'error: cannot create a FAT alias for %s\n' "$path" >&2
+                exit 1
+            }
+        fi
+        if [[ -z "${seen_aliases[$alias]:-}" ]]; then
+            seen_aliases[$alias]=1
+            extra_args+=("$alias=$path")
+        fi
+    }
+
+    if [[ -n "$rootfs" ]]; then
+        [[ -d "$rootfs" ]] || { printf 'error: LIBRARYOS_ROOTFS is not a directory: %s\n' "$rootfs" >&2; exit 1; }
+        local loader=""
+        for library in \
+            "$rootfs"/lib64/ld-linux-x86-64.so.2 \
+            "$rootfs"/lib/ld-linux-x86-64.so.2 \
+            "$rootfs"/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 \
+            "$rootfs"/lib/ld-musl-x86_64.so.1 \
+            "$rootfs"/usr/lib/ld-musl-x86_64.so.1; do
+            if [[ -f "$library" ]]; then
+                loader="$library"
+                break
+            fi
+        done
+        [[ -n "$loader" ]] || { printf 'error: no supported dynamic loader found in %s\n' "$rootfs" >&2; exit 1; }
+        add_library "$loader" LD.SO
+        shopt -s nullglob
+        for library in \
+            "$rootfs"/lib/lib*.so* \
+            "$rootfs"/lib64/lib*.so* \
+            "$rootfs"/lib/*/lib*.so* \
+            "$rootfs"/usr/lib/lib*.so*; do
+            if alias="$(library_alias "${library##*/}")"; then
+                add_library "$library" "$alias"
+            fi
+        done
+        shopt -u nullglob
+    fi
+    [[ -z "${LIBRARYOS_LD:-}" ]] || add_library "$LIBRARYOS_LD" LD.SO
+    [[ -z "${LIBRARYOS_LIBC:-}" ]] || add_library "$LIBRARYOS_LIBC" LIBC.SO
+
     mkdir -p "$BUILD"
     (cd "$ROOT" && cargo build --release)
     test -s "$EFI" || { printf 'error: EFI image was not produced\n' >&2; exit 1; }
-    test -s "$INIT" || { printf 'error: static init ELF was not produced\n' >&2; exit 1; }
+    test -s "$init" || { printf 'error: Linux init ELF was not produced\n' >&2; exit 1; }
 
     rustc --edition=2021 -O "$ROOT/tools/mkimage.rs" -o "$BUILD/mkimage"
-    "$BUILD/mkimage" "$EFI" "$INIT" "$BUILD"
+    "$BUILD/mkimage" "$EFI" "$init" "$BUILD" "${extra_args[@]}"
 
     mkdir -p "$ROOT/assets/boot/EFI/BOOT" "$ROOT/assets/boot/LIBOS"
     cp "$EFI" "$ROOT/assets/boot/EFI/BOOT/BOOTX64.EFI"
-    cp "$INIT" "$ROOT/assets/boot/LIBOS/INIT"
+    cp "$init" "$ROOT/assets/boot/LIBOS/INIT"
+    for argument in "${extra_args[@]}"; do
+        cp "${argument#*=}" "$ROOT/assets/boot/LIBOS/${argument%%=*}"
+    done
 
     printf '\nBuilt artifacts:\n'
-    ls -lh "$EFI" "$INIT" "$DISK" "$ISO"
+    ls -lh "$EFI" "$init" "$DISK" "$ISO"
 }
 
 find_ovmf() {
@@ -161,13 +244,24 @@ test_qemu() {
     local boot="${LIBRARYOS_BOOT:-disk}"
     local log="$BUILD/qemu-serial-$boot.log"
     local latest="$BUILD/qemu-serial.log"
+    local expected="${LIBRARYOS_EXPECT:-}"
     rm -f "$log" "$latest"
     qemu_command "file:$(native_path "$log")"
     "${QEMU[@]}" &
     local pid=$!
     local attempt
     for attempt in {1..240}; do
-        if [[ -f "$log" ]] && grep -q 'LibraryOS: process exited with status 0' "$log"; then
+        if [[ -f "$log" ]] && grep -Eq 'LibraryOS: (CPU exception|panic|ELF load failed|ExitBootServices failed|process exited with status [1-9][0-9]*)|using embedded init ELF' "$log"; then
+            kill "$pid" 2>/dev/null || true
+            wait "$pid" 2>/dev/null || true
+            cp "$log" "$latest"
+            printf 'QEMU smoke test failed before the success marker.\n\n' >&2
+            cat "$log"
+            return 1
+        fi
+        if [[ -f "$log" ]] \
+            && grep -Fq 'LibraryOS: process exited with status 0' "$log" \
+            && { [[ -z "$expected" ]] || grep -Fq "$expected" "$log"; }; then
             kill "$pid" 2>/dev/null || true
             wait "$pid" 2>/dev/null || true
             cp "$log" "$latest"

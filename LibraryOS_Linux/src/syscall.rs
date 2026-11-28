@@ -1,29 +1,115 @@
+use crate::arch::x86_64;
 use crate::console;
 use crate::memory::{self, NO_EXECUTE, PAGE_SIZE, PRESENT, USER, WRITABLE};
+use crate::vfs;
 
+const SYS_GETDENTS64: u64 = 217;
+const SYS_GETCWD: u64 = 79;
+const SYS_CHDIR: u64 = 80;
+const SYS_FCHDIR: u64 = 81;
+const SYS_GETDTABLESIZE: u64 = 169;
+const SYS_SCHED_GETAFFINITY: u64 = 204;
 const SYS_READ: u64 = 0;
 const SYS_WRITE: u64 = 1;
 const SYS_OPEN: u64 = 2;
+const SYS_CLOSE: u64 = 3;
+const SYS_STAT: u64 = 4;
+const SYS_FSTAT: u64 = 5;
+const SYS_LSTAT: u64 = 6;
+const SYS_LSEEK: u64 = 8;
 const SYS_MMAP: u64 = 9;
+const SYS_MPROTECT: u64 = 10;
+const SYS_MUNMAP: u64 = 11;
+const SYS_BRK: u64 = 12;
+const SYS_RT_SIGACTION: u64 = 13;
+const SYS_RT_SIGPROCMASK: u64 = 14;
+const SYS_IOCTL: u64 = 16;
+const SYS_PREAD64: u64 = 17;
+const SYS_READV: u64 = 19;
+const SYS_WRITEV: u64 = 20;
+const SYS_ACCESS: u64 = 21;
+const SYS_SCHED_YIELD: u64 = 24;
+const SYS_MADVISE: u64 = 28;
+const SYS_NANOSLEEP: u64 = 35;
+const SYS_GETPID: u64 = 39;
+const SYS_SIGALTSTACK: u64 = 131;
+const SYS_ARCH_PRCTL: u64 = 158;
+const SYS_GETUID: u64 = 102;
+const SYS_GETGID: u64 = 104;
+const SYS_GETEUID: u64 = 107;
+const SYS_GETEGID: u64 = 108;
+const SYS_GETPPID: u64 = 110;
+const SYS_GETTID: u64 = 186;
+const SYS_TIME: u64 = 201;
+const SYS_FUTEX: u64 = 202;
+const SYS_SET_TID_ADDRESS: u64 = 218;
 const SYS_EXIT: u64 = 60;
 const SYS_EXIT_GROUP: u64 = 231;
+const SYS_TGKILL: u64 = 234;
+const SYS_OPENAT: u64 = 257;
+const SYS_NEWFSTATAT: u64 = 262;
+const SYS_READLINKAT: u64 = 267;
+const SYS_FACCESSAT: u64 = 269;
+const SYS_SET_ROBUST_LIST: u64 = 273;
+const SYS_GETRANDOM: u64 = 318;
+const SYS_CLOCK_GETTIME: u64 = 228;
+const SYS_GETTIMEOFDAY: u64 = 96;
+const SYS_UNAME: u64 = 63;
+const SYS_READLINK: u64 = 89;
+const SYS_PRLIMIT64: u64 = 302;
+const SYS_RSEQ: u64 = 334;
+const SYS_FACCESSAT2: u64 = 439;
 
 const EBADF: i64 = 9;
 const EFAULT: i64 = 14;
 const EINVAL: i64 = 22;
 const EMFILE: i64 = 24;
 const ENAMETOOLONG: i64 = 36;
+const ENOTDIR: i64 = 20;
+const EISDIR: i64 = 21;
 const ENOSYS: i64 = 38;
 const ENOMEM: i64 = 12;
 const ENOENT: i64 = 2;
+const EPERM: i64 = 1;
+const ESRCH: i64 = 3;
 const EROFS: i64 = 30;
+const ERANGE: i64 = 34;
+const ESPIPE: i64 = 29;
 
+const PROT_READ: u64 = 1;
 const PROT_WRITE: u64 = 2;
 const PROT_EXEC: u64 = 4;
+const MAP_SHARED: u64 = 1;
 const MAP_PRIVATE: u64 = 2;
+const MAP_FIXED: u64 = 0x10;
 const MAP_ANONYMOUS: u64 = 0x20;
-const MMAP_BASE: u64 = 0x0000_7000_0000_0000;
+const MAP_DENYWRITE: u64 = 0x800;
+const MAP_NORESERVE: u64 = 0x4000;
+const MAP_FIXED_NOREPLACE: u64 = 0x100000;
+const MMAP_FLAGS: u64 = MAP_SHARED
+    | MAP_PRIVATE
+    | MAP_FIXED
+    | MAP_ANONYMOUS
+    | MAP_DENYWRITE
+    | MAP_NORESERVE
+    | MAP_FIXED_NOREPLACE;
+const MMAP_BASE: u64 = 0x0000_7800_0000_0000;
+const MMAP_LIMIT: u64 = 0x0000_7f00_0000_0000;
 const MAX_MMAP_LENGTH: u64 = 1024 * 1024 * 1024;
+const MAX_FDS: usize = 64;
+const AT_FDCWD: u64 = (-100i64) as u64;
+const AT_EMPTY_PATH: u64 = 0x1000;
+
+const ARCH_SET_GS: u64 = 0x1001;
+const ARCH_SET_FS: u64 = 0x1002;
+const ARCH_GET_FS: u64 = 0x1003;
+const ARCH_GET_GS: u64 = 0x1004;
+const ARCH_SET_CPUID: u64 = 0x1011;
+const ARCH_GET_CPUID: u64 = 0x1012;
+
+const S_IFREG: u32 = 0o100000;
+const S_IFCHR: u32 = 0o020000;
+const S_IFDIR: u32 = 0o040000;
 
 pub(crate) const OS_RELEASE: &[u8] =
     b"NAME=\"LibraryOS\"\nPRETTY_NAME=\"LibraryOS 0.1\"\nID=libraryos\nVERSION_ID=0.1\n";
@@ -54,6 +140,8 @@ enum FileKind {
     Stderr,
     Init,
     OsRelease,
+    Vfs(&'static [u8]),
+    Directory(usize),
 }
 
 #[derive(Clone, Copy)]
@@ -63,15 +151,25 @@ struct OpenFile {
 }
 
 struct Process {
-    files: [Option<OpenFile>; 16],
+    files: [Option<OpenFile>; MAX_FDS],
+    directories: [[u8; 256]; MAX_FDS],
+    fs_base: u64,
+    gs_base: u64,
+    program_break: u64,
+    tid_address: u64,
+    robust_list: u64,
+    random_state: u64,
+    clock: u64,
+    current_directory: [u8; 256],
+    current_directory_length: usize,
 }
 
 static mut PROCESS: Option<Process> = None;
 static mut INIT_IMAGE: &[u8] = b"";
 static mut MMAP_NEXT: u64 = MMAP_BASE;
 
-pub fn init(init_image: &'static [u8]) {
-    let mut files = [None; 16];
+pub fn init(init_image: &'static [u8], program_break: u64) {
+    let mut files = [None; MAX_FDS];
     files[0] = Some(OpenFile {
         kind: FileKind::Stdin,
         offset: 0,
@@ -84,8 +182,22 @@ pub fn init(init_image: &'static [u8]) {
         kind: FileKind::Stderr,
         offset: 0,
     });
+    let mut current_directory = [0; 256];
+    current_directory[0] = b'/';
     unsafe {
-        PROCESS = Some(Process { files });
+        PROCESS = Some(Process {
+            files,
+            directories: [[0; 256]; MAX_FDS],
+            fs_base: 0,
+            gs_base: 0,
+            program_break,
+            tid_address: 0,
+            robust_list: 0,
+            random_state: 0x4c49_4252_4152_4f53,
+            clock: 0,
+            current_directory,
+            current_directory_length: 1,
+        });
         INIT_IMAGE = init_image;
     }
 }
@@ -96,10 +208,53 @@ extern "C" fn rust_syscall_dispatch(frame: *mut SyscallFrame) -> u64 {
     let result = match frame.rax {
         SYS_WRITE => sys_write(frame.rdi, frame.rsi, frame.rdx),
         SYS_READ => sys_read(frame.rdi, frame.rsi, frame.rdx),
+        SYS_PREAD64 => sys_pread64(frame.rdi, frame.rsi, frame.rdx, frame.r10),
+        SYS_WRITEV => sys_writev(frame.rdi, frame.rsi, frame.rdx),
+        SYS_READV => sys_readv(frame.rdi, frame.rsi, frame.rdx),
+        SYS_GETDENTS64 => sys_getdents64(frame.rdi, frame.rsi, frame.rdx),
         SYS_OPEN => sys_open(frame.rdi, frame.rsi),
+        SYS_OPENAT => sys_openat(frame.rdi, frame.rsi, frame.rdx, frame.r10),
+        SYS_CLOSE => sys_close(frame.rdi),
+        SYS_LSEEK => sys_lseek(frame.rdi, frame.rsi, frame.rdx),
+        SYS_STAT | SYS_LSTAT => sys_stat(frame.rdi, frame.rsi),
+        SYS_FSTAT => sys_fstat(frame.rdi, frame.rsi),
+        SYS_NEWFSTATAT => sys_newfstatat(frame.rdi, frame.rsi, frame.rdx, frame.r10),
+        SYS_ACCESS => sys_access(AT_FDCWD, frame.rdi, frame.rsi, 0),
+        SYS_GETCWD => sys_getcwd(frame.rdi, frame.rsi),
+        SYS_CHDIR => sys_chdir(frame.rdi),
+        SYS_FCHDIR => sys_fchdir(frame.rdi),
+        SYS_GETDTABLESIZE => MAX_FDS as i64,
+        SYS_SCHED_GETAFFINITY => sys_sched_getaffinity(frame.rdi, frame.rsi, frame.rdx),
+        SYS_FACCESSAT | SYS_FACCESSAT2 => sys_access(frame.rdi, frame.rsi, frame.rdx, frame.r10),
+        SYS_READLINK => sys_readlink(frame.rdi, frame.rsi, frame.rdx),
+        SYS_READLINKAT => sys_readlinkat(frame.rdi, frame.rsi, frame.rdx, frame.r10),
         SYS_MMAP => sys_mmap(
             frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
         ),
+        SYS_MPROTECT => sys_mprotect(frame.rdi, frame.rsi, frame.rdx),
+        SYS_MUNMAP => sys_munmap(frame.rdi, frame.rsi),
+        SYS_BRK => sys_brk(frame.rdi),
+        SYS_MADVISE => 0,
+        SYS_ARCH_PRCTL => sys_arch_prctl(frame.rdi, frame.rsi),
+        SYS_SET_TID_ADDRESS => sys_set_tid_address(frame.rdi),
+        SYS_SET_ROBUST_LIST => sys_set_robust_list(frame.rdi, frame.rsi),
+        SYS_RSEQ => -ENOSYS,
+        SYS_PRLIMIT64 => sys_prlimit64(frame.rdi, frame.rsi, frame.rdx, frame.r10),
+        SYS_GETRANDOM => sys_getrandom(frame.rdi, frame.rsi, frame.rdx),
+        SYS_UNAME => sys_uname(frame.rdi),
+        SYS_GETPID | SYS_GETTID => 1,
+        SYS_GETPPID => 0,
+        SYS_GETUID | SYS_GETEUID | SYS_GETGID | SYS_GETEGID => 0,
+        SYS_SCHED_YIELD | SYS_NANOSLEEP | SYS_TIME | SYS_GETTIMEOFDAY => {
+            sys_time_like(frame.rdi, frame.rsi)
+        }
+        SYS_CLOCK_GETTIME => sys_clock_gettime(frame.rdi, frame.rsi),
+        SYS_RT_SIGACTION | SYS_RT_SIGPROCMASK | SYS_SIGALTSTACK => 0,
+        SYS_FUTEX => sys_futex(
+            frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
+        ),
+        SYS_IOCTL => -ENOSYS,
+        SYS_TGKILL => -ENOSYS,
         SYS_EXIT | SYS_EXIT_GROUP => sys_exit(frame.rdi),
         number => {
             console::write(b"LibraryOS: unsupported syscall ");
@@ -116,19 +271,42 @@ fn sys_write(fd: u64, buffer: u64, length: u64) -> i64 {
         return -EFAULT;
     }
     let length = length as usize;
-    let Ok(file) = open_file(fd as usize) else {
-        return -EBADF;
+    let file = match open_file(fd as usize) {
+        Ok(file) => file,
+        Err(error) => return error,
     };
-    match file.kind {
-        FileKind::Stdout | FileKind::Stderr => {
-            let Some(bytes) = (unsafe { memory::user_slice(buffer, length) }) else {
-                return -EFAULT;
-            };
-            console::write(bytes);
-            length as i64
-        }
-        _ => -EBADF,
+    if !matches!(file.kind, FileKind::Stdout | FileKind::Stderr) {
+        return -EBADF;
     }
+    let Some(bytes) = (unsafe { memory::user_slice(buffer, length) }) else {
+        return -EFAULT;
+    };
+    console::write(bytes);
+    length as i64
+}
+
+fn sys_writev(fd: u64, iov: u64, count: u64) -> i64 {
+    if count > 1024 {
+        return -EINVAL;
+    }
+    let count = count as usize;
+    let Some(vectors) = (unsafe { memory::user_slice(iov, count * 16) }) else {
+        return -EFAULT;
+    };
+    let mut total = 0usize;
+    for vector in vectors.as_chunks::<16>().0 {
+        let base = u64::from_le_bytes(vector[..8].try_into().unwrap());
+        let length = u64::from_le_bytes(vector[8..].try_into().unwrap());
+        if length > isize::MAX as u64 || total as u64 + length > isize::MAX as u64 {
+            return -EINVAL;
+        }
+        let written = sys_write(fd, base, length);
+        if written < 0 {
+            return written;
+        }
+        total += written as usize;
+    }
+    total as i64
 }
 
 fn sys_read(fd: u64, buffer: u64, length: u64) -> i64 {
@@ -140,103 +318,496 @@ fn sys_read(fd: u64, buffer: u64, length: u64) -> i64 {
         return -EFAULT;
     };
     let fd = fd as usize;
-    if fd == 0 {
+    let mut file = match open_file(fd) {
+        Ok(file) => file,
+        Err(error) => return error,
+    };
+    if matches!(file.kind, FileKind::Stdin) {
         return 0;
     }
-    let Ok(file) = open_file(fd) else {
-        return -EBADF;
-    };
-    let source = match file.kind {
-        FileKind::Init => unsafe { INIT_IMAGE },
-        FileKind::OsRelease => OS_RELEASE,
-        _ => return -EBADF,
-    };
+    if matches!(file.kind, FileKind::Directory(..)) {
+        return -EISDIR;
+    }
+    let source = file_data(file.kind);
     let count = length.min(source.len().saturating_sub(file.offset));
     destination[..count].copy_from_slice(&source[file.offset..file.offset + count]);
-    if let Some(open) = unsafe {
-        (&mut *&raw mut PROCESS)
-            .as_mut()
-            .and_then(|process| process.files[fd].as_mut())
-    } {
-        open.offset += count;
+    file.offset += count;
+    if let Some(open) = open_file_mut(fd) {
+        *open = Some(file);
     }
     count as i64
 }
 
+fn sys_pread64(fd: u64, buffer: u64, length: u64, offset: u64) -> i64 {
+    if length > isize::MAX as u64 || offset > isize::MAX as u64 {
+        return -EINVAL;
+    }
+    let length = length as usize;
+    let offset = offset as usize;
+    let Some(destination) = (unsafe { memory::user_slice_mut(buffer, length) }) else {
+        return -EFAULT;
+    };
+    let file = match open_file(fd as usize) {
+        Ok(file) => file,
+        Err(error) => return error,
+    };
+    if matches!(file.kind, FileKind::Stdin) {
+        return 0;
+    }
+    if matches!(file.kind, FileKind::Directory(..)) {
+        return -EISDIR;
+    }
+    let source = file_data(file.kind);
+    if offset >= source.len() {
+        return 0;
+    }
+    let count = length.min(source.len() - offset);
+    destination[..count].copy_from_slice(&source[offset..offset + count]);
+    count as i64
+}
+
+fn sys_readv(fd: u64, iov: u64, count: u64) -> i64 {
+    if count > 1024 {
+        return -EINVAL;
+    }
+    let count = count as usize;
+    let Some(vectors) = (unsafe { memory::user_slice(iov, count * 16) }) else {
+        return -EFAULT;
+    };
+    let mut total = 0usize;
+    for vector in vectors.as_chunks::<16>().0 {
+        let base = u64::from_le_bytes(vector[..8].try_into().unwrap());
+        let length = u64::from_le_bytes(vector[8..].try_into().unwrap());
+        let read = sys_read(fd, base, length);
+        if read < 0 {
+            return read;
+        }
+        total += read as usize;
+        if read as usize != length as usize {
+            break;
+        }
+    }
+    total as i64
+}
+
+fn sys_getdents64(fd: u64, buffer: u64, count: u64) -> i64 {
+    if count == 0 || count > isize::MAX as u64 {
+        return -EINVAL;
+    }
+    let count = count as usize;
+    let Some(destination) = (unsafe { memory::user_slice_mut(buffer, count) }) else {
+        return -EFAULT;
+    };
+    let mut file = match open_file(fd as usize) {
+        Ok(file) => file,
+        Err(error) => return error,
+    };
+    let FileKind::Directory(index) = file.kind else {
+        return -ENOTDIR;
+    };
+    let Some(path) = directory_path(index) else {
+        return -EBADF;
+    };
+    let Some((entries, entry_count)) = vfs::directory_entries(path) else {
+        return -ENOENT;
+    };
+    let mut cursor = 0usize;
+    let mut written = 0usize;
+    let position = file.offset;
+    let mut next_offset = position;
+    for entry in &entries[..entry_count] {
+        let name_length = entry.name_length + 1;
+        let record_length = (19 + name_length + 7) & !7;
+        if position >= cursor + record_length {
+            cursor += record_length;
+            continue;
+        }
+        if position > cursor || written + record_length > count {
+            break;
+        }
+        let record = &mut destination[written..written + record_length];
+        record.fill(0);
+        write_u64(record, 0, cursor as u64 + 3);
+        write_u64(record, 8, (cursor + record_length) as u64);
+        write_u16(record, 16, record_length as u16);
+        record[18] = if entry.directory { 4 } else { 8 };
+        record[19..19 + entry.name_length].copy_from_slice(&entry.name[..entry.name_length]);
+        written += record_length;
+        next_offset = cursor + record_length;
+        cursor += record_length;
+    }
+    if written == 0 && position < cursor {
+        return -EINVAL;
+    }
+    file.offset = next_offset;
+    if let Some(open) = open_file_mut(fd as usize) {
+        *open = Some(file);
+    }
+    written as i64
+}
+
 fn sys_open(path_pointer: u64, flags: u64) -> i64 {
+    sys_openat(AT_FDCWD, path_pointer, flags, 0)
+}
+
+fn sys_openat(dirfd: u64, path_pointer: u64, flags: u64, _mode: u64) -> i64 {
     if flags & 3 != 0 {
         return -EROFS;
     }
-    let mut path = [0u8; 256];
-    let mut length = 0usize;
-    loop {
-        if length == path.len() {
-            return -ENAMETOOLONG;
-        }
-        let Some(byte) = (unsafe { memory::read_user_byte(path_pointer + length as u64) }) else {
-            return -EFAULT;
-        };
-        if byte == 0 {
-            break;
-        }
-        path[length] = byte;
-        length += 1;
-    }
-
-    let kind = if path_matches(&path[..length], b"/init") || path_matches(&path[..length], b"init")
-    {
+    let (path, path_length) = match resolve_user_path(dirfd, path_pointer) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let path = &path[..path_length];
+    let kind = if path_matches(path, b"/init") {
         FileKind::Init
-    } else if path_matches(&path[..length], b"/etc/os-release") {
+    } else if path_matches(path, b"/etc/os-release") {
         FileKind::OsRelease
+    } else if let Some(data) = vfs::lookup(path) {
+        FileKind::Vfs(data)
+    } else if vfs::is_directory(path) {
+        return match allocate_directory_fd(path) {
+            Some(fd) => fd as i64,
+            None => -EMFILE,
+        };
     } else {
         return -ENOENT;
     };
+    if flags & 0x10000 != 0 && !matches!(kind, FileKind::Directory(..)) {
+        return -ENOTDIR;
+    }
+    match allocate_fd(kind) {
+        Some(fd) => fd as i64,
+        None => -EMFILE,
+    }
+}
 
-    let process = unsafe {
-        (&mut *&raw mut PROCESS)
-            .as_mut()
-            .expect("syscall table is not initialized")
+fn sys_close(fd: u64) -> i64 {
+    let fd = fd as usize;
+    if fd < 3 {
+        return 0;
+    }
+    match open_file_mut(fd) {
+        Some(file) => {
+            *file = None;
+            0
+        }
+        None => -EBADF,
+    }
+}
+
+fn sys_lseek(fd: u64, offset: u64, whence: u64) -> i64 {
+    let fd = fd as usize;
+    let mut file = match open_file(fd) {
+        Ok(file) => file,
+        Err(error) => return error,
     };
-    for fd in 3..process.files.len() {
-        if process.files[fd].is_none() {
-            process.files[fd] = Some(OpenFile { kind, offset: 0 });
-            return fd as i64;
+    if matches!(
+        file.kind,
+        FileKind::Stdin | FileKind::Stdout | FileKind::Stderr
+    ) {
+        return -ESPIPE;
+    }
+    if matches!(file.kind, FileKind::Directory(..)) {
+        let requested = offset as i64;
+        let new_offset = match whence {
+            0 => requested,
+            1 => file.offset as i64 + requested,
+            _ => return -EINVAL,
+        };
+        if new_offset < 0 {
+            return -EINVAL;
+        }
+        file.offset = new_offset as usize;
+        if let Some(open) = open_file_mut(fd) {
+            *open = Some(file);
+        }
+        return new_offset;
+    }
+    let length = file_data(file.kind).len() as i64;
+    let requested = offset as i64;
+    let new_offset = match whence {
+        0 => requested,
+        1 => file.offset as i64 + requested,
+        2 => length + requested,
+        _ => return -EINVAL,
+    };
+    if new_offset < 0 {
+        return -EINVAL;
+    }
+    file.offset = new_offset as usize;
+    if let Some(open) = open_file_mut(fd) {
+        *open = Some(file);
+    }
+    new_offset
+}
+
+fn sys_stat(path_pointer: u64, stat_pointer: u64) -> i64 {
+    let (path, path_length) = match resolve_user_path(AT_FDCWD, path_pointer) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let path = &path[..path_length];
+    write_path_stat(path, stat_pointer)
+}
+
+fn sys_fstat(fd: u64, stat_pointer: u64) -> i64 {
+    let file = match open_file(fd as usize) {
+        Ok(file) => file,
+        Err(error) => return error,
+    };
+    let (mode, length) = match file.kind {
+        FileKind::Stdin | FileKind::Stdout | FileKind::Stderr => (S_IFCHR | 0o666, 0),
+        FileKind::Init | FileKind::OsRelease => (S_IFREG | 0o444, file_data(file.kind).len()),
+        FileKind::Vfs(data) => (S_IFREG | 0o555, data.len()),
+        FileKind::Directory(..) => (S_IFDIR | 0o555, 0),
+    };
+    write_stat(stat_pointer, mode, length, fd + 1)
+}
+
+fn sys_newfstatat(dirfd: u64, path_pointer: u64, stat_pointer: u64, flags: u64) -> i64 {
+    if flags & AT_EMPTY_PATH != 0 {
+        if path_pointer == 0 {
+            return sys_fstat(dirfd, stat_pointer);
+        }
+        let Some(first) = (unsafe { memory::read_user_byte(path_pointer) }) else {
+            return -EFAULT;
+        };
+        if first == 0 {
+            return sys_fstat(dirfd, stat_pointer);
         }
     }
-    -EMFILE
+    let (path, path_length) = match resolve_user_path(dirfd, path_pointer) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let path = &path[..path_length];
+    write_path_stat(path, stat_pointer)
+}
+
+fn sys_getcwd(buffer: u64, size: u64) -> i64 {
+    if size < 2 {
+        return -ERANGE;
+    }
+    if size > isize::MAX as u64 {
+        return -EINVAL;
+    }
+    let process = unsafe { &*&raw const PROCESS };
+    let Some(process) = process.as_ref() else {
+        return -ENOSYS;
+    };
+    let length = process.current_directory_length;
+    if length + 1 > size as usize {
+        return -ERANGE;
+    }
+    let Some(destination) = (unsafe { memory::user_slice_mut(buffer, length + 1) }) else {
+        return -EFAULT;
+    };
+    destination[..length].copy_from_slice(&process.current_directory[..length]);
+    destination[length] = 0;
+    (length + 1) as i64
+}
+
+fn sys_chdir(path_pointer: u64) -> i64 {
+    let (path, path_length) = match resolve_user_path(AT_FDCWD, path_pointer) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    if !vfs::is_directory(&path[..path_length]) {
+        return -ENOTDIR;
+    }
+    set_current_directory(&path[..path_length])
+}
+
+fn sys_fchdir(fd: u64) -> i64 {
+    let file = match open_file(fd as usize) {
+        Ok(file) => file,
+        Err(error) => return error,
+    };
+    let FileKind::Directory(index) = file.kind else {
+        return -ENOTDIR;
+    };
+    let Some(path) = directory_path(index) else {
+        return -EBADF;
+    };
+    set_current_directory(path)
+}
+
+fn set_current_directory(path: &[u8]) -> i64 {
+    let Some((canonical, canonical_length)) = vfs::canonicalize(path) else {
+        return -ENAMETOOLONG;
+    };
+    if let Some(process) = unsafe { (&mut *&raw mut PROCESS).as_mut() } {
+        process.current_directory = canonical;
+        process.current_directory_length = canonical_length;
+        0
+    } else {
+        -ENOSYS
+    }
+}
+
+fn sys_sched_getaffinity(pid: u64, size: u64, mask: u64) -> i64 {
+    if pid != 0 && pid != 1 {
+        return -ESRCH;
+    }
+    if size < 8 || size > isize::MAX as u64 {
+        return -EINVAL;
+    }
+    let Some(destination) = (unsafe { memory::user_slice_mut(mask, size as usize) }) else {
+        return -EFAULT;
+    };
+    destination.fill(0);
+    destination[..8].copy_from_slice(&1u64.to_le_bytes());
+    size as i64
+}
+
+fn sys_access(dirfd: u64, path_pointer: u64, _mode: u64, _flags: u64) -> i64 {
+    let (path, path_length) = match resolve_user_path(dirfd, path_pointer) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let path = &path[..path_length];
+    if path_exists(path) {
+        0
+    } else {
+        -ENOENT
+    }
+}
+
+fn sys_readlink(path_pointer: u64, buffer: u64, length: u64) -> i64 {
+    sys_readlinkat(AT_FDCWD, path_pointer, buffer, length)
+}
+
+fn sys_readlinkat(dirfd: u64, path_pointer: u64, buffer: u64, length: u64) -> i64 {
+    let (path, path_length) = match resolve_user_path(dirfd, path_pointer) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let path = &path[..path_length];
+    if !path_matches(path, b"/proc/self/exe") {
+        return -EINVAL;
+    }
+    let target = b"/init";
+    let count = (length as usize).min(target.len());
+    let Some(destination) = (unsafe { memory::user_slice_mut(buffer, length as usize) }) else {
+        return -EFAULT;
+    };
+    destination[..count].copy_from_slice(&target[..count]);
+    count as i64
 }
 
 fn sys_mmap(address: u64, length: u64, protection: u64, flags: u64, fd: u64, offset: u64) -> i64 {
     if length == 0
         || length > MAX_MMAP_LENGTH
-        || protection == 0
         || protection & !7 != 0
-        || offset != 0
-        || fd != u64::MAX
+        || !offset.is_multiple_of(PAGE_SIZE as u64)
+        || flags & !MMAP_FLAGS != 0
+        || flags & (MAP_SHARED | MAP_PRIVATE) == 0
+        || flags & MAP_SHARED != 0 && flags & MAP_PRIVATE != 0
+        || flags & MAP_FIXED != 0 && flags & MAP_FIXED_NOREPLACE != 0
     {
         return -EINVAL;
     }
-    if flags & MAP_ANONYMOUS == 0
-        || flags & !(MAP_ANONYMOUS | MAP_PRIVATE) != 0
-        || flags & MAP_PRIVATE == 0
-    {
-        return -EINVAL;
-    }
-    if address != 0 {
+    let anonymous = flags & MAP_ANONYMOUS != 0;
+    let source = if anonymous {
+        None
+    } else {
+        match open_file(fd as usize) {
+            Ok(file) if matches!(file.kind, FileKind::Directory(..)) => return -ENOTDIR,
+            Ok(file)
+                if !matches!(
+                    file.kind,
+                    FileKind::Stdin | FileKind::Stdout | FileKind::Stderr
+                ) =>
+            {
+                Some(file_data(file.kind))
+            }
+            Ok(_) => return -EBADF,
+            Err(error) => return error,
+        }
+    };
+    let pages = (length as usize).div_ceil(PAGE_SIZE);
+    let Some(mapping_length) = pages.checked_mul(PAGE_SIZE) else {
+        return -ENOMEM;
+    };
+    let mapping_length = mapping_length as u64;
+    let fixed = flags & MAP_FIXED != 0;
+    let fixed_noreplace = flags & MAP_FIXED_NOREPLACE != 0;
+    if (fixed || fixed_noreplace) && (address == 0 || !address.is_multiple_of(PAGE_SIZE as u64)) {
         return -EINVAL;
     }
 
-    let pages = (length as usize).div_ceil(PAGE_SIZE);
-    let mapping_length = (pages * PAGE_SIZE) as u64;
-    let start = unsafe { MMAP_NEXT };
-    if start < MMAP_BASE
-        || start
-            .checked_add(mapping_length)
-            .is_none_or(|end| end >= 0x0000_8000_0000_0000)
-    {
+    let start = if fixed || fixed_noreplace {
+        address
+    } else {
+        match find_mmap_address(mapping_length) {
+            Some(start) => start,
+            None => return -ENOMEM,
+        }
+    };
+    if !valid_mapping_range(start, mapping_length) {
+        return -EINVAL;
+    }
+    if fixed_noreplace && !memory::user_range_free(start, mapping_length as usize) {
         return -ENOMEM;
     }
+    if fixed {
+        memory::unmap_user_range(start, mapping_length as usize);
+    }
 
+    let page_flags = PRESENT
+        | USER
+        | if protection & PROT_WRITE != 0 {
+            WRITABLE
+        } else {
+            0
+        }
+        | if protection & PROT_EXEC == 0 {
+            NO_EXECUTE
+        } else {
+            0
+        };
+    let mut mapped = 0usize;
+    while mapped < pages {
+        let page_address = start + (mapped * PAGE_SIZE) as u64;
+        let Some(frame) = memory::allocate_frame() else {
+            memory::unmap_user_range(start, mapped * PAGE_SIZE);
+            return -ENOMEM;
+        };
+        unsafe { memory::zero_physical(frame) };
+        if let Some(data) = source {
+            let file_offset = offset as usize + mapped * PAGE_SIZE;
+            if file_offset < data.len() {
+                let count = (data.len() - file_offset).min(PAGE_SIZE);
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        data.as_ptr().add(file_offset),
+                        frame as *mut u8,
+                        count,
+                    );
+                }
+            }
+        }
+        if memory::map_page(page_address, frame, page_flags).is_err() {
+            memory::free_frame(frame);
+            memory::unmap_user_range(start, mapped * PAGE_SIZE);
+            return -ENOMEM;
+        }
+        mapped += 1;
+    }
+    if !fixed && !fixed_noreplace {
+        unsafe { MMAP_NEXT = start + mapping_length };
+    }
+    start as i64
+}
+
+fn sys_mprotect(address: u64, length: u64, protection: u64) -> i64 {
+    if length == 0 || !address.is_multiple_of(PAGE_SIZE as u64) || protection & !7 != 0 {
+        return -EINVAL;
+    }
+    if !valid_mapping_range(address, length) {
+        return -EINVAL;
+    }
     let flags = PRESENT
         | USER
         | if protection & PROT_WRITE != 0 {
@@ -249,18 +820,244 @@ fn sys_mmap(address: u64, length: u64, protection: u64, flags: u64, fd: u64, off
         } else {
             0
         };
-    for index in 0..pages {
-        let Some(frame) = memory::allocate_frame() else {
-            return -ENOMEM;
-        };
-        unsafe { memory::zero_physical(frame) };
-        if memory::map_page(start + (index * PAGE_SIZE) as u64, frame, flags).is_err() {
-            memory::free_frame(frame);
-            return -ENOMEM;
-        }
+    match memory::protect_user_range(address, length as usize, flags) {
+        Ok(()) => 0,
+        Err(_) => -ENOMEM,
     }
-    unsafe { MMAP_NEXT = start + mapping_length };
-    start as i64
+}
+
+fn sys_munmap(address: u64, length: u64) -> i64 {
+    if length == 0 {
+        return -EINVAL;
+    }
+    let start = address & !(PAGE_SIZE as u64 - 1);
+    let Some(requested_end) = address.checked_add(length) else {
+        return -EINVAL;
+    };
+    if start >= 0x0000_8000_0000_0000 {
+        return -EINVAL;
+    }
+    let end = requested_end.min(0x0000_8000_0000_0000);
+    memory::unmap_user_range(start, (end - start) as usize);
+    0
+}
+
+fn sys_brk(address: u64) -> i64 {
+    let current = unsafe {
+        (&*&raw const PROCESS)
+            .as_ref()
+            .map_or(0, |process| process.program_break)
+    };
+    if address == 0 {
+        return current as i64;
+    }
+    if !valid_mapping_range(address, 1) {
+        return current as i64;
+    }
+    let old_page = align_up_address(current);
+    let new_page = align_up_address(address);
+    if new_page > old_page {
+        if !memory::user_range_free(old_page, (new_page - old_page) as usize) {
+            return current as i64;
+        }
+        if map_anonymous_range(
+            old_page,
+            (new_page - old_page) as usize,
+            PROT_READ | PROT_WRITE,
+        )
+        .is_err()
+        {
+            return current as i64;
+        }
+    } else if new_page < old_page {
+        memory::unmap_user_range(new_page, (old_page - new_page) as usize);
+    }
+    if let Some(process) = unsafe { (&mut *&raw mut PROCESS).as_mut() } {
+        process.program_break = address;
+    }
+    address as i64
+}
+
+fn sys_arch_prctl(code: u64, address: u64) -> i64 {
+    let process = unsafe { &mut *&raw mut PROCESS };
+    let Some(process) = process.as_mut() else {
+        return -ENOSYS;
+    };
+    match code {
+        ARCH_SET_FS => {
+            if !is_user_address(address) {
+                return -EINVAL;
+            }
+            process.fs_base = address;
+            unsafe { x86_64::write_fs_base(address) };
+            0
+        }
+        ARCH_SET_GS => {
+            if !is_user_address(address) {
+                return -EINVAL;
+            }
+            process.gs_base = address;
+            unsafe { x86_64::write_gs_base(address) };
+            0
+        }
+        ARCH_GET_FS | ARCH_GET_GS => {
+            let value = if code == ARCH_GET_FS {
+                process.fs_base
+            } else {
+                process.gs_base
+            };
+            let Some(destination) = (unsafe { memory::user_slice_mut(address, 8) }) else {
+                return -EFAULT;
+            };
+            destination.copy_from_slice(&value.to_le_bytes());
+            0
+        }
+        ARCH_SET_CPUID => 0,
+        ARCH_GET_CPUID => {
+            let Some(destination) = (unsafe { memory::user_slice_mut(address, 8) }) else {
+                return -EFAULT;
+            };
+            destination.copy_from_slice(&1u64.to_le_bytes());
+            0
+        }
+        _ => -EINVAL,
+    }
+}
+
+fn sys_set_tid_address(address: u64) -> i64 {
+    if unsafe { memory::user_slice_mut(address, 4) }.is_none() {
+        return -EFAULT;
+    }
+    if let Some(process) = unsafe { (&mut *&raw mut PROCESS).as_mut() } {
+        process.tid_address = address;
+    }
+    1
+}
+
+fn sys_set_robust_list(address: u64, length: u64) -> i64 {
+    if address != 0 && !unsafe { memory::user_buffer_ok(address, length as usize, USER) } {
+        return -EFAULT;
+    }
+    if let Some(process) = unsafe { (&mut *&raw mut PROCESS).as_mut() } {
+        process.robust_list = address;
+    }
+    0
+}
+
+fn sys_prlimit64(pid: u64, resource: u64, new_limit: u64, old_limit: u64) -> i64 {
+    if pid != 0 {
+        return -EINVAL;
+    }
+    let (current, maximum) = match resource {
+        1 => (1024 * 1024 * 1024, u64::MAX),
+        3 => (8 * 1024 * 1024, u64::MAX),
+        7 => (MAX_FDS as u64, MAX_FDS as u64),
+        _ => (u64::MAX, u64::MAX),
+    };
+    if new_limit != 0 {
+        return -EPERM;
+    }
+    if old_limit != 0 {
+        let Some(destination) = (unsafe { memory::user_slice_mut(old_limit, 16) }) else {
+            return -EFAULT;
+        };
+        destination[..8].copy_from_slice(&current.to_le_bytes());
+        destination[8..].copy_from_slice(&maximum.to_le_bytes());
+    }
+    0
+}
+
+fn sys_getrandom(buffer: u64, length: u64, _flags: u64) -> i64 {
+    if length > isize::MAX as u64 {
+        return -EFAULT;
+    }
+    let length = length as usize;
+    let Some(destination) = (unsafe { memory::user_slice_mut(buffer, length) }) else {
+        return -EFAULT;
+    };
+    let process = unsafe { &mut *&raw mut PROCESS };
+    let Some(process) = process.as_mut() else {
+        return -ENOSYS;
+    };
+    for chunk in destination.chunks_mut(8) {
+        process.random_state ^= process.random_state << 13;
+        process.random_state ^= process.random_state >> 7;
+        process.random_state ^= process.random_state << 17;
+        let bytes = process.random_state.to_le_bytes();
+        chunk.copy_from_slice(&bytes[..chunk.len()]);
+    }
+    length as i64
+}
+
+fn sys_uname(address: u64) -> i64 {
+    let Some(destination) = (unsafe { memory::user_slice_mut(address, 6 * 65) }) else {
+        return -EFAULT;
+    };
+    destination.fill(0);
+    for (index, value) in [
+        b"LibraryOS".as_slice(),
+        b"libraryos".as_slice(),
+        b"0.1".as_slice(),
+        b"0.1".as_slice(),
+        b"x86_64".as_slice(),
+        b"LibraryOS".as_slice(),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let start = index * 65;
+        destination[start..start + value.len()].copy_from_slice(value);
+    }
+    0
+}
+
+fn sys_time_like(time_pointer: u64, timezone_pointer: u64) -> i64 {
+    if time_pointer != 0 {
+        let Some(destination) = (unsafe { memory::user_slice_mut(time_pointer, 16) }) else {
+            return -EFAULT;
+        };
+        destination.fill(0);
+    }
+    if timezone_pointer != 0 && unsafe { memory::user_slice_mut(timezone_pointer, 8) }.is_none() {
+        return -EFAULT;
+    }
+    0
+}
+
+fn sys_clock_gettime(clock_id: u64, timespec_pointer: u64) -> i64 {
+    if clock_id > 1 {
+        return -EINVAL;
+    }
+    let process = unsafe { &mut *&raw mut PROCESS };
+    let Some(process) = process.as_mut() else {
+        return -ENOSYS;
+    };
+    process.clock = process.clock.wrapping_add(1_000_000);
+    let Some(destination) = (unsafe { memory::user_slice_mut(timespec_pointer, 16) }) else {
+        return -EFAULT;
+    };
+    let seconds = process.clock / 1_000_000_000;
+    let nanoseconds = process.clock % 1_000_000_000;
+    destination[..8].copy_from_slice(&seconds.to_le_bytes());
+    destination[8..].copy_from_slice(&nanoseconds.to_le_bytes());
+    0
+}
+
+fn sys_futex(
+    address: u64,
+    operation: u64,
+    _value: u64,
+    _timeout: u64,
+    _value2: u64,
+    _value3: u64,
+) -> i64 {
+    if operation & 0x7f == 0 {
+        return -EINVAL;
+    }
+    if !unsafe { memory::user_buffer_ok(address, 4, USER) } {
+        return -EFAULT;
+    }
+    0
 }
 
 fn sys_exit(status: u64) -> ! {
@@ -268,6 +1065,16 @@ fn sys_exit(status: u64) -> ! {
     console::write_number(status);
     console::write(b"\n");
     crate::shell::run()
+}
+
+fn file_data(kind: FileKind) -> &'static [u8] {
+    match kind {
+        FileKind::Init => unsafe { INIT_IMAGE },
+        FileKind::OsRelease => OS_RELEASE,
+        FileKind::Vfs(data) => data,
+        FileKind::Directory(..) => &[],
+        FileKind::Stdin | FileKind::Stdout | FileKind::Stderr => &[],
+    }
 }
 
 fn open_file(fd: usize) -> Result<OpenFile, i64> {
@@ -279,6 +1086,214 @@ fn open_file(fd: usize) -> Result<OpenFile, i64> {
     }
 }
 
+fn open_file_mut(fd: usize) -> Option<&'static mut Option<OpenFile>> {
+    unsafe {
+        (&mut *&raw mut PROCESS)
+            .as_mut()
+            .and_then(|process| process.files.get_mut(fd))
+    }
+}
+
+fn allocate_fd(kind: FileKind) -> Option<usize> {
+    let process = unsafe { (&mut *&raw mut PROCESS).as_mut()? };
+    for fd in 3..process.files.len() {
+        if process.files[fd].is_none() {
+            process.files[fd] = Some(OpenFile { kind, offset: 0 });
+            return Some(fd);
+        }
+    }
+    None
+}
+
+fn resolve_user_path(dirfd: u64, pointer: u64) -> Result<([u8; 256], usize), i64> {
+    let (path, path_length) = read_user_path(pointer)?;
+    if path_length == 0 {
+        return Err(-ENOENT);
+    }
+    if path[0] == b'/' {
+        return vfs::canonicalize(&path[..path_length]).ok_or(-ENAMETOOLONG);
+    }
+    let (base, base_length) = if dirfd == AT_FDCWD {
+        let process = unsafe { &*&raw const PROCESS };
+        let process = process.as_ref().ok_or(-ENOSYS)?;
+        (process.current_directory, process.current_directory_length)
+    } else {
+        let file = open_file(dirfd as usize)?;
+        match file.kind {
+            FileKind::Directory(index) => {
+                let Some(path) = directory_path(index) else {
+                    return Err(-EBADF);
+                };
+                let mut base = [0u8; 256];
+                base[..path.len()].copy_from_slice(path);
+                (base, path.len())
+            }
+            _ => return Err(-ENOTDIR),
+        }
+    };
+    if base_length + 1 + path_length >= 256 {
+        return Err(-ENAMETOOLONG);
+    }
+    let mut joined = [0u8; 256];
+    joined[..base_length].copy_from_slice(&base[..base_length]);
+    if base_length == 0 || base[base_length - 1] != b'/' {
+        joined[base_length] = b'/';
+        joined[base_length + 1..base_length + 1 + path_length]
+            .copy_from_slice(&path[..path_length]);
+        vfs::canonicalize(&joined[..base_length + 1 + path_length]).ok_or(-ENAMETOOLONG)
+    } else {
+        joined[base_length..base_length + path_length].copy_from_slice(&path[..path_length]);
+        vfs::canonicalize(&joined[..base_length + path_length]).ok_or(-ENAMETOOLONG)
+    }
+}
+
+fn allocate_directory_fd(path: &[u8]) -> Option<usize> {
+    let process = unsafe { (&mut *&raw mut PROCESS).as_mut()? };
+    for fd in 3..MAX_FDS {
+        if process.files[fd].is_none() {
+            process.directories[fd][..path.len()].copy_from_slice(path);
+            process.files[fd] = Some(OpenFile {
+                kind: FileKind::Directory(fd),
+                offset: 0,
+            });
+            return Some(fd);
+        }
+    }
+    None
+}
+
+fn directory_path(index: usize) -> Option<&'static [u8]> {
+    let process = unsafe { (&*&raw const PROCESS).as_ref()? };
+    let bytes = process.directories.get(index)?;
+    let length = bytes.iter().position(|&byte| byte == 0)?;
+    Some(&bytes[..length])
+}
+
+fn read_user_path(pointer: u64) -> Result<([u8; 256], usize), i64> {
+    let mut path = [0u8; 256];
+    let mut length = 0usize;
+    loop {
+        if length == path.len() {
+            return Err(-ENAMETOOLONG);
+        }
+        let Some(address) = pointer.checked_add(length as u64) else {
+            return Err(-EFAULT);
+        };
+        let Some(byte) = (unsafe { memory::read_user_byte(address) }) else {
+            return Err(-EFAULT);
+        };
+        if byte == 0 {
+            return Ok((path, length));
+        }
+        path[length] = byte;
+        length += 1;
+    }
+}
+
 fn path_matches(path: &[u8], expected: &[u8]) -> bool {
-    path == expected
+    path.iter()
+        .zip(expected)
+        .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        && path.len() == expected.len()
+}
+
+fn path_exists(path: &[u8]) -> bool {
+    path_matches(path, b"/init")
+        || path_matches(path, b"/etc/os-release")
+        || vfs::lookup(path).is_some()
+        || path_is_directory(path)
+}
+
+fn path_is_directory(path: &[u8]) -> bool {
+    vfs::is_directory(path)
+}
+
+fn write_path_stat(path: &[u8], stat_pointer: u64) -> i64 {
+    if path_matches(path, b"/init") || path_matches(path, b"/etc/os-release") {
+        let data = if path_matches(path, b"/init") {
+            unsafe { INIT_IMAGE }
+        } else {
+            OS_RELEASE
+        };
+        return write_stat(stat_pointer, S_IFREG | 0o444, data.len(), 1);
+    }
+    if let Some(data) = vfs::lookup(path) {
+        return write_stat(stat_pointer, S_IFREG | 0o555, data.len(), 2);
+    }
+    if path_is_directory(path) {
+        return write_stat(stat_pointer, S_IFDIR | 0o555, 0, 3);
+    }
+    -ENOENT
+}
+
+fn write_stat(pointer: u64, mode: u32, length: usize, inode: u64) -> i64 {
+    let Some(buffer) = (unsafe { memory::user_slice_mut(pointer, 144) }) else {
+        return -EFAULT;
+    };
+    buffer.fill(0);
+    write_u64(buffer, 8, inode);
+    write_u64(buffer, 16, 1);
+    write_u32(buffer, 24, mode);
+    write_u64(buffer, 48, length as u64);
+    write_u64(buffer, 56, PAGE_SIZE as u64);
+    write_u64(buffer, 64, (length as u64).div_ceil(PAGE_SIZE as u64));
+    0
+}
+
+fn write_u16(buffer: &mut [u8], offset: usize, value: u16) {
+    buffer[offset..offset + 2].copy_from_slice(&value.to_le_bytes());
+}
+
+fn write_u32(buffer: &mut [u8], offset: usize, value: u32) {
+    buffer[offset..offset + 4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn write_u64(buffer: &mut [u8], offset: usize, value: u64) {
+    buffer[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+}
+
+fn find_mmap_address(length: u64) -> Option<u64> {
+    let mut address = unsafe { MMAP_NEXT };
+    while address < MMAP_LIMIT {
+        let end = address.checked_add(length)?;
+        if end > MMAP_LIMIT {
+            return None;
+        }
+        if memory::user_range_free(address, length as usize) {
+            return Some(address);
+        }
+        address = address.checked_add(2 * 1024 * 1024)?;
+    }
+    None
+}
+
+fn valid_mapping_range(address: u64, length: u64) -> bool {
+    (0x1_0000..0x0000_8000_0000_0000).contains(&address)
+        && address
+            .checked_add(length)
+            .is_some_and(|end| end <= 0x0000_8000_0000_0000)
+}
+
+fn map_anonymous_range(address: u64, length: usize, protection: u64) -> Result<(), i64> {
+    let result = sys_mmap(
+        address,
+        length as u64,
+        protection,
+        MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+        u64::MAX,
+        0,
+    );
+    if result < 0 {
+        Err(result)
+    } else {
+        Ok(())
+    }
+}
+
+fn align_up_address(address: u64) -> u64 {
+    (address + PAGE_SIZE as u64 - 1) & !(PAGE_SIZE as u64 - 1)
+}
+
+fn is_user_address(address: u64) -> bool {
+    address < 0x0000_8000_0000_0000
 }

@@ -198,13 +198,13 @@ pub struct SimpleFileSystem {
 pub struct File {
     pub revision: u64,
     pub open:
-        unsafe extern "win64" fn(*mut Self, *const u16, u64, u64, *mut *mut File) -> EfiStatus,
+        unsafe extern "win64" fn(*mut Self, *mut *mut File, *const u16, u64, u64) -> EfiStatus,
     pub close: unsafe extern "win64" fn(*mut Self) -> EfiStatus,
     pub delete: usize,
     pub read: unsafe extern "win64" fn(*mut Self, *mut usize, *mut c_void) -> EfiStatus,
     pub write: usize,
     pub get_position: usize,
-    pub set_position: usize,
+    pub set_position: unsafe extern "win64" fn(*mut Self, u64) -> EfiStatus,
     pub get_info:
         unsafe extern "win64" fn(*mut Self, *const Guid, *mut usize, *mut c_void) -> EfiStatus,
     pub set_info: usize,

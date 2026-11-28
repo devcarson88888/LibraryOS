@@ -1,33 +1,64 @@
 # LibraryOS
 
-LibraryOS 是一個從零開始的 Rust、x86_64、UEFI 原生輕量內核。**它不是 Linux，也沒有修改或嫁接 Linux 原始碼。** 目前實作目標是讓靜態連結的 Linux x86_64 程式透過標準 Linux syscall ABI 在 LibraryOS 上執行。
+LibraryOS 是一個從零開始的 Rust、x86_64、UEFI 原生輕量內核。**它不是 Linux，也沒有修改或嫁接 Linux 原始碼。** 它實作一層 Linux x86_64 syscall ABI 相容介面，讓代表性 Linux ELF 程式直接在 Ring 3 執行。
 
-本階段只提供文字主控台與基礎系統呼叫；圖形桌面、視窗系統、程序排程與完整 POSIX 環境都不在本次範圍。
+目前支援經過實測的靜態程式、靜態 PIE，以及使用 musl / glibc 動態 linker 的簡單程式；這不等於支援所有 Linux 發行版或所有 Linux 程式。程序模型仍是單程序，沒有 `fork`、`exec`、排程或完整 POSIX 服務。
 
 ## 目前能力
 
 - 只走 UEFI，不提供 Legacy BIOS / CSM 開機路徑。
-- UEFI 載入器直接以 64 位元長模式執行，呼叫 `ExitBootServices` 後切換到自建分頁表。
+- UEFI 載入器以 64 位元長模式執行，呼叫 `ExitBootServices` 後切換到自建分頁表。
 - 自建 4 GiB identity map、實體頁 bitmap 配置器、4 KiB 使用者頁、NX 權限與 SMEP。
-- GOP 軟體繪圖文字控制台，加上 COM1 serial 輸出；沒有 GOP 時仍可使用 serial。
+- GOP 軟體繪圖抗鋸齒 ASCII 文字控制台，加上 COM1 serial 輸出；沒有 GOP 時仍可使用 serial。
 - i8042 / PS/2 輪詢鍵盤輸入，QEMU 圖形視窗中的按鍵可直接送入核心 shell。
-- ELF64 `ET_EXEC` 靜態程式載入器，支援多個 `PT_LOAD`、BSS 清零與 Linux 初始堆疊。
+- ELF64 `ET_EXEC` / `ET_DYN` 載入器，支援多個 `PT_LOAD`、BSS 清零、`PT_INTERP`、`PT_PHDR`、Linux 初始堆疊與 auxv。
 - Ring 3 使用者程式、`syscall` / `sysret`、最小 GDT / TSS / IDT 與 CPU exception 診斷。
 - 單一使用者程序；程式結束後進入內建於核心的互動 shell。
-- 內建一個靜態 Linux ABI 範例，實際測試 `write`、`open`、`read`、`mmap`、`exit`。
+- 開機前把 ESP 內容預載到 `LoaderData`，形成唯讀、大小寫不敏感的記憶體 VFS。
+- FAT16 ESP 磁碟與 ISO9660 映像；ISO 的 El Torito boot image 包含完整 EFI 與 `/LIBOS` 內容。
 
-## 系統呼叫清單
+## Linux ELF 相容範圍
 
-| syscall | 編號 | 目前行為 |
-| --- | ---: | --- |
-| `read` | 0 | 讀取 `/init` 或 `/etc/os-release`；stdin 目前回傳 EOF |
-| `write` | 1 | fd 1 / 2 輸出到 GOP 文字主控台與 COM1 serial；驗證使用者緩衝區、零長度寫入與 errno |
-| `open` | 2 | 開啟 `/init`、`init`、`/etc/os-release`；目前為唯讀迷你 VFS |
-| `mmap` | 9 | 僅支援 `MAP_PRIVATE\|MAP_ANONYMOUS`、`fd=-1`、offset 0；配置清零的使用者頁 |
-| `exit` | 60 | 顯示結束狀態並進入核心 shell |
-| `exit_group` | 231 | 與 `exit` 相同，供靜態 runtime 使用 |
+已實際通過 QEMU + OVMF smoke test 的類別：
 
-不支援的 syscall 回傳 `-ENOSYS`。其他 Linux 常數、fd 語意與 errno 僅實作到上述功能所需範圍。
+- 無 libc 的靜態 x86_64 `ET_EXEC`。
+- 真實 Zig / musl 靜態連結程式。
+- 自備 runtime 自我重定位的 `ET_DYN` static PIE，包含 `R_X86_64_RELATIVE`。
+- 以 musl dynamic linker 啟動的簡單動態程式。
+- 以 Debian multiarch glibc dynamic linker 啟動的簡單動態程式。
+- 使用 `openat`、`newfstatat`、`getdents64` 列舉唯讀 VFS 的程式。
+
+動態 linker 由程式自己的 `/lib64/ld-*.so*` 或 musl loader 執行；LibraryOS 只負責載入主程式與 interpreter、建立初始堆疊和提供 syscall。`DT_NEEDED`、符號解析、一般動態重定位、TLS 與 constructor 由 linker/runtime 處理，不是核心內的 Linux linker 複製品。
+
+打包器把 shared libraries 以 FAT 安全的 8.3 別名放在 `/LIBOS`，例如 `LD.SO`、`LIBC.SO`、`LIBM.SO`；VFS 另在 `/lib`、`/lib64` 列出這些別名，ELF loader 可經由 VFS 找到 interpreter。
+
+## 系統呼叫子集
+
+| 類別 | syscall | 目前行為 |
+| --- | --- | --- |
+| 輸出 / 輸入 | `read`、`write`、`readv`、`writev`、`pread64` | fd 1 / 2 輸出到 console 與 serial；stdin 回傳 EOF；可讀取唯讀檔案 |
+| 檔案描述子 | `open`、`openat`、`close`、`getdtablesize` | 最多 64 個 fd；支援 `AT_FDCWD`、目錄 fd 與相對路徑；不接受寫入 / 建立 / 截斷 |
+| 檔案狀態 | `stat`、`lstat`、`fstat`、`newfstatat` | 回報 regular file、character device 與 directory 的基本 `struct stat` |
+| 目錄 | `getdents64`、`lseek` | 回傳 `linux_dirent64`；目錄支援 `SEEK_SET` / `SEEK_CUR`；目錄不可用 `read` |
+| 目錄 / 路徑 | `getcwd`、`chdir`、`fchdir`、`access`、`faccessat`、`faccessat2` | 支援程序工作目錄、`.` / `..` 正規化與唯讀存在性檢查 |
+| 連結 | `readlink`、`readlinkat` | `/proc/self/exe` 回傳 `/init`；VFS 沒有一般 symlink |
+| 記憶體 | `mmap`、`mprotect`、`munmap`、`brk`、`madvise` | 匿名與檔案映射、`MAP_FIXED`、`MAP_FIXED_NOREPLACE`、頁權限修改與 heap 擴縮 |
+| 執行緒 / runtime | `arch_prctl`、`set_tid_address`、`set_robust_list`、`rseq`、`futex` | 支援 x86_64 FS/GS 與 musl/glibc 啟動所需的基本行為；`rseq` 回傳 `-ENOSYS` |
+| 身分 / 程序 | `getpid`、`gettid`、`getppid`、`getuid`、`geteuid`、`getgid`、`getegid` | 單程序身份：pid / tid = 1、ppid = 0、uid / gid = 0 |
+| CPU / 隨機 | `sched_getaffinity`、`sched_yield`、`getrandom` | 回報 CPU 0 的 mask；`getrandom` 為核心內的偽隨機來源 |
+| 限制 | `prlimit64` | 回報 fd 上限與基本 stack / address-space 限制 |
+| 系統資訊 | `uname` | 回報 LibraryOS 名稱、版本與 `x86_64` |
+| 時間 | `time`、`gettimeofday`、`clock_gettime`、`nanosleep` | 提供可遞增的模擬時間，不依賴真實 RTC |
+| 訊號 | `rt_sigaction`、`rt_sigprocmask`、`sigaltstack` | 最小相容回傳；不提供真實訊號投遞 |
+| 結束 | `exit`、`exit_group` | 印出結束狀態並進入核心 shell |
+
+不支援的 syscall 會印出診斷並回傳 `-ENOSYS`。`ioctl` 與 `tgkill` 目前也回傳 `-ENOSYS`。fd、errno、clock、futex 與訊號語意只實作到上述相容子集，不是完整 Linux 核心。
+
+## VFS 與映像內容
+
+開機時递归掃描 ESP，深度最多 8 層，最多預載 64 個非空檔案；單檔上限 32 MiB，全部預載內容上限 96 MiB。路徑上限 255 bytes，檔名只接受 ASCII。VFS 在 `ExitBootServices` 後仍可使用，但不可寫入。
+
+內建目錄包含 `/bin`、`/dev`、`/etc`、`/lib`、`/lib64`、`/libos`、`/proc`、`/proc/self`、`/sbin`、`/tmp`、`/usr`、`/usr/bin`、`/usr/lib`；其他目錄由預載檔案路徑推導。`/etc/os-release` 與 `/init` 另作為內建項目加入。
 
 ## 目錄結構
 
@@ -36,27 +67,28 @@ LibraryOS/
 └── LibraryOS_Linux/
     ├── Cargo.toml
     ├── README.md
+    ├── build.rs              # 編譯並嵌入預設 init ELF
     ├── build.sh
     ├── rust-toolchain.toml
     ├── src/
-    │   ├── main.rs          # UEFI 入口、ExitBootServices、內核啟動
-    │   ├── memory.rs        # 分頁、實體頁配置器、內核 bump heap
-    │   ├── elf.rs           # ELF64 靜態程式載入器
-    │   ├── syscall.rs       # Linux x86_64 syscall 表與迷你 VFS
-    │   ├── shell.rs         # 核心互動 shell 與命令列解析
-    │   ├── keyboard.rs      # i8042 / PS/2 輪詢與 scancode set 1 解碼
-    │   ├── console.rs       # UEFI console、GOP 文字輸出、COM1
-    │   ├── uefi.rs          # 最小 UEFI ABI 與 protocol 定義
-    │   └── arch/x86_64.rs   # GDT/TSS/IDT、MSR、syscall/sysret、I/O
+    │   ├── main.rs           # UEFI 入口、ExitBootServices、內核啟動
+    │   ├── memory.rs         # 分頁、實體頁配置器、kernel bump heap
+    │   ├── elf.rs            # ELF64 static / PIE / dynamic 載入
+    │   ├── syscall.rs        # Linux x86_64 syscall 表與程序狀態
+    │   ├── vfs.rs            # ESP 預載、唯讀 VFS、目錄列舉
+    │   ├── shell.rs          # 核心互動 shell 與命令列解析
+    │   ├── keyboard.rs       # i8042 / PS/2 scancode set 1 解碼
+    │   ├── console.rs        # UEFI console、GOP 文字輸出、COM1
+    │   ├── font.rs           # 抗鋸齒 ASCII font atlas
+    │   ├── uefi.rs           # 最小 UEFI ABI 與 protocol 定義
+    │   └── arch/x86_64.rs    # GDT/TSS/IDT、MSR、syscall/sysret、I/O
     ├── userspace/
-    │   ├── hello.rs         # 無 libc 的靜態 Linux ABI 測試程式
+    │   ├── hello.rs          # 無 libc 的靜態 Linux ABI 測試程式
     │   └── linker.ld
-    ├── tools/mkimage.rs     # 無外部依賴的 FAT16 + ISO9660 打包器
-    ├── tools/shell_tests.rs # shell 命令列解析 host 測試入口
+    ├── tools/mkimage.rs      # 無外部依賴的 FAT16 + ISO9660 打包器
+    ├── tools/shell_tests.rs  # shell 命令列解析 host 測試入口
     ├── tools/keyboard_tests.rs # PS/2 scancode 解碼 host 測試入口
-    └── assets/boot/
-        ├── EFI/BOOT/BOOTX64.EFI
-        └── LIBOS/INIT
+    └── assets/boot/          # 建置後產生，已由 .gitignore 排除
 ```
 
 ## 環境需求
@@ -67,7 +99,7 @@ LibraryOS/
 - OVMF：`OVMF_CODE.fd`，建議搭配 `OVMF_VARS.fd`。
 - Git Bash / WSL / Linux shell 來執行 `build.sh`。
 
-不需要 Linux kernel source、GNU `mtools`、`xorriso`、C compiler 或外部 Rust crate。`tools/mkimage.rs` 會直接產生 FAT16 ESP 磁碟與 ISO9660；ISO 的 El Torito UEFI boot image 是內嵌的 4 MiB FAT16 ESP 映像，可被 OVMF 當作虛擬磁碟開機。
+不需要 Linux kernel source、GNU `mtools`、`xorriso`、C compiler 或外部 Rust crate。`tools/mkimage.rs` 會直接產生 FAT16 ESP 磁碟與 ISO9660；ISO 的 El Torito UEFI boot image 是完整的 16 MiB FAT16 ESP 映像。
 
 ## 建置
 
@@ -80,19 +112,36 @@ bash build.sh
 產物：
 
 - `target/x86_64-unknown-uefi/release/libraryos.efi`：UEFI PE32+ 應用程式。
-- `build/init`：靜態 Linux x86_64 ELF 範例。
+- `build/init`：預設靜態 Linux x86_64 ELF 範例。
 - `build/LibraryOS.img`：MBR + 64 MiB FAT16 EFI System Partition。
-- `build/LibraryOS.iso`：ISO9660，內嵌 4 MiB FAT16 ESP 作為 OVMF El Torito boot image。
-- `build/staging/`：與上述映像內容相同的檔案樹。
+- `build/LibraryOS.iso`：ISO9660，內嵌 16 MiB FAT16 ESP 作為 OVMF El Torito boot image。
+- `build/staging/`：與 ESP 內容相同的檔案樹。
 
 只執行 `cargo build --release` 也會編譯 EFI 和內嵌的 init ELF，但不會打包磁碟 / ISO。
+
+## 測試其他 Linux 程式
+
+用 `LIBRARYOS_INIT` 指定真正要執行的 ELF；動態程式可用 `LIBRARYOS_ROOTFS` 自動打包 loader 與 libraries：
+
+```bash
+LIBRARYOS_INIT=/path/to/static-program \
+LIBRARYOS_EXPECT='program success marker' \
+LIBRARYOS_BOOT=disk bash build.sh --test
+
+LIBRARYOS_INIT=/path/to/dynamic-program \
+LIBRARYOS_ROOTFS=/path/to/rootfs \
+LIBRARYOS_EXPECT='program success marker' \
+LIBRARYOS_BOOT=iso bash build.sh --test
+```
+
+也可用 `LIBRARYOS_LD`、`LIBRARYOS_LIBC` 明確指定單一 loader / C library。成功條件是程序輸出 `LibraryOS: process exited with status 0`，並且存在設定的 `LIBRARYOS_EXPECT` marker。CPU exception、panic、ELF 載入失敗、`ExitBootServices` 失敗、非零結束狀態或 embedded init fallback 都會讓 smoke test 失敗。
 
 ## 開發驗證
 
 不需要 QEMU 即可檢查 Rust 程式與映像打包邏輯：
 
 ```bash
-cargo fmt -- --check
+cargo fmt --all -- --check
 cargo clippy --release --target x86_64-unknown-uefi -- -D warnings
 rustc --test tools/mkimage.rs --edition=2021 -o build/mkimage-tests
 build/mkimage-tests
@@ -103,11 +152,11 @@ build/keyboard-tests
 bash -n build.sh
 ```
 
-packager 測試會檢查 FAT16 BPB、FAT 鏈結、目錄中的 `BOOTX64.EFI` 8.3 名稱、ISO9660 描述項、路徑表、目錄與 El Torito UEFI catalog。shell 測試會檢查 Enter、CRLF、Backspace、Ctrl-C、輸入溢位、命令列解析、`uname` 選項、虛擬路徑與 `free` 單位；keyboard 測試會檢查字母、Shift、Caps Lock、Ctrl-C、標點與 extended scancode。
+packager 測試檢查 FAT16 BPB、FAT 鏈結、8.3 名稱、ISO9660 描述項、路徑表、目錄、El Torito catalog 與完整 ESP 內容；shell 測試檢查輸入與命令列解析；keyboard 測試檢查 scancode 解碼。
 
 ## 專案內可攜 QEMU 與 OVMF
 
-不需要全域安裝 QEMU 或 OVMF。把可攜版工具放在以下目錄後，`build.sh` 會自動優先使用：
+不需要全域安裝 QEMU 或 OVMF。把可攜版工具放在以下目錄後，`build.sh` 會自動使用：
 
 ```text
 build/tools/qemu/qemu-system-x86_64.exe
@@ -115,16 +164,9 @@ build/tools/ovmf/OVMF_CODE.fd
 build/tools/ovmf/OVMF_VARS.fd
 ```
 
-目前準備的是 QEMU 9.0.93 可攜版，以及 2 MiB 的 OVMF split code/vars flash。`build/tools/` 屬於本機建置產物，已由 `.gitignore` 排除；如需在其他機器重現，可自行準備相同目錄結構，或繼續用 `OVMF_CODE`、`OVMF_VARS` 與 `PATH` 指定系統工具。
+`build/tools/` 屬於本機建置產物，已由 `.gitignore` 排除；也可用 `OVMF_CODE`、`OVMF_VARS` 與 `PATH` 指定系統工具。
 
-## QEMU + OVMF 測試
-
-先確認 OVMF 路徑。Linux 常見位置是 `/usr/share/OVMF/OVMF_CODE.fd`；也可以明確指定：
-
-```bash
-export OVMF_CODE=/path/to/OVMF_CODE.fd
-export OVMF_VARS=/path/to/OVMF_VARS.fd
-```
+## QEMU + OVMF
 
 啟動 ESP 磁碟：
 
@@ -145,65 +187,38 @@ bash build.sh test
 # 或 LIBRARYOS_BOOT=iso bash build.sh test
 ```
 
-`build.sh` 會把 OVMF vars 複製到 `build/OVMF_VARS.fd`，避免修改系統共用的 firmware vars。測試成功 marker 是：
-
-```text
-LibraryOS: static Linux ELF running
-os-release:
-NAME="LibraryOS"
-...
-mmap: ok
-exit: 0
-LibraryOS: process exited with status 0
-```
-
-序列輸出位於 `build/qemu-serial.log`；磁碟與 ISO 測試另分別保留 `build/qemu-serial-disk.log` 和 `build/qemu-serial-iso.log`。GOP 文字主控台需要 QEMU 顯示裝置；`-display none` 時仍可完整檢查 serial log。
+`build.sh` 會把 OVMF vars 複製到 `build/OVMF_VARS.fd`，避免修改系統共用的 firmware vars。序列輸出位於 `build/qemu-serial.log`；磁碟與 ISO 測試另保留 `build/qemu-serial-disk.log` 和 `build/qemu-serial-iso.log`。
 
 ## 核心互動 shell
 
-`bash build.sh run` 會開啟 QEMU 圖形視窗並使用 `-serial stdio`；滑鼠點擊視窗取得焦點後，鍵盤會經由 PS/2 進入 shell，不需要把指令打進 terminal。內建 init 執行 `exit` 後，會先保留既有的結束狀態 marker，接著進入核心 shell；自動 smoke test 在成功 marker 出現後就關閉 QEMU，因此不會等待互動。
+`bash build.sh run` 會開啟 QEMU 圖形視窗並使用 `-serial stdio`；滑鼠點擊視窗取得焦點後，鍵盤會經由 PS/2 進入 shell，不需要把指令打進 terminal。內建 init 執行 `exit` 後會保留結束狀態 marker，接著進入核心 shell。
 
 目前命令：
 
 - `help`：顯示命令清單。
 - `echo [text]`：印出後續文字。
 - `uname [-a|-s|-r|-m]`：顯示系統名稱、版本、架構或完整資訊。
-- `pwd`：顯示虛擬根目錄 `/`。
-- `whoami`：顯示目前核心 shell 身分 `root`。
-- `ls [path]`：列出內建虛擬檔案；預設列出 `/`，也支援 `/etc`。
-- `cat <path>`：讀取 `/etc/os-release`；`/init` 會辨識為二進位檔。
-- `free [-b|-k|-m]`：以 bytes、KiB 或 MiB 顯示實體記憶體總量、已用量與可用量。
-- `clear`：清除 GOP 文字主控台，並向 serial terminal 送出 ANSI clear sequence。
+- `pwd`：顯示 `/`。
+- `whoami`：顯示 `root`。
+- `ls [path]`：列出 VFS 目錄。
+- `cat <path>`：讀取文字檔；二進位檔只顯示提示。
+- `free [-b|-k|-m]`：顯示實體記憶體總量、已用量與可用量。
+- `clear`：清除 GOP 主控台並向 serial 送出 ANSI clear sequence。
 - `exit`：停止 CPU；需手動關閉 QEMU 視窗。
 
-這些是核心內建命令，不是額外啟動的使用者程式；`ls` 與 `cat` 操作的是現有迷你 VFS 的虛擬項目，不表示已有完整磁碟檔案系統。
+輸入支援 ASCII、Enter、Backspace / Delete 與 Ctrl-C。shell 直接輪詢 PS/2 與 COM1，不是使用者程序，也不是 `read` syscall 的 tty 實作。
 
-輸入支援 ASCII 字元、Enter（CR / LF）、Backspace 或 Delete，以及 Ctrl-C 取消目前輸入列。shell 會回顯輸入並在 Enter 後解析命令；它直接輪詢 PS/2 與 COM1，不依賴中斷，也不是使用者程序或 `read` syscall 的 tty 實作。
+## 目前限制
 
-## 手動 QEMU 指令
-
-```bash
-qemu-system-x86_64 \
-  -machine q35 -m 256M -cpu max -vga std \
-  -drive if=pflash,format=raw,readonly=on,file=/path/to/OVMF_CODE.fd \
-  -drive if=pflash,format=raw,file=build/OVMF_VARS.fd \
-  -drive format=raw,file=build/LibraryOS.img \
-  -serial file:build/qemu-serial-manual.log \
-  -no-reboot -no-shutdown
-```
-
-此手動指令會保留 QEMU 的預設圖形顯示；點擊視窗後即可直接輸入 shell 指令。
-
-## 目前限制與後續方向
-
-- 只支援靜態 `ET_EXEC`；不支援動態 linker、靜態 PIE / `ET_DYN`、glibc 完整啟動。
-- ELF 載入器會拒絕頁階重疊的 `PT_LOAD`，以及與固定初始堆疊重疊的載入段。
-- 迷你 VFS 只有 `/init` 與 `/etc/os-release`，沒有真正的磁碟檔案系統、pipe 或程序建立；shell 的 `ls` / `cat` 只存取這些內建項目，`read` stdin 仍回傳 EOF，PS/2 / COM1 輸入是獨立路徑。
-- `mmap` 只有匿名私有映射；沒有 `munmap`、檔案映射、`MAP_FIXED` 或共享記憶體。
-- 單 CPU、單程序、無排程、無訊號、無網路、無中斷驅動；離開 UEFI 後保持中斷關閉，shell 以輪詢方式讀取 PS/2 與 COM1。
-- 鍵盤支援 i8042 / PS/2 scancode set 1 與 USB legacy emulation 的基本按鍵；尚無完整 USB 驅動、IRQ 鍵盤處理或方向鍵編輯。
-- 身份映射與實體頁 bitmap 初始上限為 4 GiB；GOP framebuffer 也需位於此範圍。
-- 內核 heap 是 1 MiB bump allocator，`dealloc` 目前不回收；實體頁配置器可釋放單頁。
+- 初始堆疊固定為 `argc=1`、`argv[0]="/init"`，沒有命令列參數或環境變數介面。
+- 單 CPU、單程序，沒有 `fork`、`exec`、`wait4`、排程、真實訊號、pipe、socket 或網路。
+- stdin 回傳 EOF；互動輸入只走核心 shell，不提供一般 tty。
+- VFS 唯讀，沒有可寫檔案系統、持久化、一般 symlink 或完整 inode 語意。
+- `mmap` 可接受 `MAP_SHARED`，但沒有跨程序共享頁或檔案回寫；單程序下不等於完整 Linux shared-memory 語意。
+- 動態相容只驗證到簡單 musl / glibc 程式，不保證所有發行版、所有 libc 功能或所有 linker 版本。
+- BusyBox 等 multicall 工具可作為單一 applet 程式的基礎，但 BusyBox `init` 需要程序建立與 `wait4`，目前不會成功。
+- 鍵盤只有 i8042 / PS/2 scancode set 1 與 USB legacy emulation 的基本按鍵；尚無完整 USB 驅動、IRQ 鍵盤處理或方向鍵編輯。
+- identity map 與實體頁 bitmap 上限為 4 GiB；kernel heap 是 1 MiB bump allocator，`dealloc` 不回收。
 - 真實主機移植前仍需處理 ACPI、APIC、中斷、較高實體位址、不同 GOP pixel format、安全開機與驅動程式。
 
 GUI 桌面與視窗系統會在文字主控台、記憶體管理與 syscall 基礎穩定後再加入。
