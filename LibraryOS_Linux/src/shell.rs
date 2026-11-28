@@ -1,15 +1,18 @@
-use crate::{arch::x86_64, console};
+use crate::{arch::x86_64, console, keyboard};
 
 const MAX_LINE_LENGTH: usize = 256;
 const PROMPT: &[u8] = b"libraryos> ";
 
 pub fn run() -> ! {
-    console::write(b"\r\nLibraryOS kernel shell\r\nType 'help' for available commands.\r\n");
     let mut shell = Shell::new();
+    let mut keyboard_input = keyboard::Keyboard::new();
+    keyboard_input.init();
+    console::write(b"\r\nLibraryOS kernel shell\r\nType 'help' for available commands.\r\n");
     print_prompt();
 
     loop {
-        let Some(byte) = console::serial_read_byte() else {
+        let byte = keyboard_input.poll().or_else(console::serial_read_byte);
+        let Some(byte) = byte else {
             unsafe { x86_64::pause() };
             continue;
         };

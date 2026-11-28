@@ -1,0 +1,260 @@
+use crate::arch::x86_64;
+
+const STATUS_PORT: u16 = 0x64;
+const DATA_PORT: u16 = 0x60;
+const OUTPUT_FULL: u8 = 0x01;
+const INPUT_FULL: u8 = 0x02;
+const AUXILIARY: u8 = 0x20;
+const CONTROLLER_ERROR: u8 = 0xc0;
+const KEYBOARD_CLOCK_DISABLE: u8 = 0x10;
+const KEYBOARD_IRQ: u8 = 0x01;
+const TRANSLATION: u8 = 0x40;
+const POLL_LIMIT: usize = 100_000;
+
+const DIGITS: &[u8; 10] = b"1234567890";
+const SHIFTED_DIGITS: &[u8; 10] = b"!@#$%^&*()";
+
+pub struct Keyboard {
+    shift: bool,
+    control: bool,
+    caps_lock: bool,
+    extended: bool,
+}
+
+impl Keyboard {
+    pub const fn new() -> Self {
+        Self {
+            shift: false,
+            control: false,
+            caps_lock: false,
+            extended: false,
+        }
+    }
+
+    pub fn init(&mut self) {
+        drain_output();
+        let Some(configuration) = read_configuration() else {
+            return;
+        };
+        // Keep translation enabled so the decoder receives scancode set 1.
+        let configuration =
+            (configuration | TRANSLATION) & !(KEYBOARD_IRQ | KEYBOARD_CLOCK_DISABLE);
+        if write_configuration(configuration) {
+            drain_output();
+        }
+        *self = Self::new();
+    }
+
+    pub fn poll(&mut self) -> Option<u8> {
+        let status = unsafe { x86_64::inb(STATUS_PORT) };
+        if status & OUTPUT_FULL == 0 {
+            return None;
+        }
+        if status & (AUXILIARY | CONTROLLER_ERROR) != 0 {
+            unsafe { x86_64::inb(DATA_PORT) };
+            return None;
+        }
+        self.decode(unsafe { x86_64::inb(DATA_PORT) })
+    }
+
+    fn decode(&mut self, code: u8) -> Option<u8> {
+        if code == 0xe0 || code == 0xe1 {
+            self.extended = true;
+            return None;
+        }
+        let extended = core::mem::replace(&mut self.extended, false);
+        if code & 0x80 != 0 {
+            match code & 0x7f {
+                0x2a | 0x36 => self.shift = false,
+                0x1d => self.control = false,
+                _ => {}
+            }
+            return None;
+        }
+        if extended {
+            return (code == 0x1c).then_some(b'\r');
+        }
+
+        match code {
+            0x2a | 0x36 => {
+                self.shift = true;
+                None
+            }
+            0x1d => {
+                self.control = true;
+                None
+            }
+            0x3a => {
+                self.caps_lock = !self.caps_lock;
+                None
+            }
+            0x1c => Some(b'\r'),
+            0x0e => Some(8),
+            0x0f => Some(b'\t'),
+            _ if self.control => (code == 0x2e).then_some(3),
+            _ => map_code(code, self.shift, self.caps_lock),
+        }
+    }
+}
+
+fn map_code(code: u8, shift: bool, caps_lock: bool) -> Option<u8> {
+    match code {
+        0x02..=0x0b => {
+            let index = (code - 0x02) as usize;
+            Some(if shift {
+                SHIFTED_DIGITS[index]
+            } else {
+                DIGITS[index]
+            })
+        }
+        0x0c => Some(if shift { b'_' } else { b'-' }),
+        0x0d => Some(if shift { b'+' } else { b'=' }),
+        0x10..=0x19 => Some(letter(
+            b"qwertyuiop"[(code - 0x10) as usize],
+            shift,
+            caps_lock,
+        )),
+        0x1a => Some(if shift { b'{' } else { b'[' }),
+        0x1b => Some(if shift { b'}' } else { b']' }),
+        0x1e..=0x26 => Some(letter(
+            b"asdfghjkl"[(code - 0x1e) as usize],
+            shift,
+            caps_lock,
+        )),
+        0x27 => Some(if shift { b':' } else { b';' }),
+        0x28 => Some(if shift { b'"' } else { b'\'' }),
+        0x29 => Some(if shift { b'~' } else { b'`' }),
+        0x2b => Some(if shift { b'|' } else { b'\\' }),
+        0x2c..=0x32 => Some(letter(b"zxcvbnm"[(code - 0x2c) as usize], shift, caps_lock)),
+        0x33 => Some(if shift { b'<' } else { b',' }),
+        0x34 => Some(if shift { b'>' } else { b'.' }),
+        0x35 => Some(if shift { b'?' } else { b'/' }),
+        0x39 => Some(b' '),
+        _ => None,
+    }
+}
+
+fn letter(code: u8, shift: bool, caps_lock: bool) -> u8 {
+    if shift ^ caps_lock {
+        code - 32
+    } else {
+        code
+    }
+}
+
+fn drain_output() {
+    for _ in 0..32 {
+        if unsafe { x86_64::inb(STATUS_PORT) } & OUTPUT_FULL == 0 {
+            break;
+        }
+        unsafe { x86_64::inb(DATA_PORT) };
+    }
+}
+
+fn read_configuration() -> Option<u8> {
+    if !wait_for_input() {
+        return None;
+    }
+    unsafe { x86_64::outb(STATUS_PORT, 0x20) };
+
+    for _ in 0..POLL_LIMIT {
+        let status = unsafe { x86_64::inb(STATUS_PORT) };
+        if status & CONTROLLER_ERROR != 0 {
+            unsafe { x86_64::inb(DATA_PORT) };
+            return None;
+        }
+        if status & AUXILIARY != 0 {
+            unsafe { x86_64::inb(DATA_PORT) };
+            continue;
+        }
+        if status & OUTPUT_FULL != 0 {
+            return Some(unsafe { x86_64::inb(DATA_PORT) });
+        }
+        unsafe { x86_64::pause() };
+    }
+    None
+}
+
+fn write_configuration(configuration: u8) -> bool {
+    if !wait_for_input() {
+        return false;
+    }
+    unsafe { x86_64::outb(STATUS_PORT, 0x60) };
+    if !wait_for_input() {
+        return false;
+    }
+    unsafe { x86_64::outb(DATA_PORT, configuration) };
+    true
+}
+
+fn wait_for_input() -> bool {
+    for _ in 0..POLL_LIMIT {
+        if unsafe { x86_64::inb(STATUS_PORT) } & INPUT_FULL == 0 {
+            return true;
+        }
+        unsafe { x86_64::pause() };
+    }
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Keyboard;
+
+    #[test]
+    fn letters_respect_shift_and_caps_lock() {
+        let mut keyboard = Keyboard::new();
+        assert_eq!(keyboard.decode(0x1e), Some(b'a'));
+        keyboard.decode(0x2a);
+        assert_eq!(keyboard.decode(0x1e), Some(b'A'));
+        keyboard.decode(0xaa);
+        keyboard.decode(0x3a);
+        assert_eq!(keyboard.decode(0x1e), Some(b'A'));
+        keyboard.decode(0x2a);
+        assert_eq!(keyboard.decode(0x1e), Some(b'a'));
+    }
+
+    #[test]
+    fn enter_backspace_and_space_are_decoded() {
+        let mut keyboard = Keyboard::new();
+        assert_eq!(keyboard.decode(0x1c), Some(b'\r'));
+        assert_eq!(keyboard.decode(0x0e), Some(8));
+        assert_eq!(keyboard.decode(0x39), Some(b' '));
+    }
+
+    #[test]
+    fn control_c_produces_the_shell_interrupt_byte() {
+        let mut keyboard = Keyboard::new();
+        keyboard.decode(0x1d);
+        assert_eq!(keyboard.decode(0x2e), Some(3));
+        keyboard.decode(0x9d);
+        assert_eq!(keyboard.decode(0x2e), Some(b'c'));
+    }
+
+    #[test]
+    fn shifted_punctuation_is_decoded() {
+        let mut keyboard = Keyboard::new();
+        keyboard.decode(0x2a);
+        assert_eq!(keyboard.decode(0x02), Some(b'!'));
+        assert_eq!(keyboard.decode(0x0c), Some(b'_'));
+        assert_eq!(keyboard.decode(0x35), Some(b'?'));
+    }
+
+    #[test]
+    fn key_releases_do_not_produce_characters() {
+        let mut keyboard = Keyboard::new();
+        assert_eq!(keyboard.decode(0x9e), None);
+        keyboard.decode(0x2a);
+        keyboard.decode(0xaa);
+        assert_eq!(keyboard.decode(0x1e), Some(b'a'));
+    }
+
+    #[test]
+    fn extended_sequences_are_ignored() {
+        let mut keyboard = Keyboard::new();
+        assert_eq!(keyboard.decode(0xe0), None);
+        assert_eq!(keyboard.decode(0x48), None);
+        assert_eq!(keyboard.decode(0xe0), None);
+        assert_eq!(keyboard.decode(0x1c), Some(b'\r'));
+    }
+}

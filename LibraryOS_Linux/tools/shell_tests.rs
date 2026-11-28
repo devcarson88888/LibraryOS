@@ -16,5 +16,21 @@ mod arch {
     }
 }
 
+mod keyboard {
+    pub struct Keyboard;
+
+    impl Keyboard {
+        pub fn new() -> Self {
+            Self
+        }
+
+        pub fn init(&mut self) {}
+
+        pub fn poll(&mut self) -> Option<u8> {
+            None
+        }
+    }
+}
+
 #[path = "../src/shell.rs"]
 mod shell;

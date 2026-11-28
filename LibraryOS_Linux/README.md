@@ -10,9 +10,10 @@ LibraryOS 是一個從零開始的 Rust、x86_64、UEFI 原生輕量內核。**�
 - UEFI 載入器直接以 64 位元長模式執行，呼叫 `ExitBootServices` 後切換到自建分頁表。
 - 自建 4 GiB identity map、實體頁 bitmap 配置器、4 KiB 使用者頁、NX 權限與 SMEP。
 - GOP 軟體繪圖文字控制台，加上 COM1 serial 輸出；沒有 GOP 時仍可使用 serial。
+- i8042 / PS/2 輪詢鍵盤輸入，QEMU 圖形視窗中的按鍵可直接送入核心 shell。
 - ELF64 `ET_EXEC` 靜態程式載入器，支援多個 `PT_LOAD`、BSS 清零與 Linux 初始堆疊。
 - Ring 3 使用者程式、`syscall` / `sysret`、最小 GDT / TSS / IDT 與 CPU exception 診斷。
-- 單一使用者程序；程式結束後進入內建於核心的 COM1 互動 shell。
+- 單一使用者程序；程式結束後進入內建於核心的互動 shell。
 - 內建一個靜態 Linux ABI 範例，實際測試 `write`、`open`、`read`、`mmap`、`exit`。
 
 ## 系統呼叫清單
@@ -42,7 +43,8 @@ LibraryOS/
     │   ├── memory.rs        # 分頁、實體頁配置器、內核 bump heap
     │   ├── elf.rs           # ELF64 靜態程式載入器
     │   ├── syscall.rs       # Linux x86_64 syscall 表與迷你 VFS
-    │   ├── shell.rs         # 核心 COM1 互動 shell 與命令列解析
+    │   ├── shell.rs         # 核心互動 shell 與命令列解析
+    │   ├── keyboard.rs      # i8042 / PS/2 輪詢與 scancode set 1 解碼
     │   ├── console.rs       # UEFI console、GOP 文字輸出、COM1
     │   ├── uefi.rs          # 最小 UEFI ABI 與 protocol 定義
     │   └── arch/x86_64.rs   # GDT/TSS/IDT、MSR、syscall/sysret、I/O
@@ -51,6 +53,7 @@ LibraryOS/
     │   └── linker.ld
     ├── tools/mkimage.rs     # 無外部依賴的 FAT16 + ISO9660 打包器
     ├── tools/shell_tests.rs # shell 命令列解析 host 測試入口
+    ├── tools/keyboard_tests.rs # PS/2 scancode 解碼 host 測試入口
     └── assets/boot/
         ├── EFI/BOOT/BOOTX64.EFI
         └── LIBOS/INIT
@@ -95,10 +98,12 @@ rustc --test tools/mkimage.rs --edition=2021 -o build/mkimage-tests
 build/mkimage-tests
 rustc --test tools/shell_tests.rs --edition=2021 -o build/shell-tests
 build/shell-tests
+rustc --test tools/keyboard_tests.rs --edition=2021 -o build/keyboard-tests
+build/keyboard-tests
 bash -n build.sh
 ```
 
-packager 測試會檢查 FAT16 BPB、FAT 鏈結、目錄中的 `BOOTX64.EFI` 8.3 名稱、ISO9660 描述項、路徑表、目錄與 El Torito UEFI catalog。shell 測試會檢查 Enter、CRLF、Backspace、Ctrl-C、輸入溢位與命令列解析。
+packager 測試會檢查 FAT16 BPB、FAT 鏈結、目錄中的 `BOOTX64.EFI` 8.3 名稱、ISO9660 描述項、路徑表、目錄與 El Torito UEFI catalog。shell 測試會檢查 Enter、CRLF、Backspace、Ctrl-C、輸入溢位與命令列解析；keyboard 測試會檢查字母、Shift、Caps Lock、Ctrl-C、標點與 extended scancode。
 
 ## 專案內可攜 QEMU 與 OVMF
 
@@ -156,7 +161,7 @@ LibraryOS: process exited with status 0
 
 ## 核心互動 shell
 
-`bash build.sh run` 使用 `-serial stdio`。內建 init 執行 `exit` 後，會先保留既有的結束狀態 marker，接著進入核心 shell；自動 smoke test 在成功 marker 出現後就關閉 QEMU，因此不會等待互動。
+`bash build.sh run` 會開啟 QEMU 圖形視窗並使用 `-serial stdio`；滑鼠點擊視窗取得焦點後，鍵盤會經由 PS/2 進入 shell，不需要把指令打進 terminal。內建 init 執行 `exit` 後，會先保留既有的結束狀態 marker，接著進入核心 shell；自動 smoke test 在成功 marker 出現後就關閉 QEMU，因此不會等待互動。
 
 目前命令：
 
@@ -165,7 +170,7 @@ LibraryOS: process exited with status 0
 - `uname`：顯示 `LibraryOS`。
 - `exit`：停止 CPU；需手動關閉 QEMU 視窗。
 
-輸入支援 ASCII 字元、Enter（CR / LF）、Backspace 或 Delete，以及 Ctrl-C 取消目前輸入列。shell 會回顯輸入並在 Enter 後解析命令；它直接輪詢 COM1，不依賴中斷，也不是使用者程序或 `read` syscall 的 tty 實作。
+輸入支援 ASCII 字元、Enter（CR / LF）、Backspace 或 Delete，以及 Ctrl-C 取消目前輸入列。shell 會回顯輸入並在 Enter 後解析命令；它直接輪詢 PS/2 與 COM1，不依賴中斷，也不是使用者程序或 `read` syscall 的 tty 實作。
 
 ## 手動 QEMU 指令
 
@@ -175,16 +180,20 @@ qemu-system-x86_64 \
   -drive if=pflash,format=raw,readonly=on,file=/path/to/OVMF_CODE.fd \
   -drive if=pflash,format=raw,file=build/OVMF_VARS.fd \
   -drive format=raw,file=build/LibraryOS.img \
-  -serial stdio -display none -no-reboot -no-shutdown
+  -serial file:build/qemu-serial-manual.log \
+  -no-reboot -no-shutdown
 ```
+
+此手動指令會保留 QEMU 的預設圖形顯示；點擊視窗後即可直接輸入 shell 指令。
 
 ## 目前限制與後續方向
 
 - 只支援靜態 `ET_EXEC`；不支援動態 linker、靜態 PIE / `ET_DYN`、glibc 完整啟動。
 - ELF 載入器會拒絕頁階重疊的 `PT_LOAD`，以及與固定初始堆疊重疊的載入段。
-- 迷你 VFS 只有 `/init` 與 `/etc/os-release`，沒有真正的磁碟檔案系統、pipe 或程序建立；`read` stdin 仍回傳 EOF，核心 shell 的 COM1 輸入是獨立路徑。
+- 迷你 VFS 只有 `/init` 與 `/etc/os-release`，沒有真正的磁碟檔案系統、pipe 或程序建立；`read` stdin 仍回傳 EOF，shell 的 PS/2 / COM1 輸入是獨立路徑。
 - `mmap` 只有匿名私有映射；沒有 `munmap`、檔案映射、`MAP_FIXED` 或共享記憶體。
-- 單 CPU、單程序、無排程、無訊號、無網路、無中斷驅動；離開 UEFI 後保持中斷關閉，shell 以輪詢方式讀取 COM1。
+- 單 CPU、單程序、無排程、無訊號、無網路、無中斷驅動；離開 UEFI 後保持中斷關閉，shell 以輪詢方式讀取 PS/2 與 COM1。
+- 鍵盤支援 i8042 / PS/2 scancode set 1 與 USB legacy emulation 的基本按鍵；尚無完整 USB 驅動、IRQ 鍵盤處理或方向鍵編輯。
 - 身份映射與實體頁 bitmap 初始上限為 4 GiB；GOP framebuffer 也需位於此範圍。
 - 內核 heap 是 1 MiB bump allocator，`dealloc` 目前不回收；實體頁配置器可釋放單頁。
 - 真實主機移植前仍需處理 ACPI、APIC、中斷、較高實體位址、不同 GOP pixel format、安全開機與驅動程式。
