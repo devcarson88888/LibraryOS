@@ -1,0 +1,1024 @@
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process;
+
+const SECTOR_SIZE: usize = 512;
+const PARTITION_LBA: u32 = 2048;
+const PARTITION_SECTORS: u32 = 64 * 1024 * 1024 / SECTOR_SIZE as u32;
+const PARTITION_BYTES: usize = PARTITION_SECTORS as usize * SECTOR_SIZE;
+const DISK_SECTORS: u32 = PARTITION_LBA + PARTITION_SECTORS;
+
+const FAT_RESERVED_SECTORS: usize = 1;
+const FAT_COPIES: usize = 2;
+const FAT_ROOT_ENTRIES: usize = 512;
+const FAT_ROOT_SECTORS: usize = FAT_ROOT_ENTRIES * 32 / SECTOR_SIZE;
+const FAT_SECTORS_PER_CLUSTER: usize = 4;
+const FAT_CLUSTER_BYTES: usize = SECTOR_SIZE * FAT_SECTORS_PER_CLUSTER;
+const FAT_FAT_SECTORS: usize = 128;
+const FAT_DATA_START_SECTOR: usize =
+    FAT_RESERVED_SECTORS + FAT_COPIES * FAT_FAT_SECTORS + FAT_ROOT_SECTORS;
+const FAT_DATA_CLUSTERS: usize =
+    (PARTITION_SECTORS as usize - FAT_DATA_START_SECTOR) / FAT_SECTORS_PER_CLUSTER;
+const FAT_DIRECTORY_CLUSTERS: usize = 3;
+
+const ISO_SECTOR_SIZE: usize = 2048;
+const ISO_PVD_LBA: u32 = 16;
+const ISO_BOOT_RECORD_LBA: u32 = 17;
+const ISO_TERMINATOR_LBA: u32 = 18;
+const ISO_L_PATH_LBA: u32 = 19;
+const ISO_M_PATH_LBA: u32 = 20;
+const ISO_ROOT_LBA: u32 = 21;
+const ISO_EFI_LBA: u32 = 22;
+const ISO_BOOT_DIR_LBA: u32 = 23;
+const ISO_LIBOS_LBA: u32 = 24;
+const ISO_CATALOG_LBA: u32 = 25;
+const ISO_BOOT_FILE_LBA: u32 = 26;
+
+type ToolResult<T> = Result<T, String>;
+
+fn main() {
+    if let Err(error) = run() {
+        eprintln!("mkimage: {error}");
+        process::exit(1);
+    }
+}
+
+fn run() -> ToolResult<()> {
+    let args: Vec<_> = env::args_os().skip(1).collect();
+    if args.len() == 1 && (args[0] == "--help" || args[0] == "-h") {
+        println!("{}", usage());
+        return Ok(());
+    }
+    if args.len() != 3 {
+        return Err(format!("expected 3 arguments\n{}", usage()));
+    }
+
+    let boot_path = PathBuf::from(&args[0]);
+    let init_path = PathBuf::from(&args[1]);
+    let output_dir = PathBuf::from(&args[2]);
+    let boot = read_input(&boot_path, "EFI boot image")?;
+    let init = read_input(&init_path, "init ELF")?;
+    validate_inputs(&boot, &init)?;
+
+    // Build and validate both complete images before touching the output directory.
+    let disk = build_fat_image(&boot, &init)?;
+    let iso = build_iso(&boot, &init)?;
+
+    let staging_boot = output_dir
+        .join("staging")
+        .join("EFI")
+        .join("BOOT")
+        .join("BOOTX64.EFI");
+    let staging_init = output_dir.join("staging").join("LIBOS").join("INIT");
+    create_parent(&staging_boot)?;
+    create_parent(&staging_init)?;
+    write_file(&staging_boot, &boot)?;
+    write_file(&staging_init, &init)?;
+
+    let disk_path = output_dir.join("LibraryOS.img");
+    let iso_path = output_dir.join("LibraryOS.iso");
+    write_file(&disk_path, &disk)?;
+    write_file(&iso_path, &iso)?;
+
+    println!("wrote {}", disk_path.display());
+    println!("wrote {}", iso_path.display());
+    println!("wrote {}", staging_boot.display());
+    println!("wrote {}", staging_init.display());
+    Ok(())
+}
+
+fn usage() -> &'static str {
+    "usage: mkimage <bootx64.efi> <init-elf> <output-dir>"
+}
+
+fn read_input(path: &Path, description: &str) -> ToolResult<Vec<u8>> {
+    fs::read(path).map_err(|error| format!("cannot read {description} {}: {error}", path.display()))
+}
+
+fn create_parent(path: &Path) -> ToolResult<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| format!("internal error: {} has no parent directory", path.display()))?;
+    fs::create_dir_all(parent).map_err(|error| {
+        format!(
+            "cannot create output directory {}: {error}",
+            parent.display()
+        )
+    })
+}
+
+fn write_file(path: &Path, bytes: &[u8]) -> ToolResult<()> {
+    fs::write(path, bytes).map_err(|error| format!("cannot write {}: {error}", path.display()))
+}
+
+fn validate_inputs(boot: &[u8], init: &[u8]) -> ToolResult<()> {
+    if boot.is_empty() {
+        return Err("EFI boot image is empty".to_owned());
+    }
+    if init.is_empty() {
+        return Err("init ELF is empty".to_owned());
+    }
+    if boot.len() > u32::MAX as usize {
+        return Err("EFI boot image exceeds the 32-bit file size limit".to_owned());
+    }
+    if init.len() > u32::MAX as usize {
+        return Err("init ELF exceeds the 32-bit file size limit".to_owned());
+    }
+
+    let boot_clusters = clusters_for(boot.len())?;
+    let init_clusters = clusters_for(init.len())?;
+    let needed = boot_clusters
+        .checked_add(init_clusters)
+        .ok_or_else(|| "combined input size overflows the cluster count".to_owned())?;
+    if needed > (FAT_DATA_CLUSTERS - FAT_DIRECTORY_CLUSTERS) as u32 {
+        return Err(format!(
+            "inputs need {needed} data clusters, but the 64 MiB FAT16 ESP has only {} available",
+            FAT_DATA_CLUSTERS - FAT_DIRECTORY_CLUSTERS
+        ));
+    }
+    Ok(())
+}
+
+fn clusters_for(size: usize) -> ToolResult<u32> {
+    let clusters = size
+        .checked_add(FAT_CLUSTER_BYTES - 1)
+        .ok_or_else(|| "input size is too large".to_owned())?
+        / FAT_CLUSTER_BYTES;
+    u32::try_from(clusters).map_err(|_| "input needs too many FAT clusters".to_owned())
+}
+
+fn build_fat_image(boot: &[u8], init: &[u8]) -> ToolResult<Vec<u8>> {
+    validate_inputs(boot, init)?;
+    require(
+        PARTITION_BYTES >= FAT_DATA_START_SECTOR * SECTOR_SIZE,
+        "FAT data area lies outside the partition",
+    )?;
+    require(
+        FAT_DATA_CLUSTERS >= 4085 && FAT_DATA_CLUSTERS < 65_525,
+        "computed FAT cluster count is outside the FAT16 range",
+    )?;
+    require(
+        (FAT_DATA_CLUSTERS + 2) * 2 <= FAT_FAT_SECTORS * SECTOR_SIZE,
+        "FAT is too small for its data clusters",
+    )?;
+
+    let boot_clusters = clusters_for(boot.len())? as usize;
+    let init_clusters = clusters_for(init.len())? as usize;
+    let init_start = FAT_DIRECTORY_CLUSTERS + boot_clusters + 2;
+    require(
+        FAT_DIRECTORY_CLUSTERS + boot_clusters + init_clusters <= FAT_DATA_CLUSTERS,
+        "files do not fit in the FAT16 data area",
+    )?;
+
+    let mut disk = vec![0_u8; DISK_SECTORS as usize * SECTOR_SIZE];
+    let partition_offset = PARTITION_LBA as usize * SECTOR_SIZE;
+    let (mbr_area, partition) = disk.split_at_mut(partition_offset);
+    require(
+        partition.len() == PARTITION_BYTES,
+        "internal error: incorrect partition buffer length",
+    )?;
+
+    build_mbr(&mut mbr_area[..SECTOR_SIZE]);
+    build_bpb(&mut partition[..SECTOR_SIZE]);
+
+    let fat_offset = FAT_RESERVED_SECTORS * SECTOR_SIZE;
+    let fat_bytes = FAT_FAT_SECTORS * SECTOR_SIZE;
+    let root_offset = (FAT_RESERVED_SECTORS + FAT_COPIES * FAT_FAT_SECTORS) * SECTOR_SIZE;
+    let data_offset = FAT_DATA_START_SECTOR * SECTOR_SIZE;
+    require(
+        fat_offset + FAT_COPIES * fat_bytes <= root_offset
+            && root_offset + FAT_ROOT_SECTORS * SECTOR_SIZE <= data_offset
+            && data_offset <= partition.len(),
+        "internal error: invalid FAT layout offsets",
+    )?;
+
+    for copy in 0..FAT_COPIES {
+        let base = fat_offset + copy * fat_bytes;
+        write_fat_entry(partition, base, 0, 0xFFF8)?;
+        write_fat_entry(partition, base, 1, 0xFFFF)?;
+    }
+
+    // Clusters 2, 3, and 4 hold EFI, BOOT, and LIBOS respectively.
+    for cluster in 2..FAT_DIRECTORY_CLUSTERS as u16 + 2 {
+        write_fat_chain_entry(partition, fat_offset, cluster, 0xFFFF)?;
+    }
+
+    write_file_chain(
+        partition,
+        fat_offset,
+        data_offset,
+        2 + FAT_DIRECTORY_CLUSTERS as u16,
+        boot,
+    )?;
+    write_file_chain(partition, fat_offset, data_offset, init_start as u16, init)?;
+
+    let mut root = vec![0_u8; FAT_ROOT_SECTORS * SECTOR_SIZE];
+    let mut efi_dir = vec![0_u8; FAT_CLUSTER_BYTES];
+    let mut boot_dir = vec![0_u8; FAT_CLUSTER_BYTES];
+    let mut libos_dir = vec![0_u8; FAT_CLUSTER_BYTES];
+
+    put_entry(&mut root, 0, fat_entry(*b"LIBRARYOS  ", 0x08, 0, 0));
+    put_entry(&mut root, 32, fat_entry(*b"EFI        ", 0x10, 2, 0));
+    put_entry(&mut root, 64, fat_entry(*b"LIBOS      ", 0x10, 4, 0));
+
+    put_entry(&mut efi_dir, 0, fat_entry(*b".          ", 0x10, 2, 0));
+    put_entry(&mut efi_dir, 32, fat_entry(*b"..         ", 0x10, 0, 0));
+    put_entry(&mut efi_dir, 64, fat_entry(*b"BOOT       ", 0x10, 3, 0));
+
+    put_entry(&mut boot_dir, 0, fat_entry(*b".          ", 0x10, 3, 0));
+    put_entry(&mut boot_dir, 32, fat_entry(*b"..         ", 0x10, 2, 0));
+    put_entry(
+        &mut boot_dir,
+        64,
+        fat_entry(
+            *b"BOOTX64 EFI",
+            0x20,
+            2 + FAT_DIRECTORY_CLUSTERS as u16,
+            boot.len() as u32,
+        ),
+    );
+
+    put_entry(&mut libos_dir, 0, fat_entry(*b".          ", 0x10, 4, 0));
+    put_entry(&mut libos_dir, 32, fat_entry(*b"..         ", 0x10, 0, 0));
+    put_entry(
+        &mut libos_dir,
+        64,
+        fat_entry(*b"INIT       ", 0x20, init_start as u16, init.len() as u32),
+    );
+
+    partition[root_offset..root_offset + root.len()].copy_from_slice(&root);
+    write_cluster(partition, data_offset, 2, &efi_dir)?;
+    write_cluster(partition, data_offset, 3, &boot_dir)?;
+    write_cluster(partition, data_offset, 4, &libos_dir)?;
+
+    require(
+        mbr_area[510..512] == [0x55, 0xAA],
+        "internal error: missing MBR signature",
+    )?;
+    require(
+        partition[510..512] == [0x55, 0xAA],
+        "internal error: missing FAT boot-sector signature",
+    )?;
+    require(
+        read_le_u16(&partition[11..13]) as usize == SECTOR_SIZE
+            && partition[13] as usize == FAT_SECTORS_PER_CLUSTER
+            && read_le_u16(&partition[14..16]) as usize == FAT_RESERVED_SECTORS
+            && partition[16] as usize == FAT_COPIES
+            && read_le_u16(&partition[17..19]) as usize == FAT_ROOT_ENTRIES
+            && read_le_u16(&partition[22..24]) as usize == FAT_FAT_SECTORS
+            && read_le_u32(&partition[32..36]) == PARTITION_SECTORS,
+        "internal error: generated FAT BPB is inconsistent",
+    )?;
+
+    Ok(disk)
+}
+
+fn build_mbr(mbr: &mut [u8]) {
+    require(mbr.len() == SECTOR_SIZE, "internal error: MBR sector size").unwrap();
+    let entry = &mut mbr[446..462];
+    entry[0] = 0x80;
+    entry[1..4].copy_from_slice(&lba_to_chs(PARTITION_LBA));
+    entry[4] = 0xEF;
+    entry[5..8].copy_from_slice(&lba_to_chs(DISK_SECTORS - 1));
+    put_le_u32(&mut entry[8..12], PARTITION_LBA);
+    put_le_u32(&mut entry[12..16], PARTITION_SECTORS);
+    mbr[510] = 0x55;
+    mbr[511] = 0xAA;
+}
+
+fn build_bpb(boot_sector: &mut [u8]) {
+    require(
+        boot_sector.len() == SECTOR_SIZE,
+        "internal error: FAT boot-sector size",
+    )
+    .unwrap();
+    boot_sector[0..3].copy_from_slice(&[0xEB, 0x3C, 0x90]);
+    boot_sector[3..11].copy_from_slice(b"LIBRARY ");
+    put_le_u16(&mut boot_sector[11..13], SECTOR_SIZE as u16);
+    boot_sector[13] = FAT_SECTORS_PER_CLUSTER as u8;
+    put_le_u16(&mut boot_sector[14..16], FAT_RESERVED_SECTORS as u16);
+    boot_sector[16] = FAT_COPIES as u8;
+    put_le_u16(&mut boot_sector[17..19], FAT_ROOT_ENTRIES as u16);
+    put_le_u16(&mut boot_sector[19..21], 0);
+    boot_sector[21] = 0xF8;
+    put_le_u16(&mut boot_sector[22..24], FAT_FAT_SECTORS as u16);
+    put_le_u16(&mut boot_sector[24..26], 63);
+    put_le_u16(&mut boot_sector[26..28], 255);
+    put_le_u32(&mut boot_sector[28..32], PARTITION_LBA);
+    put_le_u32(&mut boot_sector[32..36], PARTITION_SECTORS);
+
+    boot_sector[36] = 0x80;
+    boot_sector[37] = 0;
+    boot_sector[38] = 0x29;
+    put_le_u32(&mut boot_sector[39..43], 0x4C49_4252);
+    boot_sector[43..54].copy_from_slice(b"LIBRARYOS  ");
+    boot_sector[54..62].copy_from_slice(b"FAT16   ");
+    boot_sector[510] = 0x55;
+    boot_sector[511] = 0xAA;
+}
+
+fn lba_to_chs(lba: u32) -> [u8; 3] {
+    const SECTORS_PER_TRACK: u32 = 63;
+    const HEADS: u32 = 255;
+    let cylinder = lba / (SECTORS_PER_TRACK * HEADS);
+    if cylinder > 1023 {
+        return [0xFE, 0xFF, 0xFF];
+    }
+    let remainder = lba % (SECTORS_PER_TRACK * HEADS);
+    let head = remainder / SECTORS_PER_TRACK;
+    let sector = remainder % SECTORS_PER_TRACK + 1;
+    [
+        head as u8,
+        ((cylinder >> 2) as u8 & 0xC0) | sector as u8,
+        cylinder as u8,
+    ]
+}
+
+fn fat_entry(name: [u8; 11], attributes: u8, cluster: u16, size: u32) -> [u8; 32] {
+    let mut entry = [0_u8; 32];
+    entry[0..11].copy_from_slice(&name);
+    entry[11] = attributes;
+    put_le_u16(&mut entry[14..16], 0);
+    put_dos_date(&mut entry[16..18]);
+    put_dos_date(&mut entry[18..20]);
+    put_le_u16(&mut entry[20..22], 0);
+    put_le_u16(&mut entry[22..24], 0);
+    put_dos_date(&mut entry[24..26]);
+    put_le_u16(&mut entry[26..28], cluster);
+    put_le_u32(&mut entry[28..32], size);
+    entry
+}
+
+fn put_dos_date(bytes: &mut [u8]) {
+    // 2026-01-01, represented as ((year - 1980) << 9) | (month << 5) | day.
+    put_le_u16(bytes, ((2026 - 1980) << 9) | (1 << 5) | 1);
+}
+
+fn put_entry(buffer: &mut [u8], offset: usize, entry: [u8; 32]) {
+    buffer[offset..offset + entry.len()].copy_from_slice(&entry);
+}
+
+fn write_fat_chain_entry(
+    partition: &mut [u8],
+    fat_offset: usize,
+    cluster: u16,
+    value: u16,
+) -> ToolResult<()> {
+    for copy in 0..FAT_COPIES {
+        write_fat_entry(
+            partition,
+            fat_offset + copy * FAT_FAT_SECTORS * SECTOR_SIZE,
+            cluster as usize,
+            value,
+        )?;
+    }
+    Ok(())
+}
+
+fn write_fat_entry(
+    partition: &mut [u8],
+    fat_base: usize,
+    index: usize,
+    value: u16,
+) -> ToolResult<()> {
+    let offset = fat_base
+        .checked_add(
+            index
+                .checked_mul(2)
+                .ok_or_else(|| "FAT index overflow".to_owned())?,
+        )
+        .ok_or_else(|| "FAT offset overflow".to_owned())?;
+    let end = offset
+        .checked_add(2)
+        .ok_or_else(|| "FAT entry offset overflow".to_owned())?;
+    let bytes = partition
+        .get_mut(offset..end)
+        .ok_or_else(|| format!("internal error: FAT entry {index} is out of bounds"))?;
+    bytes.copy_from_slice(&value.to_le_bytes());
+    Ok(())
+}
+
+fn write_file_chain(
+    partition: &mut [u8],
+    fat_offset: usize,
+    data_offset: usize,
+    start_cluster: u16,
+    bytes: &[u8],
+) -> ToolResult<()> {
+    let clusters = clusters_for(bytes.len())?;
+    require(
+        clusters > 0,
+        "internal error: empty file passed to FAT writer",
+    )?;
+    for index in 0..clusters {
+        let cluster = start_cluster as u32 + index;
+        require(
+            cluster >= 2 && (cluster as usize) < FAT_DATA_CLUSTERS + 2,
+            "internal error: allocated FAT cluster is out of range",
+        )?;
+        let value = if index + 1 == clusters {
+            0xFFFF
+        } else {
+            (cluster + 1) as u16
+        };
+        write_fat_chain_entry(partition, fat_offset, cluster as u16, value)?;
+
+        let begin = index as usize * FAT_CLUSTER_BYTES;
+        let end = (begin + FAT_CLUSTER_BYTES).min(bytes.len());
+        write_cluster(partition, data_offset, cluster as u16, &bytes[begin..end])?;
+    }
+    Ok(())
+}
+
+fn write_cluster(
+    partition: &mut [u8],
+    data_offset: usize,
+    cluster: u16,
+    bytes: &[u8],
+) -> ToolResult<()> {
+    require(
+        cluster >= 2 && bytes.len() <= FAT_CLUSTER_BYTES,
+        "internal error: invalid FAT cluster write",
+    )?;
+    let relative = (cluster as usize - 2) * FAT_CLUSTER_BYTES;
+    let offset = data_offset
+        .checked_add(relative)
+        .ok_or_else(|| "FAT cluster offset overflow".to_owned())?;
+    let end = offset
+        .checked_add(bytes.len())
+        .ok_or_else(|| "FAT cluster end overflow".to_owned())?;
+    let destination = partition
+        .get_mut(offset..end)
+        .ok_or_else(|| format!("internal error: FAT cluster {cluster} is out of bounds"))?;
+    destination.copy_from_slice(bytes);
+    Ok(())
+}
+
+fn build_iso(boot: &[u8], init: &[u8]) -> ToolResult<Vec<u8>> {
+    validate_inputs(boot, init)?;
+    let boot_sectors = ceil_div_iso(boot.len())?;
+    let init_sectors = ceil_div_iso(init.len())?;
+    let init_lba = ISO_BOOT_FILE_LBA
+        .checked_add(boot_sectors)
+        .ok_or_else(|| "ISO boot image extent overflows".to_owned())?;
+    let total_sectors = init_lba
+        .checked_add(init_sectors)
+        .ok_or_else(|| "ISO volume size overflows".to_owned())?;
+    let volume_bytes = (total_sectors as usize)
+        .checked_mul(ISO_SECTOR_SIZE)
+        .ok_or_else(|| "ISO volume byte size overflows".to_owned())?;
+
+    let mut iso = vec![0_u8; volume_bytes];
+    let root_record = iso_directory_record(&[0], ISO_ROOT_LBA, ISO_SECTOR_SIZE as u32, 0x02);
+    let efi_record = iso_directory_record(b"EFI", ISO_EFI_LBA, ISO_SECTOR_SIZE as u32, 0x02);
+    let libos_record = iso_directory_record(b"LIBOS", ISO_LIBOS_LBA, ISO_SECTOR_SIZE as u32, 0x02);
+    let boot_dir_record =
+        iso_directory_record(b"BOOT", ISO_BOOT_DIR_LBA, ISO_SECTOR_SIZE as u32, 0x02);
+    let boot_file_record =
+        iso_directory_record(b"BOOTX64.EFI;1", ISO_BOOT_FILE_LBA, boot.len() as u32, 0);
+    let init_file_record = iso_directory_record(b"INIT;1", init_lba, init.len() as u32, 0);
+
+    write_pvd(
+        &mut iso,
+        total_sectors,
+        &root_record,
+        ISO_L_PATH_LBA,
+        ISO_M_PATH_LBA,
+    )?;
+    write_boot_record(&mut iso, ISO_CATALOG_LBA)?;
+    write_iso_terminator(&mut iso)?;
+
+    let little_path = build_path_table(false)?;
+    let big_path = build_path_table(true)?;
+    require(
+        little_path.len() == big_path.len() && little_path.len() <= ISO_SECTOR_SIZE,
+        "internal error: invalid ISO path-table size",
+    )?;
+    write_iso_sector(&mut iso, ISO_L_PATH_LBA, &little_path)?;
+    write_iso_sector(&mut iso, ISO_M_PATH_LBA, &big_path)?;
+
+    write_directory_sector(&mut iso, ISO_ROOT_LBA, &[efi_record, libos_record])?;
+    write_directory_sector(&mut iso, ISO_EFI_LBA, &[boot_dir_record])?;
+    write_directory_sector(&mut iso, ISO_BOOT_DIR_LBA, &[boot_file_record])?;
+    write_directory_sector(&mut iso, ISO_LIBOS_LBA, &[init_file_record])?;
+
+    let catalog = build_boot_catalog(ISO_BOOT_FILE_LBA)?;
+    write_iso_sector(&mut iso, ISO_CATALOG_LBA, &catalog)?;
+    write_iso_sectors(&mut iso, ISO_BOOT_FILE_LBA, boot)?;
+    write_iso_sectors(&mut iso, init_lba, init)?;
+
+    require(
+        iso.len() == volume_bytes && total_sectors > ISO_CATALOG_LBA as u32,
+        "internal error: generated ISO size is inconsistent",
+    )?;
+    require(
+        iso[ISO_PVD_LBA as usize * ISO_SECTOR_SIZE] == 1
+            && &iso[ISO_PVD_LBA as usize * ISO_SECTOR_SIZE + 1
+                ..ISO_PVD_LBA as usize * ISO_SECTOR_SIZE + 6]
+                == b"CD001"
+            && iso[ISO_TERMINATOR_LBA as usize * ISO_SECTOR_SIZE] == 255,
+        "internal error: generated ISO descriptors are invalid",
+    )?;
+    let catalog_offset = ISO_CATALOG_LBA as usize * ISO_SECTOR_SIZE;
+    require(
+        catalog_checksum(&iso[catalog_offset..catalog_offset + 32]) == 0,
+        "internal error: El Torito catalog checksum is invalid",
+    )?;
+
+    Ok(iso)
+}
+
+fn ceil_div_iso(size: usize) -> ToolResult<u32> {
+    let sectors = size
+        .checked_add(ISO_SECTOR_SIZE - 1)
+        .ok_or_else(|| "ISO input size overflows".to_owned())?
+        / ISO_SECTOR_SIZE;
+    u32::try_from(sectors).map_err(|_| "ISO input is too large".to_owned())
+}
+
+fn write_pvd(
+    iso: &mut [u8],
+    total_sectors: u32,
+    root_record: &[u8],
+    l_path_lba: u32,
+    m_path_lba: u32,
+) -> ToolResult<()> {
+    let sector = iso_sector_mut(iso, ISO_PVD_LBA)?;
+    sector[0] = 1;
+    sector[1..6].copy_from_slice(b"CD001");
+    sector[6] = 1;
+    write_ascii_field(&mut sector[8..40], "LIBRARYOS")?;
+    write_ascii_field(&mut sector[40..72], "LIBRARYOS")?;
+    put_both_u32(&mut sector[80..88], total_sectors);
+    put_both_u32(&mut sector[88..96], 1);
+    put_both_u32(&mut sector[96..104], 1);
+    put_both_u16(&mut sector[104..108], ISO_SECTOR_SIZE as u16);
+
+    let path_size = build_path_table(false)?.len() as u32;
+    put_both_u32(&mut sector[112..120], path_size);
+    put_le_u32(&mut sector[120..124], l_path_lba);
+    put_le_u32(&mut sector[124..128], 0);
+    put_be_u32(&mut sector[128..132], m_path_lba);
+    put_be_u32(&mut sector[132..136], 0);
+    require(
+        root_record.len() == 34,
+        "internal error: ISO root directory record has the wrong size",
+    )?;
+    sector[136..170].copy_from_slice(root_record);
+    write_ascii_field(&mut sector[170..298], "LIBRARYOS")?;
+    write_ascii_field(&mut sector[298..426], "LIBRARYOS")?;
+    write_ascii_field(&mut sector[426..554], "LIBRARYOS")?;
+    write_ascii_field(&mut sector[554..682], "LIBRARYOS")?;
+    write_ascii_field(&mut sector[682..719], "")?;
+    write_ascii_field(&mut sector[719..756], "")?;
+    write_ascii_field(&mut sector[756..793], "")?;
+    write_iso_date(&mut sector[793..810])?;
+    write_iso_date(&mut sector[810..827])?;
+    write_iso_date(&mut sector[827..844])?;
+    write_iso_date(&mut sector[844..861])?;
+    sector[861] = 1;
+    Ok(())
+}
+
+fn write_boot_record(iso: &mut [u8], catalog_lba: u32) -> ToolResult<()> {
+    let sector = iso_sector_mut(iso, ISO_BOOT_RECORD_LBA)?;
+    sector[0] = 0;
+    sector[1..6].copy_from_slice(b"CD001");
+    sector[6] = 1;
+    write_ascii_field(&mut sector[7..39], "EL TORITO SPECIFICATION")?;
+    write_ascii_field(&mut sector[39..71], &catalog_lba.to_string())?;
+    put_le_u32(&mut sector[71..75], catalog_lba);
+    Ok(())
+}
+
+fn write_iso_terminator(iso: &mut [u8]) -> ToolResult<()> {
+    let sector = iso_sector_mut(iso, ISO_TERMINATOR_LBA)?;
+    sector[0] = 255;
+    sector[1..6].copy_from_slice(b"CD001");
+    sector[6] = 1;
+    Ok(())
+}
+
+fn iso_sector_mut(iso: &mut [u8], lba: u32) -> ToolResult<&mut [u8]> {
+    let offset = (lba as usize)
+        .checked_mul(ISO_SECTOR_SIZE)
+        .ok_or_else(|| "ISO sector offset overflows".to_owned())?;
+    let end = offset
+        .checked_add(ISO_SECTOR_SIZE)
+        .ok_or_else(|| "ISO sector end overflows".to_owned())?;
+    iso.get_mut(offset..end)
+        .ok_or_else(|| format!("internal error: ISO sector {lba} is out of bounds"))
+}
+
+fn write_iso_sector(iso: &mut [u8], lba: u32, bytes: &[u8]) -> ToolResult<()> {
+    require(
+        bytes.len() <= ISO_SECTOR_SIZE,
+        "internal error: data does not fit in an ISO sector",
+    )?;
+    let sector = iso_sector_mut(iso, lba)?;
+    sector[..bytes.len()].copy_from_slice(bytes);
+    sector[bytes.len()..].fill(0);
+    Ok(())
+}
+
+fn write_iso_sectors(iso: &mut [u8], lba: u32, bytes: &[u8]) -> ToolResult<()> {
+    let mut written = 0_usize;
+    while written < bytes.len() {
+        let end = (written + ISO_SECTOR_SIZE).min(bytes.len());
+        let sector_lba = lba
+            .checked_add((written / ISO_SECTOR_SIZE) as u32)
+            .ok_or_else(|| "ISO file LBA overflows".to_owned())?;
+        write_iso_sector(iso, sector_lba, &bytes[written..end])?;
+        written = end;
+    }
+    Ok(())
+}
+
+fn iso_directory_record(name: &[u8], extent: u32, size: u32, flags: u8) -> Vec<u8> {
+    require(
+        !name.is_empty() && name.len() <= 255,
+        "internal error: invalid ISO name",
+    )
+    .unwrap();
+    let mut record_length = 33 + name.len();
+    if record_length % 2 != 0 {
+        record_length += 1;
+    }
+    require(
+        record_length <= u8::MAX as usize,
+        "internal error: ISO directory record is too long",
+    )
+    .unwrap();
+    let mut record = vec![0_u8; record_length];
+    record[0] = record_length as u8;
+    put_both_u32(&mut record[2..10], extent);
+    put_both_u32(&mut record[10..18], size);
+    record[18..25].copy_from_slice(&[126, 1, 1, 0, 0, 0, 0]);
+    record[25] = flags;
+    put_both_u16(&mut record[28..32], 1);
+    record[32] = name.len() as u8;
+    record[33..33 + name.len()].copy_from_slice(name);
+    record
+}
+
+fn write_directory_sector(iso: &mut [u8], lba: u32, records: &[Vec<u8>]) -> ToolResult<()> {
+    let total = records.iter().try_fold(0_usize, |sum, record| {
+        sum.checked_add(record.len())
+            .ok_or_else(|| "ISO directory size overflows".to_owned())
+    })?;
+    require(
+        total <= ISO_SECTOR_SIZE,
+        "internal error: ISO directory does not fit in one sector",
+    )?;
+    let sector = iso_sector_mut(iso, lba)?;
+    let mut offset = 0;
+    for record in records {
+        require(
+            record.len() >= 34 && record.len() % 2 == 0 && record[0] as usize == record.len(),
+            "internal error: malformed ISO directory record",
+        )?;
+        sector[offset..offset + record.len()].copy_from_slice(record);
+        offset += record.len();
+    }
+    sector[offset..].fill(0);
+    Ok(())
+}
+
+fn build_path_table(big_endian: bool) -> ToolResult<Vec<u8>> {
+    let mut table = Vec::new();
+    append_path_record(&mut table, &[0], ISO_ROOT_LBA, 1, big_endian)?;
+    append_path_record(&mut table, b"EFI", ISO_EFI_LBA, 1, big_endian)?;
+    append_path_record(&mut table, b"BOOT", ISO_BOOT_DIR_LBA, 2, big_endian)?;
+    append_path_record(&mut table, b"LIBOS", ISO_LIBOS_LBA, 1, big_endian)?;
+    Ok(table)
+}
+
+fn append_path_record(
+    table: &mut Vec<u8>,
+    name: &[u8],
+    extent: u32,
+    parent: u16,
+    big_endian: bool,
+) -> ToolResult<()> {
+    require(
+        !name.is_empty() && name.len() <= u8::MAX as usize,
+        "internal error: invalid ISO path-table name",
+    )?;
+    let record_length = 8 + name.len() + (name.len() % 2);
+    let mut record = vec![0_u8; record_length];
+    record[0] = name.len() as u8;
+    if big_endian {
+        put_be_u32(&mut record[2..6], extent);
+        put_be_u16(&mut record[6..8], parent);
+    } else {
+        put_le_u32(&mut record[2..6], extent);
+        put_le_u16(&mut record[6..8], parent);
+    }
+    record[8..8 + name.len()].copy_from_slice(name);
+    table.extend_from_slice(&record);
+    Ok(())
+}
+
+fn build_boot_catalog(boot_lba: u32) -> ToolResult<[u8; ISO_SECTOR_SIZE]> {
+    let mut catalog = [0_u8; ISO_SECTOR_SIZE];
+
+    // Validation entry.
+    catalog[0] = 0x01;
+    catalog[1] = 0xEF;
+    catalog[4..28].fill(b' ');
+    catalog[4..13].copy_from_slice(b"LIBRARYOS");
+    catalog[30] = 0x55;
+    catalog[31] = 0xAA;
+    let checksum = 0_u32.wrapping_sub(sum_u16_le(&catalog[0..32])) as u16;
+    put_le_u16(&mut catalog[28..30], checksum);
+
+    // Initial/default entry: bootable, no emulation, load the EFI image at its ISO LBA.
+    catalog[32] = 0x88;
+    catalog[33] = 0x00;
+    put_le_u16(&mut catalog[34..36], 0);
+    catalog[36] = 0;
+    catalog[37] = 0;
+    put_le_u16(&mut catalog[38..40], 0);
+    put_le_u32(&mut catalog[40..44], boot_lba);
+
+    // EFI section header followed by one matching section entry.
+    catalog[48] = 0x91;
+    catalog[49] = 0xEF;
+    put_le_u16(&mut catalog[50..52], 1);
+    catalog[52..80].fill(b' ');
+    catalog[52..61].copy_from_slice(b"LIBRARYOS");
+    catalog[80] = 0x88;
+    catalog[81] = 0x00;
+    put_le_u16(&mut catalog[82..84], 0);
+    catalog[84] = 0;
+    catalog[85] = 0;
+    put_le_u16(&mut catalog[86..88], 0);
+    put_le_u32(&mut catalog[88..92], boot_lba);
+
+    require(
+        catalog_checksum(&catalog[0..32]) == 0
+            && catalog[48] == 0x91
+            && catalog[49] == 0xEF
+            && catalog[80] == 0x88,
+        "internal error: invalid El Torito boot catalog",
+    )?;
+    Ok(catalog)
+}
+
+fn catalog_checksum(validation_entry: &[u8]) -> u16 {
+    sum_u16_le(validation_entry) as u16
+}
+
+fn sum_u16_le(bytes: &[u8]) -> u32 {
+    bytes
+        .chunks_exact(2)
+        .map(|word| u16::from_le_bytes([word[0], word[1]]) as u32)
+        .sum()
+}
+
+fn write_ascii_field(field: &mut [u8], text: &str) -> ToolResult<()> {
+    let bytes = text.as_bytes();
+    require(
+        bytes.len() <= field.len(),
+        "internal error: ISO text field is too long",
+    )?;
+    field.fill(b' ');
+    field[..bytes.len()].copy_from_slice(bytes);
+    Ok(())
+}
+
+fn write_iso_date(field: &mut [u8]) -> ToolResult<()> {
+    require(field.len() == 17, "internal error: ISO date field size")?;
+    let date = b"2026010100000000";
+    field[..16].copy_from_slice(date);
+    field[16] = 0;
+    Ok(())
+}
+
+fn put_le_u16(bytes: &mut [u8], value: u16) {
+    bytes[..2].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_be_u16(bytes: &mut [u8], value: u16) {
+    bytes[..2].copy_from_slice(&value.to_be_bytes());
+}
+
+fn put_le_u32(bytes: &mut [u8], value: u32) {
+    bytes[..4].copy_from_slice(&value.to_le_bytes());
+}
+
+fn put_be_u32(bytes: &mut [u8], value: u32) {
+    bytes[..4].copy_from_slice(&value.to_be_bytes());
+}
+
+fn put_both_u16(bytes: &mut [u8], value: u16) {
+    put_le_u16(&mut bytes[..2], value);
+    put_be_u16(&mut bytes[2..4], value);
+}
+
+fn put_both_u32(bytes: &mut [u8], value: u32) {
+    put_le_u32(&mut bytes[..4], value);
+    put_be_u32(&mut bytes[4..8], value);
+}
+
+fn read_le_u16(bytes: &[u8]) -> u16 {
+    u16::from_le_bytes([bytes[0], bytes[1]])
+}
+
+fn read_le_u32(bytes: &[u8]) -> u32 {
+    u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+#[cfg(test)]
+fn read_be_u16(bytes: &[u8]) -> u16 {
+    u16::from_be_bytes([bytes[0], bytes[1]])
+}
+
+#[cfg(test)]
+fn read_be_u32(bytes: &[u8]) -> u32 {
+    u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]])
+}
+
+fn require(condition: bool, message: &str) -> ToolResult<()> {
+    if condition {
+        Ok(())
+    } else if message.starts_with("internal error:") {
+        Err(message.to_owned())
+    } else {
+        Err(format!("internal error: {message}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn directory_records(sector: &[u8]) -> Vec<&[u8]> {
+        let mut records = Vec::new();
+        let mut offset = 0_usize;
+        while offset < sector.len() && sector[offset] != 0 {
+            let length = sector[offset] as usize;
+            assert!(length >= 34 && length % 2 == 0);
+            assert!(offset + length <= sector.len());
+            records.push(&sector[offset..offset + length]);
+            offset += length;
+        }
+        records
+    }
+
+    fn record_name(record: &[u8]) -> &[u8] {
+        let length = record[32] as usize;
+        &record[33..33 + length]
+    }
+
+    #[test]
+    fn fat_image_has_valid_layout_and_multicluster_chains() {
+        let boot: Vec<u8> = (0..5000).map(|index| (index % 251) as u8).collect();
+        let init = vec![0xA5_u8; 3000];
+        let disk = build_fat_image(&boot, &init).unwrap();
+
+        assert_eq!(disk.len(), DISK_SECTORS as usize * SECTOR_SIZE);
+        assert_eq!(&disk[510..512], &[0x55, 0xAA]);
+        assert_eq!(disk[446], 0x80);
+        assert_eq!(disk[450], 0xEF);
+        assert_eq!(read_le_u32(&disk[454..458]), PARTITION_LBA);
+        assert_eq!(read_le_u32(&disk[458..462]), PARTITION_SECTORS);
+
+        let partition = &disk[PARTITION_LBA as usize * SECTOR_SIZE..];
+        assert_eq!(&partition[510..512], &[0x55, 0xAA]);
+        assert_eq!(&partition[54..62], b"FAT16   ");
+        assert_eq!(read_le_u32(&partition[28..32]), PARTITION_LBA);
+        assert_eq!(read_le_u32(&partition[32..36]), PARTITION_SECTORS);
+
+        let fat = FAT_RESERVED_SECTORS * SECTOR_SIZE;
+        let fat_copy_2 = fat + FAT_FAT_SECTORS * SECTOR_SIZE;
+        assert_eq!(read_le_u16(&partition[fat..fat + 2]), 0xFFF8);
+        assert_eq!(read_le_u16(&partition[fat + 2..fat + 4]), 0xFFFF);
+        for (index, expected) in [(2, 0xFFFF), (3, 0xFFFF), (4, 0xFFFF)] {
+            let offset = fat + index * 2;
+            assert_eq!(read_le_u16(&partition[offset..offset + 2]), expected);
+            assert_eq!(
+                read_le_u16(&partition[fat_copy_2 + index * 2..fat_copy_2 + index * 2 + 2]),
+                expected
+            );
+        }
+        for (index, expected) in [(5, 6), (6, 7), (7, 0xFFFF), (8, 9), (9, 0xFFFF)] {
+            let offset = fat + index * 2;
+            assert_eq!(read_le_u16(&partition[offset..offset + 2]), expected);
+        }
+
+        let root_offset = (FAT_RESERVED_SECTORS + FAT_COPIES * FAT_FAT_SECTORS) * SECTOR_SIZE;
+        let root = &partition[root_offset..root_offset + FAT_ROOT_SECTORS * SECTOR_SIZE];
+        assert_eq!(&root[0..11], b"LIBRARYOS  ");
+        assert_eq!(&root[32..43], b"EFI        ");
+        assert_eq!(root[43], 0x10);
+        assert_eq!(read_le_u16(&root[58..60]), 2);
+        assert_eq!(&root[64..75], b"LIBOS      ");
+        assert_eq!(read_le_u16(&root[90..92]), 4);
+
+        let data_offset = FAT_DATA_START_SECTOR * SECTOR_SIZE;
+        let boot_dir_offset = data_offset + FAT_CLUSTER_BYTES;
+        assert_eq!(
+            &partition[boot_dir_offset + 64..boot_dir_offset + 75],
+            b"BOOTX64 EFI"
+        );
+        let boot_cluster_offset = data_offset + (5 - 2) * FAT_CLUSTER_BYTES;
+        assert_eq!(
+            &partition[boot_cluster_offset..boot_cluster_offset + 5000],
+            &boot
+        );
+        let init_cluster_offset = data_offset + (8 - 2) * FAT_CLUSTER_BYTES;
+        assert_eq!(
+            &partition[init_cluster_offset..init_cluster_offset + 3000],
+            &init
+        );
+    }
+
+    #[test]
+    fn iso_has_descriptors_paths_directories_and_uefi_catalog() {
+        let boot: Vec<u8> = (0..5000).map(|index| (index % 239) as u8).collect();
+        let init = vec![0x5A_u8; 3000];
+        let iso = build_iso(&boot, &init).unwrap();
+        let boot_sectors = 3;
+        let init_lba = ISO_BOOT_FILE_LBA + boot_sectors;
+        let init_sectors = 2;
+        assert_eq!(
+            iso.len(),
+            (init_lba + init_sectors) as usize * ISO_SECTOR_SIZE
+        );
+
+        let pvd = &iso[ISO_PVD_LBA as usize * ISO_SECTOR_SIZE..];
+        assert_eq!(pvd[0], 1);
+        assert_eq!(&pvd[1..6], b"CD001");
+        assert_eq!(read_le_u16(&pvd[104..106]), ISO_SECTOR_SIZE as u16);
+        assert_eq!(read_be_u16(&pvd[106..108]), ISO_SECTOR_SIZE as u16);
+        assert_eq!(read_le_u32(&pvd[80..84]), init_lba + init_sectors);
+        assert_eq!(read_be_u32(&pvd[84..88]), init_lba + init_sectors);
+        assert_eq!(read_le_u32(&pvd[120..124]), ISO_L_PATH_LBA);
+        assert_eq!(read_be_u32(&pvd[128..132]), ISO_M_PATH_LBA);
+        assert_eq!(read_le_u32(&pvd[112..116]), 48);
+        assert_eq!(read_be_u32(&pvd[116..120]), 48);
+        assert_eq!(read_le_u32(&pvd[138..142]), ISO_ROOT_LBA);
+
+        let boot_record = &iso[ISO_BOOT_RECORD_LBA as usize * ISO_SECTOR_SIZE..];
+        assert_eq!(boot_record[0], 0);
+        assert_eq!(&boot_record[1..6], b"CD001");
+        assert_eq!(read_le_u32(&boot_record[71..75]), ISO_CATALOG_LBA);
+        assert_eq!(iso[ISO_TERMINATOR_LBA as usize * ISO_SECTOR_SIZE], 255);
+
+        let little_path = &iso[ISO_L_PATH_LBA as usize * ISO_SECTOR_SIZE
+            ..(ISO_L_PATH_LBA as usize + 1) * ISO_SECTOR_SIZE];
+        let big_path = &iso[ISO_M_PATH_LBA as usize * ISO_SECTOR_SIZE
+            ..(ISO_M_PATH_LBA as usize + 1) * ISO_SECTOR_SIZE];
+        assert_eq!(little_path.len(), big_path.len());
+        assert_eq!(read_le_u32(&little_path[2..6]), ISO_ROOT_LBA);
+        assert_eq!(read_be_u32(&big_path[2..6]), ISO_ROOT_LBA);
+        assert_eq!(little_path[8], 0);
+
+        let root_start = ISO_ROOT_LBA as usize * ISO_SECTOR_SIZE;
+        let root = directory_records(&iso[root_start..root_start + ISO_SECTOR_SIZE]);
+        assert_eq!(root.len(), 2);
+        assert_eq!(record_name(root[0]), b"EFI");
+        assert_eq!(read_le_u32(&root[0][2..6]), ISO_EFI_LBA);
+        assert_eq!(root[0][25], 0x02);
+        assert_eq!(record_name(root[1]), b"LIBOS");
+
+        let boot_dir_start = ISO_BOOT_DIR_LBA as usize * ISO_SECTOR_SIZE;
+        let boot_dir = directory_records(&iso[boot_dir_start..boot_dir_start + ISO_SECTOR_SIZE]);
+        assert_eq!(record_name(boot_dir[0]), b"BOOTX64.EFI;1");
+        assert_eq!(read_le_u32(&boot_dir[0][2..6]), ISO_BOOT_FILE_LBA);
+        assert_eq!(read_le_u32(&boot_dir[0][10..14]), boot.len() as u32);
+
+        let libos_start = ISO_LIBOS_LBA as usize * ISO_SECTOR_SIZE;
+        let libos = directory_records(&iso[libos_start..libos_start + ISO_SECTOR_SIZE]);
+        assert_eq!(record_name(libos[0]), b"INIT;1");
+        assert_eq!(read_le_u32(&libos[0][2..6]), init_lba);
+
+        let catalog_start = ISO_CATALOG_LBA as usize * ISO_SECTOR_SIZE;
+        let catalog = &iso[catalog_start..catalog_start + 128];
+        assert_eq!(catalog[0], 0x01);
+        assert_eq!(catalog[1], 0xEF);
+        assert_eq!(&catalog[30..32], &[0x55, 0xAA]);
+        assert_eq!(catalog_checksum(&catalog[0..32]), 0);
+        assert_eq!(catalog[32], 0x88);
+        assert_eq!(catalog[33], 0);
+        assert_eq!(read_le_u32(&catalog[40..44]), ISO_BOOT_FILE_LBA);
+        assert_eq!(catalog[48], 0x91);
+        assert_eq!(catalog[49], 0xEF);
+        assert_eq!(read_le_u16(&catalog[50..52]), 1);
+        assert_eq!(catalog[80], 0x88);
+        assert_eq!(read_le_u32(&catalog[88..92]), ISO_BOOT_FILE_LBA);
+
+        let boot_start = ISO_BOOT_FILE_LBA as usize * ISO_SECTOR_SIZE;
+        assert_eq!(&iso[boot_start..boot_start + boot.len()], &boot);
+        let init_start = init_lba as usize * ISO_SECTOR_SIZE;
+        assert_eq!(&iso[init_start..init_start + init.len()], &init);
+    }
+
+    #[test]
+    fn empty_inputs_are_rejected() {
+        assert!(validate_inputs(&[], &[1]).is_err());
+        assert!(validate_inputs(&[1], &[]).is_err());
+    }
+}

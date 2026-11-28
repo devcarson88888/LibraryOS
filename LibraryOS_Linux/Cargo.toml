@@ -1,0 +1,21 @@
+[package]
+name = "libraryos"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+publish = false
+
+[dependencies]
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+debug = false
+strip = true
+
+[profile.dev]
+opt-level = 1
+panic = "abort"
+debug = 0
