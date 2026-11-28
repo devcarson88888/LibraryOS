@@ -12,7 +12,7 @@ LibraryOS 是一個從零開始的 Rust、x86_64、UEFI 原生輕量內核。**�
 - GOP 軟體繪圖文字控制台，加上 COM1 serial 輸出；沒有 GOP 時仍可使用 serial。
 - ELF64 `ET_EXEC` 靜態程式載入器，支援多個 `PT_LOAD`、BSS 清零與 Linux 初始堆疊。
 - Ring 3 使用者程式、`syscall` / `sysret`、最小 GDT / TSS / IDT 與 CPU exception 診斷。
-- 單一使用者程序；程式結束後內核進入 halt loop。
+- 單一使用者程序；程式結束後進入內建於核心的 COM1 互動 shell。
 - 內建一個靜態 Linux ABI 範例，實際測試 `write`、`open`、`read`、`mmap`、`exit`。
 
 ## 系統呼叫清單
@@ -20,10 +20,10 @@ LibraryOS 是一個從零開始的 Rust、x86_64、UEFI 原生輕量內核。**�
 | syscall | 編號 | 目前行為 |
 | --- | ---: | --- |
 | `read` | 0 | 讀取 `/init` 或 `/etc/os-release`；stdin 目前回傳 EOF |
-| `write` | 1 | fd 1 / 2 輸出到 GOP 文字主控台與 COM1 serial |
+| `write` | 1 | fd 1 / 2 輸出到 GOP 文字主控台與 COM1 serial；驗證使用者緩衝區、零長度寫入與 errno |
 | `open` | 2 | 開啟 `/init`、`init`、`/etc/os-release`；目前為唯讀迷你 VFS |
 | `mmap` | 9 | 僅支援 `MAP_PRIVATE\|MAP_ANONYMOUS`、`fd=-1`、offset 0；配置清零的使用者頁 |
-| `exit` | 60 | 顯示結束狀態並停止 CPU |
+| `exit` | 60 | 顯示結束狀態並進入核心 shell |
 | `exit_group` | 231 | 與 `exit` 相同，供靜態 runtime 使用 |
 
 不支援的 syscall 回傳 `-ENOSYS`。其他 Linux 常數、fd 語意與 errno 僅實作到上述功能所需範圍。
@@ -42,6 +42,7 @@ LibraryOS/
     │   ├── memory.rs        # 分頁、實體頁配置器、內核 bump heap
     │   ├── elf.rs           # ELF64 靜態程式載入器
     │   ├── syscall.rs       # Linux x86_64 syscall 表與迷你 VFS
+    │   ├── shell.rs         # 核心 COM1 互動 shell 與命令列解析
     │   ├── console.rs       # UEFI console、GOP 文字輸出、COM1
     │   ├── uefi.rs          # 最小 UEFI ABI 與 protocol 定義
     │   └── arch/x86_64.rs   # GDT/TSS/IDT、MSR、syscall/sysret、I/O
@@ -49,6 +50,7 @@ LibraryOS/
     │   ├── hello.rs         # 無 libc 的靜態 Linux ABI 測試程式
     │   └── linker.ld
     ├── tools/mkimage.rs     # 無外部依賴的 FAT16 + ISO9660 打包器
+    ├── tools/shell_tests.rs # shell 命令列解析 host 測試入口
     └── assets/boot/
         ├── EFI/BOOT/BOOTX64.EFI
         └── LIBOS/INIT
@@ -91,10 +93,12 @@ cargo fmt -- --check
 cargo clippy --release --target x86_64-unknown-uefi -- -D warnings
 rustc --test tools/mkimage.rs --edition=2021 -o build/mkimage-tests
 build/mkimage-tests
+rustc --test tools/shell_tests.rs --edition=2021 -o build/shell-tests
+build/shell-tests
 bash -n build.sh
 ```
 
-packager 測試會檢查 FAT16 BPB、FAT 鏈結、目錄中的 `BOOTX64.EFI` 8.3 名稱、ISO9660 描述項、路徑表、目錄與 El Torito UEFI catalog。
+packager 測試會檢查 FAT16 BPB、FAT 鏈結、目錄中的 `BOOTX64.EFI` 8.3 名稱、ISO9660 描述項、路徑表、目錄與 El Torito UEFI catalog。shell 測試會檢查 Enter、CRLF、Backspace、Ctrl-C、輸入溢位與命令列解析。
 
 ## 專案內可攜 QEMU 與 OVMF
 
@@ -150,6 +154,19 @@ LibraryOS: process exited with status 0
 
 序列輸出位於 `build/qemu-serial.log`；磁碟與 ISO 測試另分別保留 `build/qemu-serial-disk.log` 和 `build/qemu-serial-iso.log`。GOP 文字主控台需要 QEMU 顯示裝置；`-display none` 時仍可完整檢查 serial log。
 
+## 核心互動 shell
+
+`bash build.sh run` 使用 `-serial stdio`。內建 init 執行 `exit` 後，會先保留既有的結束狀態 marker，接著進入核心 shell；自動 smoke test 在成功 marker 出現後就關閉 QEMU，因此不會等待互動。
+
+目前命令：
+
+- `help`：顯示命令清單。
+- `echo [text]`：印出後續文字。
+- `uname`：顯示 `LibraryOS`。
+- `exit`：停止 CPU；需手動關閉 QEMU 視窗。
+
+輸入支援 ASCII 字元、Enter（CR / LF）、Backspace 或 Delete，以及 Ctrl-C 取消目前輸入列。shell 會回顯輸入並在 Enter 後解析命令；它直接輪詢 COM1，不依賴中斷，也不是使用者程序或 `read` syscall 的 tty 實作。
+
 ## 手動 QEMU 指令
 
 ```bash
@@ -165,9 +182,9 @@ qemu-system-x86_64 \
 
 - 只支援靜態 `ET_EXEC`；不支援動態 linker、靜態 PIE / `ET_DYN`、glibc 完整啟動。
 - ELF 載入器會拒絕頁階重疊的 `PT_LOAD`，以及與固定初始堆疊重疊的載入段。
-- 迷你 VFS 只有 `/init` 與 `/etc/os-release`，沒有真正的磁碟檔案系統、pipe、tty 輸入或程序建立。
+- 迷你 VFS 只有 `/init` 與 `/etc/os-release`，沒有真正的磁碟檔案系統、pipe 或程序建立；`read` stdin 仍回傳 EOF，核心 shell 的 COM1 輸入是獨立路徑。
 - `mmap` 只有匿名私有映射；沒有 `munmap`、檔案映射、`MAP_FIXED` 或共享記憶體。
-- 單 CPU、單程序、無排程、無訊號、無網路、無中斷驅動；離開 UEFI 後保持中斷關閉。
+- 單 CPU、單程序、無排程、無訊號、無網路、無中斷驅動；離開 UEFI 後保持中斷關閉，shell 以輪詢方式讀取 COM1。
 - 身份映射與實體頁 bitmap 初始上限為 4 GiB；GOP framebuffer 也需位於此範圍。
 - 內核 heap 是 1 MiB bump allocator，`dealloc` 目前不回收；實體頁配置器可釋放單頁。
 - 真實主機移植前仍需處理 ACPI、APIC、中斷、較高實體位址、不同 GOP pixel format、安全開機與驅動程式。

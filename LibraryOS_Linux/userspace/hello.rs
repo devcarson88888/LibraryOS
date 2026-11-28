@@ -17,6 +17,8 @@ const MAP_PRIVATE: usize = 0x02;
 const MAP_ANONYMOUS: usize = 0x20;
 const PAGE_SIZE: usize = 4096;
 const READ_CAPACITY: usize = 512;
+const EBADF: isize = -9;
+const EFAULT: isize = -14;
 
 const OS_RELEASE_PATH: &[u8] = b"/etc/os-release\0";
 const RUN_MARKER: &[u8] = b"LibraryOS: static Linux ELF running\n";
@@ -142,6 +144,12 @@ fn panic(_info: &PanicInfo<'_>) -> ! {
 extern "C" fn libraryos_main() -> ! {
     unsafe {
         if !write_all(1, RUN_MARKER.as_ptr(), RUN_MARKER.len()) {
+            fail(WRITE_ERROR);
+        }
+        if sys_write(1, core::ptr::null(), 0) != 0
+            || sys_write(1, usize::MAX as *const u8, 1) != EFAULT
+            || sys_write(usize::MAX, RUN_MARKER.as_ptr(), RUN_MARKER.len()) != EBADF
+        {
             fail(WRITE_ERROR);
         }
 

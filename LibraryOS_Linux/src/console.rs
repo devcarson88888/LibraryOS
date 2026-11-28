@@ -367,6 +367,16 @@ pub fn serial_write(bytes: &[u8]) {
     }
 }
 
+pub fn serial_read_byte() -> Option<u8> {
+    unsafe {
+        if x86_64::inb(0x3f8 + 5) & 0x01 == 0 {
+            None
+        } else {
+            Some(x86_64::inb(0x3f8))
+        }
+    }
+}
+
 unsafe fn serial_write_byte(byte: u8) {
     for _ in 0..100_000 {
         if x86_64::inb(0x3f8 + 5) & 0x20 != 0 {

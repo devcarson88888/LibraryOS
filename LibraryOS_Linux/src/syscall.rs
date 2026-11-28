@@ -267,7 +267,7 @@ fn sys_exit(status: u64) -> ! {
     console::write(b"LibraryOS: process exited with status ");
     console::write_number(status);
     console::write(b"\n");
-    crate::arch::x86_64::halt_forever()
+    crate::shell::run()
 }
 
 fn open_file(fd: usize) -> Result<OpenFile, i64> {

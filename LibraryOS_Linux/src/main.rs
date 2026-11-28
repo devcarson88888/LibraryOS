@@ -10,6 +10,7 @@ mod arch;
 mod console;
 mod elf;
 mod memory;
+mod shell;
 mod syscall;
 mod uefi;
 
