@@ -216,7 +216,6 @@ qemu_command() {
         -m 256M
         -cpu max
         -vga std
-        -display none
         -no-reboot
         -no-shutdown
         -drive "if=pflash,format=raw,readonly=on,file=$(native_path "$code")")
@@ -247,6 +246,7 @@ test_qemu() {
     local expected="${LIBRARYOS_EXPECT:-}"
     rm -f "$log" "$latest"
     qemu_command "file:$(native_path "$log")"
+    QEMU+=(-display none)
     "${QEMU[@]}" &
     local pid=$!
     local attempt
