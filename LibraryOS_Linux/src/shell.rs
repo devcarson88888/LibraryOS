@@ -405,7 +405,7 @@ impl Shell {
                 if tokens.count == 0 {
                     console::write(b"time: missing command\r\n");
                     self.last_status = 2;
-                } else if self.execute_words(tokens.words(1, tokens.count)) {
+                } else if self.execute_words(tokens.words(0, tokens.count)) {
                     console::write(b"shell: time measurement is not available\r\n");
                 } else {
                     return false;
@@ -2358,6 +2358,21 @@ mod tests {
         assert!(shell.execute_line(b"umask 1000"));
         assert_eq!(shell.last_status, 2);
         assert_eq!(console::take_output(), b"umask: invalid mask\r\n");
+    }
+
+    #[test]
+    fn time_executes_the_command_after_the_prefix() {
+        console::take_output();
+        let mut shell = Shell::new();
+        assert!(shell.execute_line(b"time echo hello"));
+        assert_eq!(shell.last_status, 0);
+        assert_eq!(
+            console::take_output(),
+            b"hello\r\nshell: time measurement is not available\r\n"
+        );
+        assert!(shell.execute_line(b"time"));
+        assert_eq!(shell.last_status, 2);
+        assert_eq!(console::take_output(), b"time: missing command\r\n");
     }
 
     #[test]
