@@ -50,7 +50,7 @@ pub const GRAPHICS_OUTPUT_PROTOCOL_GUID: Guid = Guid {
     data1: 0x9042a9de,
     data2: 0x23dc,
     data3: 0x4a38,
-    data4: [0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6b],
+    data4: [0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a],
 };
 
 #[repr(C)]
@@ -213,6 +213,9 @@ pub struct File {
 
 #[repr(C)]
 pub struct GraphicsOutputProtocol {
+    pub query_mode: usize,
+    pub set_mode: usize,
+    pub blt: usize,
     pub mode: *mut GraphicsOutputMode,
 }
 
@@ -240,5 +243,7 @@ pub struct GraphicsOutputModeInfo {
 const _: () = {
     assert!(mem::size_of::<TableHeader>() == 24);
     assert!(mem::size_of::<MemoryDescriptor>() == 40);
+    assert!(mem::size_of::<GraphicsOutputProtocol>() == 32);
+    assert!(mem::size_of::<GraphicsOutputMode>() == 40);
     assert!(mem::size_of::<GraphicsOutputModeInfo>() == 36);
 };
