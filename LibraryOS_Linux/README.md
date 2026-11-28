@@ -66,9 +66,11 @@ LibraryOS 是一個從零開始的 Rust、x86_64、UEFI 原生輕量內核。**�
 LibraryOS/
 └── LibraryOS_Linux/
     ├── Cargo.toml
+    ├── Makefile             # make install / install-image / install-disk
     ├── README.md
     ├── build.rs              # 編譯並嵌入預設 init ELF
     ├── build.sh
+    ├── install.sh            # 不需 GNU Make 的安裝入口
     ├── rust-toolchain.toml
     ├── src/
     │   ├── main.rs           # UEFI 入口、ExitBootServices、內核啟動
@@ -86,6 +88,7 @@ LibraryOS/
     │   ├── hello.rs          # 無 libc 的靜態 Linux ABI 測試程式
     │   └── linker.ld
     ├── tools/mkimage.rs      # 無外部依賴的 FAT16 + ISO9660 打包器
+    ├── tools/install.rs      # 主機端安裝映像與實體磁碟寫入工具
     ├── tools/shell_tests.rs  # shell 命令列解析 host 測試入口
     ├── tools/keyboard_tests.rs # PS/2 scancode 解碼 host 測試入口
     └── assets/boot/          # 建置後產生，已由 .gitignore 排除
@@ -98,6 +101,7 @@ LibraryOS/
 - QEMU：`qemu-system-x86_64`。
 - OVMF：`OVMF_CODE.fd`，建議搭配 `OVMF_VARS.fd`。
 - Git Bash / WSL / Linux shell 來執行 `build.sh`。
+- GNU Make 可選，僅用於 `make install`；Windows 也可直接用 `bash install.sh`。
 
 不需要 Linux kernel source、GNU `mtools`、`xorriso`、C compiler 或外部 Rust crate。`tools/mkimage.rs` 會直接產生 FAT16 ESP 磁碟與 ISO9660；ISO 的 El Torito UEFI boot image 是完整的 16 MiB FAT16 ESP 映像。
 
@@ -118,6 +122,48 @@ bash build.sh
 - `build/staging/`：與 ESP 內容相同的檔案樹。
 
 只執行 `cargo build --release` 也會編譯 EFI 和內嵌的 init ELF，但不會打包磁碟 / ISO。
+
+## 安裝到磁碟
+
+安裝是在主機端進行，不是從 live shell 安裝；目前 kernel VFS 仍是唯讀。`make install` 會重新建置並產生 `build/LibraryOS-install.img`，可供寫入 USB 隨身碟：
+
+```bash
+make install
+# Windows 沒有 GNU Make 時：
+bash install.sh
+```
+
+只產生安裝映像：
+
+```bash
+make install-image
+bash install.sh image
+```
+
+先列出實體磁碟，核對型號、大小與編號：
+
+```bash
+make list-disks
+bash install.sh list-disks
+```
+
+確認目標後，把完整磁碟映像寫入實體磁碟。以下命令會覆寫目標磁碟的開機磁區與分割表，**目標原有資料可能遺失**：
+
+```bash
+# Linux；/dev/sdX 必須是整顆磁碟，不能是分割區
+make install DISK=/dev/sdX
+# 或不用 Make：
+DISK=/dev/sdX bash install.sh
+
+# Windows Git Bash；2 必須是 list-disks 顯示的 Number
+make install DISK=2
+# 或不用 Make：
+DISK=2 bash install.sh
+```
+
+Windows 實體磁碟寫入需要系統管理員權限。安裝器會拒絕系統碟、開機碟與已掛載分割區，顯示來源與目標容量，並要求輸入完整目標路徑才開始寫入；輸入不符或目標太小會取消。非互動自動化還必須同時設定 `YES=1` 與完全相符的 `LIBRARYOS_CONFIRM`，不建議一般使用。
+
+安裝後從 UEFI 開機選單選擇該磁碟即可；LibraryOS 只支援 x86_64 UEFI，不支援 Legacy BIOS。實體磁碟安裝已加入安全檢查，但實際開機仍取決於主機 UEFI 實作。
 
 ## 測試其他 Linux 程式
 
@@ -149,10 +195,14 @@ rustc --test tools/shell_tests.rs --edition=2021 -o build/shell-tests
 build/shell-tests
 rustc --test tools/keyboard_tests.rs --edition=2021 -o build/keyboard-tests
 build/keyboard-tests
+rustfmt --edition 2021 --check tools/install.rs
+rustc --test tools/install.rs --edition=2021 -o build/install-tests
+build/install-tests
 bash -n build.sh
+bash -n install.sh
 ```
 
-packager 測試檢查 FAT16 BPB、FAT 鏈結、8.3 名稱、ISO9660 描述項、路徑表、目錄、El Torito catalog 與完整 ESP 內容；shell 測試檢查輸入、quoted token、目錄 / 變數 / alias 狀態、文字命令、printf 與錯誤狀態；keyboard 測試檢查 scancode 解碼。
+packager 測試檢查 FAT16 BPB、FAT 鏈結、8.3 名稱、ISO9660 描述項、路徑表、目錄、El Torito catalog 與完整 ESP 內容；shell 測試檢查輸入、quoted token、目錄 / 變數 / alias 狀態、文字命令、printf 與錯誤狀態；keyboard 測試檢查 scancode 解碼；installer 測試檢查映像複製、實體磁碟路徑與確認比對。
 
 ## 專案內可攜 QEMU 與 OVMF
 
