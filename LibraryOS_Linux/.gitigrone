@@ -1,0 +1,4 @@
+/target/
+/build/
+/assets/boot/EFI/BOOT/BOOTX64.EFI
+/assets/boot/LIBOS/INIT
