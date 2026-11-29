@@ -111,7 +111,6 @@ enum PartitionTable {
 
 #[derive(Clone, Copy)]
 struct Volume {
-    number: usize,
     disk: Disk,
     partition: usize,
     start_lba: u64,
@@ -120,7 +119,6 @@ struct Volume {
 }
 
 const EMPTY_VOLUME: Volume = Volume {
-    number: 0,
     disk: EMPTY_DISK,
     partition: 0,
     start_lba: 0,
@@ -138,6 +136,33 @@ const EMPTY_VOLUME_ENTRY: VolumeEntry = VolumeEntry {
     volume: EMPTY_VOLUME,
     rejection: Some("unavailable"),
 };
+
+#[derive(Clone, Copy)]
+struct VolumeDiskReport {
+    disk: Disk,
+    table: Option<PartitionTable>,
+    volumes: usize,
+    eligible: usize,
+    protected: bool,
+    rejection: Option<&'static str>,
+}
+
+const EMPTY_VOLUME_DISK_REPORT: VolumeDiskReport = VolumeDiskReport {
+    disk: EMPTY_DISK,
+    table: None,
+    volumes: 0,
+    eligible: 0,
+    protected: false,
+    rejection: Some("unavailable"),
+};
+
+#[derive(Clone, Copy)]
+struct VolumeEnumeration {
+    entries: [VolumeEntry; MAX_VOLUMES],
+    count: usize,
+    disks: [VolumeDiskReport; MAX_DISKS],
+    disk_count: usize,
+}
 
 #[derive(Clone, Copy)]
 struct GptHeader {
@@ -212,10 +237,10 @@ fn context() -> Option<LiveContext> {
 }
 
 fn install(context: LiveContext, con_in: *mut SimpleTextInputProtocol) -> Result<(), &'static str> {
-    console::write(b"\r\nLibraryOS installation interface\r\n");
-    console::write(b"1. volume  Install to an empty EFI volume; preserve other partitions\r\n");
-    console::write(b"2. disk    Install to an empty whole disk; erase its partition table\r\n");
-    console::write(b"Select volume, disk, or cancel: ");
+    console::write(b"\r\nLibraryOS guided installer\r\n");
+    console::write(b"[1] Empty EFI volume  Keep other partitions (recommended)\r\n");
+    console::write(b"[2] Empty whole disk Erase the selected disk (advanced)\r\n");
+    console::write(b"Select installation type [1]: ");
     let Some(selection_length) = read_line(con_in) else {
         return Err("cancelled");
     };
@@ -223,7 +248,8 @@ fn install(context: LiveContext, con_in: *mut SimpleTextInputProtocol) -> Result
     if selection.eq_ignore_ascii_case(b"cancel") {
         return Err("cancelled");
     }
-    if selection.eq_ignore_ascii_case(b"volume")
+    if selection.is_empty()
+        || selection.eq_ignore_ascii_case(b"volume")
         || selection.eq_ignore_ascii_case(b"v")
         || selection == b"1"
     {
@@ -321,33 +347,55 @@ fn install_volume(
     context: LiveContext,
     con_in: *mut SimpleTextInputProtocol,
 ) -> Result<(), &'static str> {
-    console::write(b"Volume mode preserves GPT/MBR metadata and all unrelated partitions.\r\n");
+    console::write(b"Guided volume install keeps GPT/MBR and other partitions unchanged.\r\n");
     let (disks, disk_count) = enumerate_disks(context)?;
-    let (entries, count) = enumerate_volumes(&disks[..disk_count]);
-    print_volume_report(&entries[..count]);
-    let target_count = entries[..count]
+    let enumeration = enumerate_volumes(&disks[..disk_count]);
+    print_volume_disk_report(&enumeration.disks[..enumeration.disk_count]);
+    if enumeration.disk_count == 0 {
+        return Err("no installation target");
+    }
+
+    console::write(b"Select disk number, or type cancel: ");
+    let Some(selection_length) = read_line(con_in) else {
+        return Err("cancelled");
+    };
+    let selection = &input_buffer()[..selection_length];
+    if selection.eq_ignore_ascii_case(b"cancel") {
+        return Err("cancelled");
+    }
+    let selected_disk = parse_number(selection)
+        .and_then(|number| {
+            enumeration.disks[..enumeration.disk_count]
+                .iter()
+                .find(|report| {
+                    report.disk.number == number && report.table.is_some() && !report.protected
+                })
+                .copied()
+        })
+        .ok_or("invalid disk selection")?;
+
+    print_selected_volume_report(selected_disk, &enumeration.entries[..enumeration.count]);
+    if let Some(reason) = selected_disk.rejection {
+        console::write(b"Disk scan: ");
+        console::write(reason.as_bytes());
+        console::write(b"\r\n");
+    }
+    let target_count = enumeration.entries[..enumeration.count]
         .iter()
-        .filter(|entry| entry.rejection.is_none())
+        .filter(|entry| {
+            entry.volume.disk.number == selected_disk.disk.number && entry.rejection.is_none()
+        })
         .count();
     if target_count == 0 {
+        console::write(b"No empty FAT32 EFI partition is available on this disk.\r\n");
+        console::write(b"Existing data and Windows EFI partitions are never erased.\r\n");
         console::write(
-            b"No empty writable EFI System volume was found.\r\n\
-             GPT and MBR empty FAT32 EFI partitions are supported; volumes with data are never overwritten.\r\n\
-             Windows/system EFI partitions are not installation targets.\r\n",
+            b"Prepare an empty 64 MiB+ FAT32 EFI System Partition on a separate non-system disk, then retry.\r\n",
         );
         return Err("no installation target");
     }
 
-    console::write(b"Available target volumes:\r\n");
-    for entry in &entries[..count] {
-        if entry.rejection.is_some() {
-            continue;
-        }
-        print_volume_summary(entry.volume);
-        console::write(b" - eligible\r\n");
-    }
-    console::write(b"Only the selected volume will be erased.\r\n");
-    console::write(b"Select a volume number, or type cancel: ");
+    console::write(b"Select EFI partition number, or type cancel: ");
     let Some(selection_length) = read_line(con_in) else {
         return Err("cancelled");
     };
@@ -357,23 +405,32 @@ fn install_volume(
     }
     let selected = parse_number(selection)
         .and_then(|number| {
-            entries[..count]
+            enumeration.entries[..enumeration.count]
                 .iter()
-                .find(|entry| entry.rejection.is_none() && entry.volume.number == number)
+                .find(|entry| {
+                    entry.volume.disk.number == selected_disk.disk.number
+                        && entry.volume.partition == number
+                        && entry.rejection.is_none()
+                })
                 .map(|entry| entry.volume)
         })
         .ok_or("invalid volume selection")?;
 
-    console::write(b"Type ERASE VOLUME ");
-    console::write_number(selected.number as u64);
+    console::write(b"[3/3] Confirm erase\r\n");
+    print_volume_summary(selected);
+    console::write(b" - only this partition will be erased\r\n");
+    console::write(b"Type ERASE DISK ");
+    console::write_number(selected.disk.number as u64);
+    console::write(b" PARTITION ");
+    console::write_number(selected.partition as u64);
     console::write(b" exactly to confirm: ");
     let Some(confirmation_length) = read_line(con_in) else {
         return Err("cancelled");
     };
-    if !confirmation_matches(
+    if !volume_confirmation_matches(
         &input_buffer()[..confirmation_length],
-        b"ERASE VOLUME ",
-        selected.number,
+        selected.disk.number,
+        selected.partition,
     ) {
         return Err("confirmation did not match; nothing was written");
     }
@@ -503,100 +560,135 @@ fn print_disk_report(entries: &[DiskEntry]) {
     }
 }
 
-fn enumerate_volumes(disks: &[DiskEntry]) -> ([VolumeEntry; MAX_VOLUMES], usize) {
-    let mut entries = [EMPTY_VOLUME_ENTRY; MAX_VOLUMES];
-    let mut count = 0usize;
+fn enumerate_volumes(disks: &[DiskEntry]) -> VolumeEnumeration {
+    let mut result = VolumeEnumeration {
+        entries: [EMPTY_VOLUME_ENTRY; MAX_VOLUMES],
+        count: 0,
+        disks: [EMPTY_VOLUME_DISK_REPORT; MAX_DISKS],
+        disk_count: 0,
+    };
     for disk_entry in disks {
-        if media_rejection(disk_entry.disk.media).is_some() || !read_disk_sector(disk_entry.disk, 0)
-        {
-            continue;
-        }
-        let mbr = io_buffer_sector();
-        if mbr[510..512] != [0x55, 0xAA] {
-            continue;
-        }
-        let partitions = core::array::from_fn(|index| mbr_partition(&mbr, index));
-        let gpt = partitions
-            .iter()
-            .flatten()
-            .any(|(partition_type, _, _)| *partition_type == 0xEE)
-            || (read_disk_sector(disk_entry.disk, 1) && io_buffer_sector()[..8] == *b"EFI PART");
-        if gpt {
-            let table = match parse_gpt_disk(disk_entry.disk) {
-                Ok(table) => table,
-                Err(reason) => {
-                    console::write(b"  disk ");
-                    console::write_number(disk_entry.disk.number as u64);
-                    console::write(b": invalid GPT - ");
-                    console::write(reason.as_bytes());
-                    console::write(b"\r\n");
-                    continue;
-                }
-            };
-            for (index, partition) in table
-                .partitions
-                .iter()
-                .enumerate()
-                .take(table.header.entry_count as usize)
-            {
-                if partition.partition_type == [0; 16] {
-                    continue;
-                }
-                let volume = Volume {
-                    number: count + 1,
-                    disk: disk_entry.disk,
-                    partition: index + 1,
-                    start_lba: partition.first_lba,
-                    sectors: partition.last_lba - partition.first_lba + 1,
-                    table: PartitionTable::Gpt,
-                };
-                let rejection = common_volume_rejection(disk_entry, volume).or_else(|| {
-                    if partition.partition_type != GPT_EFI_SYSTEM_TYPE {
-                        Some("not an EFI System partition")
-                    } else {
-                        fat_volume_rejection(volume)
-                    }
-                });
-                if !append_volume_entry(&mut entries, &mut count, volume, rejection) {
-                    return (entries, count);
-                }
-            }
-            continue;
-        }
+        let report = enumerate_disk_volumes(disk_entry, &mut result.entries, &mut result.count);
+        result.disks[result.disk_count] = report;
+        result.disk_count += 1;
+    }
+    result
+}
 
-        for index in 0..4 {
-            let Some((partition_type, start_lba, sectors)) = partitions[index] else {
+fn enumerate_disk_volumes(
+    disk_entry: &DiskEntry,
+    entries: &mut [VolumeEntry; MAX_VOLUMES],
+    count: &mut usize,
+) -> VolumeDiskReport {
+    let mut report = VolumeDiskReport {
+        disk: disk_entry.disk,
+        table: None,
+        volumes: 0,
+        eligible: 0,
+        protected: disk_entry.protected,
+        rejection: None,
+    };
+    if let Some(reason) = media_rejection(disk_entry.disk.media) {
+        report.rejection = Some(reason);
+        return report;
+    }
+    if !read_disk_sector(disk_entry.disk, 0) {
+        report.rejection = Some("cannot read the partition table");
+        return report;
+    }
+    let mbr = io_buffer_sector();
+    if mbr[510..512] != [0x55, 0xAA] {
+        report.rejection = Some("no valid GPT or MBR partition table");
+        return report;
+    }
+    let partitions: [Option<(u8, u32, u32)>; 4] =
+        core::array::from_fn(|index| mbr_partition(&mbr, index));
+    let gpt = partitions
+        .iter()
+        .flatten()
+        .any(|(partition_type, _, _)| *partition_type == 0xEE)
+        || (read_disk_sector(disk_entry.disk, 1) && io_buffer_sector()[..8] == *b"EFI PART");
+    if gpt {
+        report.table = Some(PartitionTable::Gpt);
+        let table = match parse_gpt_disk(disk_entry.disk) {
+            Ok(table) => table,
+            Err(reason) => {
+                report.rejection = Some(reason);
+                return report;
+            }
+        };
+        for (index, partition) in table
+            .partitions
+            .iter()
+            .enumerate()
+            .take(table.header.entry_count as usize)
+        {
+            if partition.partition_type == [0; 16] {
                 continue;
-            };
+            }
             let volume = Volume {
-                number: count + 1,
                 disk: disk_entry.disk,
                 partition: index + 1,
-                start_lba: u64::from(start_lba),
-                sectors: u64::from(sectors),
-                table: PartitionTable::Mbr,
+                start_lba: partition.first_lba,
+                sectors: partition.last_lba - partition.first_lba + 1,
+                table: PartitionTable::Gpt,
             };
             let rejection = common_volume_rejection(disk_entry, volume).or_else(|| {
-                if partition_type != 0xEF {
+                if partition.partition_type != GPT_EFI_SYSTEM_TYPE {
                     Some("not an EFI System partition")
-                } else if !partition_bounds_valid(
-                    disk_byte_count(disk_entry.disk) / SECTOR_SIZE as u64,
-                    volume.start_lba,
-                    volume.sectors,
-                ) {
-                    Some("invalid partition bounds")
-                } else if mbr_partition_overlaps(&partitions, index) {
-                    Some("partition overlaps another MBR partition")
                 } else {
                     fat_volume_rejection(volume)
                 }
             });
-            if !append_volume_entry(&mut entries, &mut count, volume, rejection) {
-                return (entries, count);
+            report.volumes += 1;
+            if rejection.is_none() {
+                report.eligible += 1;
+            }
+            if !append_volume_entry(entries, count, volume, rejection) {
+                report.rejection = Some("too many partitions to display");
+                return report;
             }
         }
+        return report;
     }
-    (entries, count)
+
+    report.table = Some(PartitionTable::Mbr);
+    for index in 0..4 {
+        let Some((partition_type, start_lba, sectors)) = partitions[index] else {
+            continue;
+        };
+        let volume = Volume {
+            disk: disk_entry.disk,
+            partition: index + 1,
+            start_lba: u64::from(start_lba),
+            sectors: u64::from(sectors),
+            table: PartitionTable::Mbr,
+        };
+        let rejection = common_volume_rejection(disk_entry, volume).or_else(|| {
+            if partition_type != 0xEF {
+                Some("not an EFI System partition")
+            } else if !partition_bounds_valid(
+                disk_byte_count(disk_entry.disk) / SECTOR_SIZE as u64,
+                volume.start_lba,
+                volume.sectors,
+            ) {
+                Some("invalid partition bounds")
+            } else if mbr_partition_overlaps(&partitions, index) {
+                Some("partition overlaps another MBR partition")
+            } else {
+                fat_volume_rejection(volume)
+            }
+        });
+        report.volumes += 1;
+        if rejection.is_none() {
+            report.eligible += 1;
+        }
+        if !append_volume_entry(entries, count, volume, rejection) {
+            report.rejection = Some("too many partitions to display");
+            return report;
+        }
+    }
+    report
 }
 
 fn append_volume_entry(
@@ -634,30 +726,71 @@ fn fat_volume_rejection(volume: Volume) -> Option<&'static str> {
     }
 }
 
-fn print_volume_report(entries: &[VolumeEntry]) {
-    if entries.is_empty() {
-        console::write(b"No readable GPT or MBR partitions were found on the detected disks.\r\n");
+fn print_volume_disk_report(reports: &[VolumeDiskReport]) {
+    console::write(b"[1/3] Select target disk\r\n");
+    if reports.is_empty() {
+        console::write(b"  No readable disks were detected.\r\n");
         return;
     }
-    console::write(b"Detected GPT/MBR volumes:\r\n");
-    for entry in entries {
-        print_volume_summary(entry.volume);
-        console::write(b" - ");
-        if let Some(reason) = entry.rejection {
+    for report in reports {
+        console::write(b"  ");
+        console::write_number(report.disk.number as u64);
+        console::write(b": ");
+        print_capacity(report.disk.media.last_block.saturating_add(1));
+        if let Some(table) = report.table {
+            console::write(match table {
+                PartitionTable::Gpt => b", GPT",
+                PartitionTable::Mbr => b", MBR",
+            });
+        }
+        if report.protected {
+            console::write(b" - LibraryOS boot media; protected");
+        } else if let Some(reason) = report.rejection {
+            if report.table == Some(PartitionTable::Gpt) {
+                console::write(b" - invalid GPT: ");
+            } else {
+                console::write(b" - ");
+            }
             console::write(reason.as_bytes());
+        } else if report.eligible > 0 {
+            console::write(b" - ");
+            console::write_number(report.eligible as u64);
+            console::write(b" empty EFI partition(s)");
+        } else if report.volumes == 0 {
+            console::write(b" - no partitions");
         } else {
-            console::write(b"eligible empty FAT32 EFI volume");
+            console::write(b" - no empty EFI partition");
         }
         console::write(b"\r\n");
     }
 }
 
+fn print_selected_volume_report(report: VolumeDiskReport, entries: &[VolumeEntry]) {
+    console::write(b"[2/3] EFI partitions on disk ");
+    console::write_number(report.disk.number as u64);
+    console::write(b"\r\n");
+    let mut found = false;
+    for entry in entries
+        .iter()
+        .filter(|entry| entry.volume.disk.number == report.disk.number)
+    {
+        found = true;
+        print_volume_summary(entry.volume);
+        console::write(b" - ");
+        if let Some(reason) = entry.rejection {
+            console::write(reason.as_bytes());
+        } else {
+            console::write(b"EMPTY - selectable");
+        }
+        console::write(b"\r\n");
+    }
+    if !found {
+        console::write(b"  None\r\n");
+    }
+}
+
 fn print_volume_summary(volume: Volume) {
-    console::write(b"  ");
-    console::write_number(volume.number as u64);
-    console::write(b": disk ");
-    console::write_number(volume.disk.number as u64);
-    console::write(b", partition ");
+    console::write(b"  partition ");
     console::write_number(volume.partition as u64);
     console::write(b", ");
     console::write(match volume.table {
@@ -665,8 +798,35 @@ fn print_volume_summary(volume: Volume) {
         PartitionTable::Mbr => b"MBR",
     });
     console::write(b", ");
-    console::write_number(volume.sectors.saturating_mul(SECTOR_SIZE as u64) / (1024 * 1024));
-    console::write(b" MiB");
+    print_capacity(volume.sectors);
+}
+
+fn print_capacity(sectors: u64) {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    let bytes = sectors.saturating_mul(SECTOR_SIZE as u64);
+    if bytes >= GIB {
+        let unit = GIB;
+        console::write_number(bytes / unit);
+        console::write(b".");
+        console::write_number((bytes % unit) * 10 / unit);
+        console::write(b" GiB");
+    } else {
+        console::write_number(bytes.div_ceil(MIB).max(1));
+        console::write(b" MiB");
+    }
+}
+
+fn volume_confirmation_matches(input: &[u8], disk: usize, partition: usize) -> bool {
+    let mut expected = [0u8; INPUT_LENGTH];
+    let mut length = 0usize;
+    expected[..11].copy_from_slice(b"ERASE DISK ");
+    length += 11;
+    append_decimal(&mut expected, &mut length, disk as u64);
+    expected[length..length + 11].copy_from_slice(b" PARTITION ");
+    length += 11;
+    append_decimal(&mut expected, &mut length, partition as u64);
+    input == &expected[..length]
 }
 
 fn protective_mbr_valid(sector: &[u8; SECTOR_SIZE], disk_sectors: u64) -> bool {
@@ -1911,10 +2071,10 @@ mod tests {
         fat_layout, fat_name, is_libraryos_volume, mbr_partition, mbr_partition_overlaps,
         media_rejection, parse_fat32_geometry, parse_gpt_disk, parse_number,
         partition_bounds_valid, partition_table_is_empty, protective_mbr_valid, put_fat_entry,
-        put_u32, Disk, Fat32State, Plan, DISK_SECTORS, EMPTY_DISK, FAT_BACKUP_SECTOR,
-        FAT_DIRECTORY_CLUSTERS, FAT_FSINFO_SECTOR, FAT_LIBOS_CLUSTER, FAT_RESERVED_SECTORS,
-        FAT_ROOT_CLUSTER, GPT_EFI_SYSTEM_TYPE, MAX_GPT_PARTITIONS, PARTITION_LBA,
-        PARTITION_SECTORS, SECTOR_SIZE,
+        put_u32, volume_confirmation_matches, Disk, Fat32State, Plan, DISK_SECTORS, EMPTY_DISK,
+        FAT_BACKUP_SECTOR, FAT_DIRECTORY_CLUSTERS, FAT_FSINFO_SECTOR, FAT_LIBOS_CLUSTER,
+        FAT_RESERVED_SECTORS, FAT_ROOT_CLUSTER, GPT_EFI_SYSTEM_TYPE, MAX_GPT_PARTITIONS,
+        PARTITION_LBA, PARTITION_SECTORS, SECTOR_SIZE,
     };
     use crate::uefi::{BlockIoMedia, BlockIoProtocol, EFI_ERROR, EFI_SUCCESS};
     use std::collections::HashMap;
@@ -2835,6 +2995,52 @@ mod tests {
             2
         ));
         assert!(!confirmation_matches(b"ERASE VOLUME ", b"ERASE VOLUME ", 2));
+
+        assert!(volume_confirmation_matches(
+            b"ERASE DISK 1 PARTITION 3",
+            1,
+            3
+        ));
+        assert!(volume_confirmation_matches(
+            b"ERASE DISK 12 PARTITION 4",
+            12,
+            4
+        ));
+        assert!(!volume_confirmation_matches(
+            b"ERASE DISK 12 PARTITION 04",
+            12,
+            4
+        ));
+        assert!(!volume_confirmation_matches(
+            b"ERASE DISK 01 PARTITION 3",
+            1,
+            3
+        ));
+        assert!(!volume_confirmation_matches(
+            b"ERASE DISK 1 PARTITION 4",
+            1,
+            3
+        ));
+        assert!(!volume_confirmation_matches(
+            b"ERASE DISK 1 PARTITION 3 ",
+            1,
+            3
+        ));
+        assert!(!volume_confirmation_matches(
+            b"erase disk 1 partition 3",
+            1,
+            3
+        ));
+        assert!(!volume_confirmation_matches(
+            b"ERASE DISK 1  PARTITION 3",
+            1,
+            3
+        ));
+        assert!(!volume_confirmation_matches(
+            b"ERASE DISK 999999999999999999999999 PARTITION 3",
+            1,
+            3
+        ));
     }
 
     #[test]

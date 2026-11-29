@@ -134,28 +134,39 @@ bash build.sh
 ```text
 LibraryOS> install
 
-LibraryOS installation interface
-1. volume  Install to an empty EFI volume; preserve other partitions
-2. disk    Install to an empty whole disk; erase its partition table
-Select volume, disk, or cancel: volume
+LibraryOS guided installer
+[1] Empty EFI volume  Keep other partitions (recommended)
+[2] Empty whole disk Erase the selected disk (advanced)
+Select installation type [1]: 1
 ```
 
 ### 安裝到既有 EFI 磁碟區
 
-Volume mode 類似 Windows 的「安裝到分割區」：現代 x86_64 UEFI 以 **GPT** 為主要支援，同時保留 **MBR primary partition** 給舊式 64-bit UEFI 電腦。安裝器只清除明確選取的空白 EFI System Partition，保留分割表與所有無關分割區。它會列出偵測到的 GPT／MBR 磁碟區、容量與拒絕原因，例如：
+Volume mode 類似 Windows 的「安裝到分割區」：現代 x86_64 UEFI 以 **GPT** 為主要支援，同時保留 **MBR primary partition** 給舊式 64-bit UEFI 電腦。引導流程先選磁碟，再選該碟上的 EFI partition，最後同時確認磁碟與分割區編號。安裝器只清除明確選取的空白 EFI System Partition，保留分割表與所有無關分割區：
 
 ```text
-Detected GPT/MBR volumes:
-  1: disk 1, partition 1, GPT, 1 MiB - not an EFI System partition
-  2: disk 1, partition 2, GPT, 64 MiB - volume contains data
-  3: disk 1, partition 3, GPT, 64 MiB - eligible empty FAT32 EFI volume
-Available target volumes:
-  3: disk 1, partition 3, GPT, 64 MiB - eligible
-Only the selected volume will be erased.
-Select a volume number, or type cancel: 3
-Type ERASE VOLUME 3 exactly to confirm: ERASE VOLUME 3
+[1/3] Select target disk
+  1: 160 MiB, GPT - 1 empty EFI partition(s)
+Select disk number, or type cancel: 1
+[2/3] EFI partitions on disk 1
+  partition 1, GPT, 1 MiB - not an EFI System partition
+  partition 2, GPT, 64 MiB - volume contains data
+  partition 3, GPT, 64 MiB - EMPTY - selectable
+Select EFI partition number, or type cancel: 3
+[3/3] Confirm erase
+  partition 3, GPT, 64 MiB - only this partition will be erased
+Type ERASE DISK 1 PARTITION 3 exactly to confirm: ERASE DISK 1 PARTITION 3
 Installing LibraryOS...
 LibraryOS: installation complete
+```
+
+若選取的磁碟沒有安全目標，安裝器會明確停止，不會要求確認或寫入：
+
+```text
+No empty FAT32 EFI partition is available on this disk.
+Existing data and Windows EFI partitions are never erased.
+Prepare an empty 64 MiB+ FAT32 EFI System Partition on a separate non-system disk, then retry.
+install: no installation target
 ```
 
 Volume mode 只接受 MBR 型別 `0xEF` 或 GPT EFI System Partition GUID（`C12A7328-F81F-11D2-BA4B-00A0C93EC93B`）、已格式化為 FAT32、且沒有檔案的既有分割區。FAT 必須只配置 root cluster，root directory 只能有 volume label、`.`、`..` 或已刪除項目；有任何檔案、其他已配置 cluster、FAT 副本不一致或無效幾何都會拒絕。Windows／系統 ESP 若有資料，只會列為拒絕，不會成為安裝目標。分割區至少 64 MiB，安裝器會依實際容量重新計算 FAT 大小，而不強制使用 64 MiB；超過目前 FAT32 配置上限的磁碟區會在選單中直接標記為不支援。
@@ -169,7 +180,7 @@ GPT 磁碟仍必須有標準 protective MBR（LBA 0 的 `0xEE` 項目），但�
 選擇 `disk` 時，安裝器只接受 partition table 全為零的空白磁碟，並建立 64 MiB FAT32 EFI System Partition：
 
 ```text
-Select volume, disk, or cancel: disk
+Select installation type [1]: 2
 Available target disks:
   1: 128 MiB, 512-byte blocks
 All existing data on the selected disk will be destroyed.
@@ -185,7 +196,7 @@ LibraryOS: installation complete
 - GPT 與 MBR volume mode 都只支援空白 FAT32 EFI partition。Disk mode 仍建立 MBR + 64 MiB FAT32 ESP，`LibraryOS.img` 也維持 MBR 格式，讓不支援 GPT 的舊式 x86_64 UEFI 電腦仍可開機；GPT volume mode 不會把既有 GPT 磁碟轉成 MBR。
 - Disk mode 需要至少 65 MiB 的空白整顆磁碟；Volume mode 要求選取的分割區至少 64 MiB。兩者都只接受可寫入、512-byte block、I/O alignment 不超過 4096 bytes 的媒體。
 - `install` 會列出偵測結果與拒絕原因；LibraryOS 開機媒體及裝有 LibraryOS 的磁碟會受到保護。**永遠不要選擇 Windows 系統碟或開機碟。**
-- Volume mode 必須輸入完全相符的 `ERASE VOLUME <編號>`；Disk mode 必須輸入 `ERASE <編號>`。輸入 `cancel` 或不符的確認文字會取消，尚未寫入任何資料。
+- Volume mode 必須輸入完全相符的 `ERASE DISK <磁碟編號> PARTITION <分割區編號>`；Disk mode 必須輸入 `ERASE <磁碟編號>`。輸入 `cancel` 或不符的確認文字會取消，尚未寫入任何資料。
 - 安裝後會讀回檢查 ESP boot sector；Disk mode 另外讀回檢查新建的 MBR。firmware 回報 `EFI_UNSUPPORTED` 的 flush 仍視為完成，其他寫入錯誤會停止安裝。
 
 live shell 的 `install` 在 `ExitBootServices` 前直接使用 UEFI Block I/O；核心內的 VFS 仍然是唯讀，沒有可寫檔案系統。
