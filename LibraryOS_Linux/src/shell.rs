@@ -20,6 +20,79 @@ pub enum ShellExit {
     StartKernel,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SerialEscape {
+    None,
+    Escape,
+    Csi,
+}
+
+struct SerialInput {
+    escape: SerialEscape,
+    idle: usize,
+}
+
+impl SerialInput {
+    const fn new() -> Self {
+        Self {
+            escape: SerialEscape::None,
+            idle: 0,
+        }
+    }
+
+    fn poll(&mut self) -> Option<keyboard::KeyEvent> {
+        loop {
+            if let Some(byte) = console::serial_read_byte() {
+                return self.decode_serial(byte);
+            }
+            if self.escape == SerialEscape::None {
+                return None;
+            }
+            self.idle += 1;
+            if self.idle >= 512 {
+                self.escape = SerialEscape::None;
+                self.idle = 0;
+                return Some(keyboard::KeyEvent::Escape);
+            }
+            unsafe { x86_64::pause() };
+        }
+    }
+
+    fn decode_serial(&mut self, byte: u8) -> Option<keyboard::KeyEvent> {
+        self.idle = 0;
+        match self.escape {
+            SerialEscape::None => {
+                if byte == 0x1b {
+                    self.escape = SerialEscape::Escape;
+                    None
+                } else {
+                    Some(keyboard::KeyEvent::Byte(byte))
+                }
+            }
+            SerialEscape::Escape => {
+                self.escape = if byte == b'[' {
+                    SerialEscape::Csi
+                } else {
+                    SerialEscape::None
+                };
+                (byte != b'[').then_some(keyboard::KeyEvent::Byte(byte))
+            }
+            SerialEscape::Csi => {
+                self.escape = SerialEscape::None;
+                match byte {
+                    b'A' => Some(keyboard::KeyEvent::Up),
+                    b'B' => Some(keyboard::KeyEvent::Down),
+                    b'C' => Some(keyboard::KeyEvent::Right),
+                    b'D' => Some(keyboard::KeyEvent::Left),
+                    b'H' => Some(keyboard::KeyEvent::Home),
+                    b'F' => Some(keyboard::KeyEvent::End),
+                    _ => None,
+                }
+            }
+        }
+    }
+}
+
 pub fn run() -> ! {
     match run_shell(false, None) {
         ShellExit::Halt => x86_64::halt_forever(),
@@ -38,6 +111,7 @@ fn run_shell(live: bool, uefi_input: UefiInput) -> ShellExit {
     let mut shell = Shell::new();
     shell.uefi_input = uefi_input;
     let mut keyboard_input = keyboard::Keyboard::new();
+    let mut serial_input = SerialInput::new();
     if uefi_input.is_none() {
         keyboard_input.init();
     }
@@ -46,25 +120,33 @@ fn run_shell(live: bool, uefi_input: UefiInput) -> ShellExit {
     } else {
         console::write(b"\r\nLibraryOS kernel shell\r\nType 'help' for available commands.\r\n");
     }
-    print_prompt();
+    print_prompt(&mut shell);
 
     loop {
-        let byte = if let Some(input) = uefi_input {
-            keyboard_input
-                .poll_uefi(input.as_ptr())
-                .or_else(console::serial_read_byte)
+        let event = if let Some(input) = uefi_input {
+            keyboard_input.poll_event_uefi(input.as_ptr())
         } else {
-            keyboard_input.poll().or_else(console::serial_read_byte)
-        };
-        let Some(byte) = byte else {
+            keyboard_input.poll_event()
+        }
+        .or_else(|| serial_input.poll());
+        let Some(event) = event else {
             unsafe { x86_64::pause() };
             continue;
         };
 
-        match shell.input(byte) {
+        match shell.input_event(event) {
             InputAction::None => {}
-            InputAction::Echo => console::write(&[byte]),
-            InputAction::Backspace => console::write(b"\x08 \x08"),
+            InputAction::Echo => {
+                if let keyboard::KeyEvent::Byte(byte) = event {
+                    console::write(&[byte]);
+                }
+                shell.rendered_length += 1;
+            }
+            InputAction::Backspace => {
+                console::write(b"\x08 \x08");
+                shell.rendered_length = shell.rendered_length.saturating_sub(1);
+            }
+            InputAction::Redraw => redraw_line(&mut shell),
             InputAction::Execute => {
                 console::write(b"\r\n");
                 if !shell.execute_current() {
@@ -74,22 +156,36 @@ fn run_shell(live: bool, uefi_input: UefiInput) -> ShellExit {
                         ShellExit::Halt
                     };
                 }
-                print_prompt();
+                print_prompt(&mut shell);
             }
             InputAction::Cancel => {
                 console::write(b"^C\r\n");
-                print_prompt();
+                print_prompt(&mut shell);
             }
             InputAction::Overflow => {
                 console::write(b"\x07\r\nshell: input too long\r\n");
-                print_prompt();
+                print_prompt(&mut shell);
             }
         }
     }
 }
 
-fn print_prompt() {
+fn print_prompt(shell: &mut Shell) {
+    shell.rendered_length = 0;
     console::write(PROMPT);
+}
+
+fn redraw_line(shell: &mut Shell) {
+    console::write(b"\r");
+    console::write(PROMPT);
+    console::write(&shell.line[..shell.line_length]);
+    for _ in shell.line_length..shell.rendered_length {
+        console::write(b" ");
+    }
+    console::write(b"\r");
+    console::write(PROMPT);
+    console::write(&shell.line[..shell.cursor]);
+    shell.rendered_length = shell.line_length;
 }
 
 #[derive(Clone, Copy)]
@@ -153,6 +249,8 @@ struct Shell {
     line: [u8; MAX_LINE_LENGTH],
     command: [u8; MAX_LINE_LENGTH],
     line_length: usize,
+    cursor: usize,
+    rendered_length: usize,
     command_length: usize,
     ignore_lf: bool,
     current_directory: [u8; MAX_LINE_LENGTH],
@@ -170,6 +268,9 @@ struct Shell {
     history_lengths: [usize; MAX_HISTORY],
     history_count: usize,
     history_next: usize,
+    history_position: usize,
+    history_draft: [u8; MAX_LINE_LENGTH],
+    history_draft_length: usize,
     last_status: i64,
     umask: u16,
     script_depth: usize,
@@ -183,6 +284,8 @@ impl Shell {
             line: [0; MAX_LINE_LENGTH],
             command: [0; MAX_LINE_LENGTH],
             line_length: 0,
+            cursor: 0,
+            rendered_length: 0,
             command_length: 0,
             ignore_lf: false,
             current_directory: [0; MAX_LINE_LENGTH],
@@ -200,6 +303,9 @@ impl Shell {
             history_lengths: [0; MAX_HISTORY],
             history_count: 0,
             history_next: 0,
+            history_position: 0,
+            history_draft: [0; MAX_LINE_LENGTH],
+            history_draft_length: 0,
             last_status: 0,
             umask: 0o022,
             script_depth: 0,
@@ -221,6 +327,47 @@ impl Shell {
         shell
     }
 
+    fn input_event(&mut self, event: keyboard::KeyEvent) -> InputAction {
+        match event {
+            keyboard::KeyEvent::Byte(byte) => self.input(byte),
+            keyboard::KeyEvent::Up => self.history_up(),
+            keyboard::KeyEvent::Down => self.history_down(),
+            keyboard::KeyEvent::Left => {
+                if self.cursor != 0 {
+                    self.cursor -= 1;
+                    InputAction::Redraw
+                } else {
+                    InputAction::None
+                }
+            }
+            keyboard::KeyEvent::Right => {
+                if self.cursor < self.line_length {
+                    self.cursor += 1;
+                    InputAction::Redraw
+                } else {
+                    InputAction::None
+                }
+            }
+            keyboard::KeyEvent::Home => {
+                if self.cursor != 0 {
+                    self.cursor = 0;
+                    InputAction::Redraw
+                } else {
+                    InputAction::None
+                }
+            }
+            keyboard::KeyEvent::End => {
+                if self.cursor != self.line_length {
+                    self.cursor = self.line_length;
+                    InputAction::Redraw
+                } else {
+                    InputAction::None
+                }
+            }
+            keyboard::KeyEvent::Escape => InputAction::None,
+        }
+    }
+
     fn input(&mut self, byte: u8) -> InputAction {
         match byte {
             b'\n' if self.ignore_lf => {
@@ -239,28 +386,41 @@ impl Shell {
             }
             3 => {
                 self.ignore_lf = false;
-                self.line_length = 0;
+                self.reset_line();
                 InputAction::Cancel
             }
             8 | 127 => {
                 self.ignore_lf = false;
-                if self.line_length == 0 {
+                if self.cursor == 0 {
                     InputAction::None
                 } else {
+                    self.line
+                        .copy_within(self.cursor..self.line_length, self.cursor - 1);
                     self.line_length -= 1;
-                    InputAction::Backspace
+                    self.cursor -= 1;
+                    if self.cursor == self.line_length {
+                        InputAction::Backspace
+                    } else {
+                        InputAction::Redraw
+                    }
                 }
             }
             32..=126 => {
                 self.ignore_lf = false;
                 if self.line_length == MAX_LINE_LENGTH {
-                    self.line_length = 0;
-                    self.ignore_lf = false;
+                    self.reset_line();
                     return InputAction::Overflow;
                 }
-                self.line[self.line_length] = byte;
+                self.line
+                    .copy_within(self.cursor..self.line_length, self.cursor + 1);
+                self.line[self.cursor] = byte;
                 self.line_length += 1;
-                InputAction::Echo
+                self.cursor += 1;
+                if self.cursor == self.line_length {
+                    InputAction::Echo
+                } else {
+                    InputAction::Redraw
+                }
             }
             _ => {
                 self.ignore_lf = false;
@@ -269,10 +429,74 @@ impl Shell {
         }
     }
 
+    fn reset_line(&mut self) {
+        self.line_length = 0;
+        self.cursor = 0;
+        self.rendered_length = 0;
+        self.history_position = self.history_count;
+        self.history_draft_length = 0;
+    }
+
     fn finish_line(&mut self) {
         self.command_length = self.line_length;
         self.command[..self.command_length].copy_from_slice(&self.line[..self.line_length]);
-        self.line_length = 0;
+        self.reset_line();
+    }
+
+    fn history_up(&mut self) -> InputAction {
+        if self.history_count == 0 || self.history_position == 0 {
+            return InputAction::None;
+        }
+        if self.history_position == self.history_count {
+            self.history_draft[..self.line_length].copy_from_slice(&self.line[..self.line_length]);
+            self.history_draft_length = self.line_length;
+        }
+        self.history_position -= 1;
+        let index = self.history_index(self.history_position);
+        let length = self.history_lengths[index];
+        let mut entry = [0; MAX_LINE_LENGTH];
+        entry[..length].copy_from_slice(&self.history[index][..length]);
+        self.replace_line(&entry[..length]);
+        InputAction::Redraw
+    }
+
+    fn history_down(&mut self) -> InputAction {
+        if self.history_position >= self.history_count {
+            return InputAction::None;
+        }
+        self.history_position += 1;
+        if self.history_position == self.history_count {
+            let mut draft = [0; MAX_LINE_LENGTH];
+            draft[..self.history_draft_length]
+                .copy_from_slice(&self.history_draft[..self.history_draft_length]);
+            self.replace_line(&draft[..self.history_draft_length]);
+        } else {
+            let index = self.history_index(self.history_position);
+            let length = self.history_lengths[index];
+            let mut entry = [0; MAX_LINE_LENGTH];
+            entry[..length].copy_from_slice(&self.history[index][..length]);
+            self.replace_line(&entry[..length]);
+        }
+        InputAction::Redraw
+    }
+
+    fn history_index(&self, position: usize) -> usize {
+        if self.history_count == MAX_HISTORY {
+            (self.history_next + position) % MAX_HISTORY
+        } else {
+            position
+        }
+    }
+
+    fn replace_line(&mut self, bytes: &[u8]) {
+        self.line[..bytes.len()].copy_from_slice(bytes);
+        self.line_length = bytes.len();
+        self.cursor = bytes.len();
+    }
+
+    #[cfg(test)]
+    fn line(&self) -> &[u8] {
+        &self.line[..self.line_length]
     }
 
     #[cfg(test)]
@@ -916,12 +1140,15 @@ impl Shell {
         };
         self.history[index][..line.len()].copy_from_slice(line);
         self.history_lengths[index] = line.len();
+        self.history_position = self.history_count;
     }
 
     fn print_history_command(&mut self, arguments: &[u8]) {
         if trim_spaces(arguments) == b"-c" {
             self.history_count = 0;
             self.history_next = 0;
+            self.history_position = 0;
+            self.history_draft_length = 0;
             self.last_status = 0;
             return;
         }
@@ -2296,6 +2523,7 @@ enum InputAction {
     None,
     Echo,
     Backspace,
+    Redraw,
     Execute,
     Cancel,
     Overflow,
@@ -2305,10 +2533,11 @@ enum InputAction {
 mod tests {
     use super::{
         contains_ascii_case, contains_pipeline, format_decimal, format_unsigned, is_builtin,
-        memory_unit, parse_i64, resolve_path, split_command, test_expression, tokenize,
-        uname_value, InputAction, Shell, MAX_LINE_LENGTH, MAX_WORD_LENGTH,
+        memory_unit, parse_i64, redraw_line, resolve_path, split_command, test_expression,
+        tokenize, uname_value, InputAction, SerialInput, Shell, MAX_HISTORY, MAX_LINE_LENGTH,
+        MAX_WORD_LENGTH,
     };
-    use crate::console;
+    use crate::{console, keyboard::KeyEvent};
 
     #[test]
     fn carriage_return_executes_and_following_line_feed_is_ignored() {
@@ -2329,6 +2558,99 @@ mod tests {
         shell.input(b'b');
         shell.input(b'\r');
         assert_eq!(shell.command(), b"b");
+    }
+
+    #[test]
+    fn arrow_keys_move_the_cursor_for_insertion_and_backspace() {
+        let mut shell = Shell::new();
+        for &byte in b"ac" {
+            shell.input(byte);
+        }
+        assert_eq!(shell.input_event(KeyEvent::Left), InputAction::Redraw);
+        assert_eq!(shell.input(b'b'), InputAction::Redraw);
+        assert_eq!(shell.line(), b"abc");
+        assert_eq!(shell.input_event(KeyEvent::Right), InputAction::Redraw);
+        assert_eq!(shell.input(b'd'), InputAction::Echo);
+        assert_eq!(shell.line(), b"abcd");
+        assert_eq!(shell.input_event(KeyEvent::Left), InputAction::Redraw);
+        assert_eq!(shell.input(8), InputAction::Redraw);
+        assert_eq!(shell.line(), b"abd");
+        assert_eq!(shell.input_event(KeyEvent::Home), InputAction::Redraw);
+        assert_eq!(shell.input(8), InputAction::None);
+        assert_eq!(shell.input_event(KeyEvent::End), InputAction::Redraw);
+        assert_eq!(shell.input(b'!'), InputAction::Echo);
+        shell.input(b'\r');
+        assert_eq!(shell.command(), b"abd!");
+    }
+
+    #[test]
+    fn history_arrows_recall_entries_and_restore_the_draft() {
+        let mut shell = Shell::new();
+        shell.remember_history(b"echo one");
+        shell.remember_history(b"echo two");
+        for &byte in b"echo draft" {
+            shell.input(byte);
+        }
+
+        assert_eq!(shell.input_event(KeyEvent::Up), InputAction::Redraw);
+        assert_eq!(shell.line(), b"echo two");
+        assert_eq!(shell.input_event(KeyEvent::Up), InputAction::Redraw);
+        assert_eq!(shell.line(), b"echo one");
+        assert_eq!(shell.input_event(KeyEvent::Up), InputAction::None);
+        assert_eq!(shell.input_event(KeyEvent::Down), InputAction::Redraw);
+        assert_eq!(shell.line(), b"echo two");
+        assert_eq!(shell.input_event(KeyEvent::Down), InputAction::Redraw);
+        assert_eq!(shell.line(), b"echo draft");
+        assert_eq!(shell.input_event(KeyEvent::Down), InputAction::None);
+    }
+
+    #[test]
+    fn history_navigation_follows_the_oldest_to_newest_ring_order() {
+        let mut shell = Shell::new();
+        for index in 0..MAX_HISTORY + 2 {
+            let entry = [b'c', b'0' + index as u8];
+            shell.remember_history(&entry);
+        }
+
+        for expected in (2..=9).rev() {
+            assert_eq!(shell.input_event(KeyEvent::Up), InputAction::Redraw);
+            assert_eq!(shell.line(), [b'c', b'0' + expected]);
+        }
+        assert_eq!(shell.input_event(KeyEvent::Up), InputAction::None);
+        assert_eq!(shell.input_event(KeyEvent::Down), InputAction::Redraw);
+        assert_eq!(shell.line(), b"c3");
+    }
+
+    #[test]
+    fn serial_ansi_sequences_become_shell_navigation_events() {
+        let mut input = SerialInput::new();
+        for (sequence, expected) in [
+            (b"\x1b[A".as_slice(), KeyEvent::Up),
+            (b"\x1b[B".as_slice(), KeyEvent::Down),
+            (b"\x1b[C".as_slice(), KeyEvent::Right),
+            (b"\x1b[D".as_slice(), KeyEvent::Left),
+            (b"\x1b[H".as_slice(), KeyEvent::Home),
+            (b"\x1b[F".as_slice(), KeyEvent::End),
+        ] {
+            let mut decoded = None;
+            for &byte in sequence {
+                decoded = input.decode_serial(byte).or(decoded);
+            }
+            assert_eq!(decoded, Some(expected));
+        }
+    }
+
+    #[test]
+    fn redraw_erases_a_shorter_history_entry_and_restores_the_cursor() {
+        let mut shell = Shell::new();
+        for &byte in b"long" {
+            shell.input(byte);
+        }
+        shell.rendered_length = 5;
+        shell.cursor = 2;
+        console::clear();
+        redraw_line(&mut shell);
+        assert_eq!(console::take_output(), b"\rlibraryos> long \rlibraryos> lo");
     }
 
     #[test]

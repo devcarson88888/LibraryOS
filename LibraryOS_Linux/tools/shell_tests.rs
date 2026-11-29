@@ -160,6 +160,18 @@ mod arch {
 }
 
 mod keyboard {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum KeyEvent {
+        Byte(u8),
+        Up,
+        Down,
+        Left,
+        Right,
+        Home,
+        End,
+        Escape,
+    }
+
     pub struct Keyboard;
 
     impl Keyboard {
@@ -169,11 +181,25 @@ mod keyboard {
 
         pub fn init(&mut self) {}
 
-        pub fn poll_uefi(&mut self, _protocol: *mut crate::uefi::SimpleTextInputProtocol) -> Option<u8> {
+        pub fn poll_uefi(
+            &mut self,
+            _protocol: *mut crate::uefi::SimpleTextInputProtocol,
+        ) -> Option<u8> {
             None
         }
 
         pub fn poll(&mut self) -> Option<u8> {
+            None
+        }
+
+        pub fn poll_event_uefi(
+            &mut self,
+            _protocol: *mut crate::uefi::SimpleTextInputProtocol,
+        ) -> Option<KeyEvent> {
+            None
+        }
+
+        pub fn poll_event(&mut self) -> Option<KeyEvent> {
             None
         }
     }

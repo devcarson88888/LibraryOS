@@ -366,7 +366,7 @@ libraryos> echo $?
 0
 ```
 
-輸入支援 ASCII、Enter、Backspace / Delete 與 Ctrl-C。單行上限 256 bytes，最多 16 個字、每字 128 bytes；支援單引號、雙引號、空引號字與反斜線轉義。live shell 透過 UEFI `ConIn` 讀取 firmware 鍵盤輸入，並保留 COM1 fallback；核心 shell 則直接輪詢 PS/2 與 COM1，不是 `read` syscall 的 tty 實作。
+輸入支援 ASCII、Enter、Backspace / Delete、Ctrl-C，以及 `Up` / `Down` / `Left` / `Right` / `Home` / `End`。`Up` 與 `Down` 依時間順序瀏覽最近 8 筆歷史指令，回到最新一筆後會恢復原本未完成的草稿；`Left` / `Right` 移動游標，輸入與 Backspace 會在游標位置編輯。單行上限 256 bytes，最多 16 個字、每字 128 bytes；支援單引號、雙引號、空引號字與反斜線轉義。live shell 透過 UEFI `ConIn` 讀取 firmware 鍵盤輸入，並保留 COM1 fallback；核心 shell 則直接輪詢 PS/2 與 COM1，不是 `read` syscall 的 tty 實作。
 
 Bash 風格的程序與語言功能仍有限制：
 
@@ -387,7 +387,7 @@ Bash 風格的程序與語言功能仍有限制：
 - `mmap` 可接受 `MAP_SHARED`，但沒有跨程序共享頁或檔案回寫；單程序下不等於完整 Linux shared-memory 語意。
 - 動態相容只驗證到簡單 musl / glibc 程式，不保證所有發行版、所有 libc 功能或所有 linker 版本。
 - BusyBox 等 multicall 工具可作為單一 applet 程式的基礎，但 BusyBox `init` 需要程序建立與 `wait4`，目前不會成功。
-- live shell 使用 UEFI `ConIn`，可透過 firmware 使用 PS/2 或 USB legacy 鍵盤；核心 shell 在 `ExitBootServices` 後初始化 8042、設定 scancode set 2 與 controller 翻譯，並啟用掃描，USB 鍵盤仍需主機板提供 USB legacy emulation；尚無完整 USB 驅動、IRQ 鍵盤處理或方向鍵編輯。
+- live shell 使用 UEFI `ConIn`，可透過 firmware 使用 PS/2 或 USB legacy 鍵盤；核心 shell 在 `ExitBootServices` 後初始化 8042、設定 scancode set 2 與 controller 翻譯，並啟用掃描，USB 鍵盤仍需主機板提供 USB legacy emulation；兩者皆支援方向鍵歷史與游標編輯，COM1 亦支援 ANSI `ESC [ A/B/C/D/H/F`。
 - identity map 與實體頁 bitmap 上限為 4 GiB；kernel heap 是 1 MiB bump allocator，`dealloc` 不回收。
 - 真實主機移植前仍需處理 ACPI、APIC、中斷、較高實體位址、不同 GOP pixel format、安全開機與驅動程式。
 
