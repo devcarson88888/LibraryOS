@@ -1,4 +1,4 @@
-use crate::{arch::x86_64, console, installer, keyboard, memory, vfs};
+use crate::{arch::x86_64, console, installer, keyboard, memory, uefi, vfs};
 
 const MAX_LINE_LENGTH: usize = 256;
 const MAX_WORDS: usize = 16;
@@ -12,6 +12,7 @@ const OS_NAME: &[u8] = b"LibraryOS";
 const OS_VERSION: &[u8] = b"0.1";
 const ARCH_NAME: &[u8] = b"x86_64";
 const UNAME_ALL: &[u8] = b"LibraryOS 0.1 x86_64";
+type UefiInput = Option<core::ptr::NonNull<uefi::SimpleTextInputProtocol>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ShellExit {
@@ -20,7 +21,7 @@ pub enum ShellExit {
 }
 
 pub fn run() -> ! {
-    match run_shell(false) {
+    match run_shell(false, None) {
         ShellExit::Halt => x86_64::halt_forever(),
         ShellExit::StartKernel => {
             console::write(b"shell: run-init is only available in the live UEFI shell\r\n");
@@ -29,14 +30,17 @@ pub fn run() -> ! {
     }
 }
 
-pub fn run_live() -> ShellExit {
-    run_shell(true)
+pub fn run_live(con_in: *mut uefi::SimpleTextInputProtocol) -> ShellExit {
+    run_shell(true, core::ptr::NonNull::new(con_in))
 }
 
-fn run_shell(live: bool) -> ShellExit {
+fn run_shell(live: bool, uefi_input: UefiInput) -> ShellExit {
     let mut shell = Shell::new();
+    shell.uefi_input = uefi_input;
     let mut keyboard_input = keyboard::Keyboard::new();
-    keyboard_input.init();
+    if uefi_input.is_none() {
+        keyboard_input.init();
+    }
     if live {
         console::write(b"\r\nLibraryOS live shell\r\nType 'help' for available commands.\r\n");
     } else {
@@ -45,7 +49,13 @@ fn run_shell(live: bool) -> ShellExit {
     print_prompt();
 
     loop {
-        let byte = keyboard_input.poll().or_else(console::serial_read_byte);
+        let byte = if let Some(input) = uefi_input {
+            keyboard_input
+                .poll_uefi(input.as_ptr())
+                .or_else(console::serial_read_byte)
+        } else {
+            keyboard_input.poll().or_else(console::serial_read_byte)
+        };
         let Some(byte) = byte else {
             unsafe { x86_64::pause() };
             continue;
@@ -164,6 +174,7 @@ struct Shell {
     umask: u16,
     script_depth: usize,
     start_kernel: bool,
+    uefi_input: UefiInput,
 }
 
 impl Shell {
@@ -193,6 +204,7 @@ impl Shell {
             umask: 0o022,
             script_depth: 0,
             start_kernel: false,
+            uefi_input: None,
         };
         shell.current_directory[0] = b'/';
         shell.previous_directory[0] = b'/';
@@ -450,7 +462,10 @@ impl Shell {
                     console::write(b"install: this command takes no arguments\r\n");
                     self.last_status = 2;
                 } else {
-                    self.last_status = installer::run();
+                    self.last_status = installer::run(
+                        self.uefi_input
+                            .map_or(core::ptr::null_mut(), |input| input.as_ptr()),
+                    );
                 }
             }
             b"run-init" => {
@@ -1070,11 +1085,20 @@ impl Shell {
             return;
         };
         let mut input = keyboard::Keyboard::new();
-        input.init();
+        if self.uefi_input.is_none() {
+            input.init();
+        }
         let mut value = [0u8; MAX_LINE_LENGTH];
         let mut length = 0usize;
         loop {
-            let Some(byte) = input.poll().or_else(console::serial_read_byte) else {
+            let byte = if let Some(protocol) = self.uefi_input {
+                input
+                    .poll_uefi(protocol.as_ptr())
+                    .or_else(console::serial_read_byte)
+            } else {
+                input.poll().or_else(console::serial_read_byte)
+            };
+            let Some(byte) = byte else {
                 unsafe { x86_64::pause() };
                 continue;
             };

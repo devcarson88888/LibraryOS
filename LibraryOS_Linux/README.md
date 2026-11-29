@@ -267,7 +267,7 @@ bash build.sh test
 
 ## 互動 shell
 
-`bash build.sh run` 會開啟 QEMU 圖形視窗並使用 `-serial stdio`；滑鼠點擊視窗取得焦點後，鍵盤會經由 PS-2 進入 live shell，不需要把指令打進 terminal。輸入 `install` 開啟磁碟安裝介面；輸入 `run-init` 才會執行內建 init，init 的 `exit` 狀態會保留在輸出中，接著進入核心 shell。
+`bash build.sh run` 會開啟 QEMU 圖形視窗並使用 `-serial stdio`；滑鼠點擊視窗取得焦點後，鍵盤會經由 UEFI `ConIn` 進入 live shell，firmware 可處理 PS/2 或 USB legacy 鍵盤，不需要把指令打進 terminal。輸入 `install` 開啟磁碟安裝介面；輸入 `run-init` 才會執行內建 init，init 的 `exit` 狀態會保留在輸出中，接著進入核心 shell。
 
 shell 是有狀態的內核元件，不是使用者程序。它維護自己的工作目錄、目錄堆疊、變數、alias、history、最後狀態與 umask；這些 shell 變數不會傳入先前執行的 Linux init。
 
@@ -303,7 +303,7 @@ libraryos> echo $?
 0
 ```
 
-輸入支援 ASCII、Enter、Backspace / Delete 與 Ctrl-C。單行上限 256 bytes，最多 16 個字、每字 128 bytes；支援單引號、雙引號、空引號字與反斜線轉義。shell 直接輪詢 PS/2 與 COM1，不是 `read` syscall 的 tty 實作。
+輸入支援 ASCII、Enter、Backspace / Delete 與 Ctrl-C。單行上限 256 bytes，最多 16 個字、每字 128 bytes；支援單引號、雙引號、空引號字與反斜線轉義。live shell 透過 UEFI `ConIn` 讀取 firmware 鍵盤輸入，並保留 COM1 fallback；核心 shell 則直接輪詢 PS/2 與 COM1，不是 `read` syscall 的 tty 實作。
 
 Bash 風格的程序與語言功能仍有限制：
 
@@ -324,7 +324,7 @@ Bash 風格的程序與語言功能仍有限制：
 - `mmap` 可接受 `MAP_SHARED`，但沒有跨程序共享頁或檔案回寫；單程序下不等於完整 Linux shared-memory 語意。
 - 動態相容只驗證到簡單 musl / glibc 程式，不保證所有發行版、所有 libc 功能或所有 linker 版本。
 - BusyBox 等 multicall 工具可作為單一 applet 程式的基礎，但 BusyBox `init` 需要程序建立與 `wait4`，目前不會成功。
-- 鍵盤只有 i8042 / PS/2 scancode set 1 與 USB legacy emulation 的基本按鍵；尚無完整 USB 驅動、IRQ 鍵盤處理或方向鍵編輯。
+- live shell 使用 UEFI `ConIn`，可透過 firmware 使用 PS/2 或 USB legacy 鍵盤；核心 shell 仍只有 i8042 / PS/2 scancode set 1 與 USB legacy emulation 的基本按鍵，尚無完整 USB 驅動、IRQ 鍵盤處理或方向鍵編輯。
 - identity map 與實體頁 bitmap 上限為 4 GiB；kernel heap 是 1 MiB bump allocator，`dealloc` 不回收。
 - 真實主機移植前仍需處理 ACPI、APIC、中斷、較高實體位址、不同 GOP pixel format、安全開機與驅動程式。
 

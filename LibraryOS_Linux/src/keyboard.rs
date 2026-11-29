@@ -1,4 +1,5 @@
 use crate::arch::x86_64;
+use crate::uefi::{InputKey, SimpleTextInputProtocol, EFI_NOT_READY, EFI_SUCCESS};
 
 const STATUS_PORT: u16 = 0x64;
 const DATA_PORT: u16 = 0x60;
@@ -43,6 +44,39 @@ impl Keyboard {
             drain_output();
         }
         *self = Self::new();
+    }
+
+    pub fn poll_uefi(&mut self, protocol: *mut SimpleTextInputProtocol) -> Option<u8> {
+        if protocol.is_null() {
+            return None;
+        }
+        let mut key = InputKey {
+            scan_code: 0,
+            unicode_char: 0,
+        };
+        let status = unsafe { ((*protocol).read_key_stroke)(protocol, &mut key) };
+        match status {
+            EFI_SUCCESS => Self::decode_uefi_key(key),
+            EFI_NOT_READY => None,
+            _ => None,
+        }
+    }
+
+    fn decode_uefi_key(key: InputKey) -> Option<u8> {
+        if key.scan_code != 0 && key.unicode_char == 0 {
+            return None;
+        }
+        let byte = match key.unicode_char {
+            0x000a => b'\r',
+            0x007f => 8,
+            value if value < 0x80 => value as u8,
+            _ => return None,
+        };
+        match byte {
+            0x03 | 0x08 | 0x09 | 0x0d => Some(byte),
+            0x20..=0x7e => Some(byte),
+            _ => None,
+        }
     }
 
     pub fn poll(&mut self) -> Option<u8> {
@@ -204,7 +238,54 @@ fn wait_for_input() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::Keyboard;
+    use super::{InputKey, Keyboard};
+
+    #[test]
+    fn uefi_printable_ascii_is_preserved() {
+        for byte in b' '..=b'~' {
+            let key = InputKey {
+                scan_code: 0,
+                unicode_char: u16::from(byte),
+            };
+            assert_eq!(Keyboard::decode_uefi_key(key), Some(byte));
+        }
+    }
+
+    #[test]
+    fn uefi_control_keys_match_shell_input() {
+        for (unicode, expected) in [
+            (3, 3),
+            (8, 8),
+            (9, b'\t'),
+            (10, b'\r'),
+            (13, b'\r'),
+            (127, 8),
+        ] {
+            let key = InputKey {
+                scan_code: 0,
+                unicode_char: unicode,
+            };
+            assert_eq!(Keyboard::decode_uefi_key(key), Some(expected));
+        }
+    }
+
+    #[test]
+    fn uefi_scan_only_and_non_ascii_keys_are_ignored() {
+        assert_eq!(
+            Keyboard::decode_uefi_key(InputKey {
+                scan_code: 1,
+                unicode_char: 0,
+            }),
+            None
+        );
+        assert_eq!(
+            Keyboard::decode_uefi_key(InputKey {
+                scan_code: 0,
+                unicode_char: 0x4e2d,
+            }),
+            None
+        );
+    }
 
     #[test]
     fn letters_respect_shift_and_caps_lock() {

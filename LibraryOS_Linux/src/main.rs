@@ -82,7 +82,7 @@ pub unsafe extern "win64" fn efi_main(
     installer::init(image_handle, boot_services);
     console::write(b"LibraryOS: live UEFI mode\n");
     console::write(b"Type 'install' to install to a disk, or 'run-init' for kernel mode.\n");
-    if shell::run_live() == shell::ShellExit::Halt {
+    if shell::run_live(system_table.con_in) == shell::ShellExit::Halt {
         x86_64::halt_forever();
     }
     installer::deinit();

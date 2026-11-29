@@ -146,6 +146,10 @@ mod keyboard {
 
         pub fn init(&mut self) {}
 
+        pub fn poll_uefi(&mut self, _protocol: *mut crate::uefi::SimpleTextInputProtocol) -> Option<u8> {
+            None
+        }
+
         pub fn poll(&mut self) -> Option<u8> {
             None
         }
@@ -153,10 +157,13 @@ mod keyboard {
 }
 
 mod installer {
-    pub fn run() -> i64 {
+    pub fn run(_con_in: *mut crate::uefi::SimpleTextInputProtocol) -> i64 {
         0
     }
 }
+
+#[path = "../src/uefi.rs"]
+mod uefi;
 
 #[path = "../src/shell.rs"]
 mod shell;

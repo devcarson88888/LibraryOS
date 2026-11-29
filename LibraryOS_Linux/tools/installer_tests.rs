@@ -20,6 +20,10 @@ mod keyboard {
 
         pub fn init(&mut self) {}
 
+        pub fn poll_uefi(&mut self, _protocol: *mut crate::uefi::SimpleTextInputProtocol) -> Option<u8> {
+            None
+        }
+
         pub fn poll(&mut self) -> Option<u8> {
             None
         }

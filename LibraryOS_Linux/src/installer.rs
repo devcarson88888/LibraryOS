@@ -1,6 +1,6 @@
 use crate::uefi::{
-    BlockIoMedia, BlockIoProtocol, BootServices, LoadedImage, BLOCK_IO_PROTOCOL_GUID, EFI_SUCCESS,
-    LOADED_IMAGE_GUID,
+    BlockIoMedia, BlockIoProtocol, BootServices, LoadedImage, SimpleTextInputProtocol,
+    BLOCK_IO_PROTOCOL_GUID, EFI_SUCCESS, LOADED_IMAGE_GUID,
 };
 use crate::{console, keyboard, vfs};
 use core::ffi::c_void;
@@ -92,12 +92,12 @@ const EMPTY_DISK: Disk = Disk {
     },
 };
 
-pub fn run() -> i64 {
+pub fn run(con_in: *mut SimpleTextInputProtocol) -> i64 {
     let Some(context) = context() else {
         console::write(b"install: available only in the live UEFI shell\r\n");
         return 1;
     };
-    match install(context) {
+    match install(context, con_in) {
         Ok(()) => 0,
         Err(message) => {
             console::write(b"install: ");
@@ -112,7 +112,7 @@ fn context() -> Option<LiveContext> {
     unsafe { (&raw const CONTEXT).read() }
 }
 
-fn install(context: LiveContext) -> Result<(), &'static str> {
+fn install(context: LiveContext, con_in: *mut SimpleTextInputProtocol) -> Result<(), &'static str> {
     console::write(b"\r\nLibraryOS installation interface\r\n");
     console::write(b"Installs a 64 MiB FAT32 EFI System Partition on an empty disk.\r\n");
     let (disks, count) = enumerate_disks(context)?;
@@ -136,7 +136,7 @@ fn install(context: LiveContext) -> Result<(), &'static str> {
     }
     console::write(b"All existing data on the selected disk will be destroyed.\r\n");
     console::write(b"Select a disk number, or type cancel: ");
-    let Some(selection_length) = read_line() else {
+    let Some(selection_length) = read_line(con_in) else {
         return Err("cancelled");
     };
     let selection = &input_buffer()[..selection_length];
@@ -151,7 +151,7 @@ fn install(context: LiveContext) -> Result<(), &'static str> {
     console::write(b"Type ERASE ");
     console::write_number(selected.number as u64);
     console::write(b" exactly to confirm: ");
-    let Some(confirmation_length) = read_line() else {
+    let Some(confirmation_length) = read_line(con_in) else {
         return Err("cancelled");
     };
     let mut expected = [0u8; INPUT_LENGTH];
@@ -277,14 +277,23 @@ fn input_buffer() -> &'static [u8; INPUT_LENGTH] {
     unsafe { &*(&raw const INPUT_BUFFER) }
 }
 
-fn read_line() -> Option<usize> {
+fn read_line(con_in: *mut SimpleTextInputProtocol) -> Option<usize> {
     let mut keyboard = keyboard::Keyboard::new();
-    keyboard.init();
+    if con_in.is_null() {
+        keyboard.init();
+    }
     let buffer = unsafe { &mut *(&raw mut INPUT_BUFFER) };
     buffer.fill(0);
     let mut length = 0usize;
     loop {
-        let Some(byte) = keyboard.poll().or_else(console::serial_read_byte) else {
+        let byte = if con_in.is_null() {
+            keyboard.poll().or_else(console::serial_read_byte)
+        } else {
+            keyboard
+                .poll_uefi(con_in)
+                .or_else(console::serial_read_byte)
+        };
+        let Some(byte) = byte else {
             continue;
         };
         match byte {

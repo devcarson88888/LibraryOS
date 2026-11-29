@@ -12,5 +12,8 @@ mod arch {
     }
 }
 
+#[path = "../src/uefi.rs"]
+mod uefi;
+
 #[path = "../src/keyboard.rs"]
 mod keyboard;

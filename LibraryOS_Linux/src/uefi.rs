@@ -5,6 +5,7 @@ pub type EfiStatus = usize;
 
 pub const EFI_SUCCESS: EfiStatus = 0;
 pub const EFI_ERROR: EfiStatus = 1usize << 63;
+pub const EFI_NOT_READY: EfiStatus = EFI_ERROR | 6;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -59,6 +60,20 @@ pub const BLOCK_IO_PROTOCOL_GUID: Guid = Guid {
     data3: 0x11d2,
     data4: [0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b],
 };
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct InputKey {
+    pub scan_code: u16,
+    pub unicode_char: u16,
+}
+
+#[repr(C)]
+pub struct SimpleTextInputProtocol {
+    pub reset: unsafe extern "win64" fn(*mut Self, bool) -> EfiStatus,
+    pub read_key_stroke: unsafe extern "win64" fn(*mut Self, *mut InputKey) -> EfiStatus,
+    pub wait_for_key: usize,
+}
 
 #[repr(C)]
 pub struct SimpleTextOutputProtocol {
@@ -147,7 +162,7 @@ pub struct SystemTable {
     pub firmware_revision: u32,
     padding: u32,
     pub console_in_handle: *mut c_void,
-    pub con_in: *mut c_void,
+    pub con_in: *mut SimpleTextInputProtocol,
     pub console_out_handle: *mut c_void,
     pub con_out: *mut SimpleTextOutputProtocol,
     pub standard_error_handle: *mut c_void,
