@@ -296,7 +296,7 @@ fn ensure_disk_not_in_use(disk: &Path) -> Result<(), String> {
         let number =
             windows_disk_number(disk).ok_or_else(|| "invalid physical drive number".to_string())?;
         let script = format!(
-            "$disk = Get-Disk -Number {number}; if ($disk.IsSystem -or $disk.IsBoot) {{ [Console]::Error.WriteLine('Refusing to write a system or boot disk'); exit 1 }}; $volumes = Get-Partition -DiskNumber {number} -ErrorAction SilentlyContinue | Get-Volume | Where-Object {{ $_.AccessPaths }}; if ($volumes) {{ [Console]::Error.WriteLine('Refusing to write a disk with mounted volumes'); exit 1 }}"
+            "$disk = Get-Disk -Number {number}; if ($disk.IsSystem -or $disk.IsBoot) {{ [Console]::Error.WriteLine(\"Refusing to write a system or boot disk\"); exit 1 }}; $volumes = Get-Partition -DiskNumber {number} -ErrorAction SilentlyContinue | Get-Volume | Where-Object {{ $_.AccessPaths }}; if ($volumes) {{ [Console]::Error.WriteLine(\"Refusing to write a disk with mounted volumes\"); exit 1 }}; exit 0"
         );
         let status = process::Command::new("powershell.exe")
             .args(["-NoProfile", "-Command", &script])
