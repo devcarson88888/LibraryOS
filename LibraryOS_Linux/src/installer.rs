@@ -24,7 +24,12 @@ const FAT_LIBOS_DIRECTORY_CLUSTERS: u32 = 5;
 const FAT_DIRECTORY_CLUSTERS: u32 = 3 + FAT_LIBOS_DIRECTORY_CLUSTERS;
 const FAT_FIRST_FILE_CLUSTER: u32 = FAT_ROOT_CLUSTER + FAT_DIRECTORY_CLUSTERS;
 const MAX_DISKS: usize = 32;
-const MAX_VOLUMES: usize = MAX_DISKS * 4;
+const MAX_GPT_PARTITIONS: usize = 128;
+const MAX_VOLUMES: usize = 256;
+const GPT_ENTRY_SIZE: usize = 128;
+const GPT_EFI_SYSTEM_TYPE: [u8; 16] = [
+    0x28, 0x73, 0x2A, 0xC1, 0x1F, 0xF8, 0xD2, 0x11, 0xBA, 0x4B, 0x00, 0xA0, 0xC9, 0x3E, 0xC9, 0x3B,
+];
 const MAX_FILES: usize = 64;
 const INPUT_LENGTH: usize = 64;
 const IO_BUFFER_SIZE: usize = 64 * 1024;
@@ -98,6 +103,12 @@ struct Target {
     whole_disk: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PartitionTable {
+    Mbr,
+    Gpt,
+}
+
 #[derive(Clone, Copy)]
 struct Volume {
     number: usize,
@@ -105,6 +116,7 @@ struct Volume {
     partition: usize,
     start_lba: u64,
     sectors: u64,
+    table: PartitionTable,
 }
 
 const EMPTY_VOLUME: Volume = Volume {
@@ -113,6 +125,7 @@ const EMPTY_VOLUME: Volume = Volume {
     partition: 0,
     start_lba: 0,
     sectors: 0,
+    table: PartitionTable::Mbr,
 };
 
 #[derive(Clone, Copy)]
@@ -125,6 +138,38 @@ const EMPTY_VOLUME_ENTRY: VolumeEntry = VolumeEntry {
     volume: EMPTY_VOLUME,
     rejection: Some("unavailable"),
 };
+
+#[derive(Clone, Copy)]
+struct GptHeader {
+    disk_guid: [u8; 16],
+    first_usable_lba: u64,
+    last_usable_lba: u64,
+    entries_lba: u64,
+    entry_count: u32,
+    entry_size: u32,
+    entries_crc: u32,
+}
+
+#[derive(Clone, Copy)]
+struct GptPartition {
+    partition_type: [u8; 16],
+    unique_guid: [u8; 16],
+    first_lba: u64,
+    last_lba: u64,
+}
+
+const EMPTY_GPT_PARTITION: GptPartition = GptPartition {
+    partition_type: [0; 16],
+    unique_guid: [0; 16],
+    first_lba: 0,
+    last_lba: 0,
+};
+
+#[derive(Clone, Copy)]
+struct GptTable {
+    header: GptHeader,
+    partitions: [GptPartition; MAX_GPT_PARTITIONS],
+}
 
 #[derive(Clone, Copy)]
 struct FatLayout {
@@ -276,7 +321,7 @@ fn install_volume(
     context: LiveContext,
     con_in: *mut SimpleTextInputProtocol,
 ) -> Result<(), &'static str> {
-    console::write(b"Volume mode preserves the MBR and all unrelated partitions.\r\n");
+    console::write(b"Volume mode preserves GPT/MBR metadata and all unrelated partitions.\r\n");
     let (disks, disk_count) = enumerate_disks(context)?;
     let (entries, count) = enumerate_volumes(&disks[..disk_count]);
     print_volume_report(&entries[..count]);
@@ -287,7 +332,8 @@ fn install_volume(
     if target_count == 0 {
         console::write(
             b"No empty writable EFI System volume was found.\r\n\
-             Select an existing empty FAT32 EFI partition; volumes with data are never overwritten.\r\n",
+             GPT and MBR empty FAT32 EFI partitions are supported; volumes with data are never overwritten.\r\n\
+             Windows/system EFI partitions are not installation targets.\r\n",
         );
         return Err("no installation target");
     }
@@ -475,60 +521,125 @@ fn enumerate_volumes(disks: &[DiskEntry]) -> ([VolumeEntry; MAX_VOLUMES], usize)
             .flatten()
             .any(|(partition_type, _, _)| *partition_type == 0xEE)
             || (read_disk_sector(disk_entry.disk, 1) && io_buffer_sector()[..8] == *b"EFI PART");
+        if gpt {
+            let table = match parse_gpt_disk(disk_entry.disk) {
+                Ok(table) => table,
+                Err(reason) => {
+                    console::write(b"  disk ");
+                    console::write_number(disk_entry.disk.number as u64);
+                    console::write(b": invalid GPT - ");
+                    console::write(reason.as_bytes());
+                    console::write(b"\r\n");
+                    continue;
+                }
+            };
+            for (index, partition) in table
+                .partitions
+                .iter()
+                .enumerate()
+                .take(table.header.entry_count as usize)
+            {
+                if partition.partition_type == [0; 16] {
+                    continue;
+                }
+                let volume = Volume {
+                    number: count + 1,
+                    disk: disk_entry.disk,
+                    partition: index + 1,
+                    start_lba: partition.first_lba,
+                    sectors: partition.last_lba - partition.first_lba + 1,
+                    table: PartitionTable::Gpt,
+                };
+                let rejection = common_volume_rejection(disk_entry, volume).or_else(|| {
+                    if partition.partition_type != GPT_EFI_SYSTEM_TYPE {
+                        Some("not an EFI System partition")
+                    } else {
+                        fat_volume_rejection(volume)
+                    }
+                });
+                if !append_volume_entry(&mut entries, &mut count, volume, rejection) {
+                    return (entries, count);
+                }
+            }
+            continue;
+        }
+
         for index in 0..4 {
             let Some((partition_type, start_lba, sectors)) = partitions[index] else {
                 continue;
             };
-            if count == MAX_VOLUMES {
-                return (entries, count);
-            }
             let volume = Volume {
                 number: count + 1,
                 disk: disk_entry.disk,
                 partition: index + 1,
                 start_lba: u64::from(start_lba),
                 sectors: u64::from(sectors),
+                table: PartitionTable::Mbr,
             };
-            let rejection = if disk_entry.protected {
-                Some("LibraryOS boot media; protected")
-            } else if let Some(reason) = media_rejection(disk_entry.disk.media) {
-                Some(reason)
-            } else if gpt {
-                Some("GPT disk detected; volume installer supports MBR only")
-            } else if partition_type != 0xEF {
-                Some("not an EFI System partition")
-            } else if !partition_bounds_valid(
-                disk_byte_count(disk_entry.disk) / SECTOR_SIZE as u64,
-                volume.start_lba,
-                volume.sectors,
-            ) {
-                Some("invalid partition bounds")
-            } else if mbr_partition_overlaps(&partitions, index) {
-                Some("partition overlaps another MBR partition")
-            } else if fat_layout(volume.sectors).is_none() {
-                Some("installation volume is too large or unsupported")
-            } else {
-                match fat32_volume_state(volume.disk, volume.start_lba, volume.sectors) {
-                    Fat32State::Empty => None,
-                    Fat32State::NonEmpty => Some("volume contains data"),
-                    Fat32State::Unformatted => Some("not a FAT32 volume"),
-                    Fat32State::Invalid => Some("invalid FAT32 filesystem"),
-                    Fat32State::Unreadable => Some("cannot read the volume"),
+            let rejection = common_volume_rejection(disk_entry, volume).or_else(|| {
+                if partition_type != 0xEF {
+                    Some("not an EFI System partition")
+                } else if !partition_bounds_valid(
+                    disk_byte_count(disk_entry.disk) / SECTOR_SIZE as u64,
+                    volume.start_lba,
+                    volume.sectors,
+                ) {
+                    Some("invalid partition bounds")
+                } else if mbr_partition_overlaps(&partitions, index) {
+                    Some("partition overlaps another MBR partition")
+                } else {
+                    fat_volume_rejection(volume)
                 }
-            };
-            entries[count] = VolumeEntry { volume, rejection };
-            count += 1;
+            });
+            if !append_volume_entry(&mut entries, &mut count, volume, rejection) {
+                return (entries, count);
+            }
         }
     }
     (entries, count)
 }
 
+fn append_volume_entry(
+    entries: &mut [VolumeEntry; MAX_VOLUMES],
+    count: &mut usize,
+    volume: Volume,
+    rejection: Option<&'static str>,
+) -> bool {
+    if *count == MAX_VOLUMES {
+        return false;
+    }
+    entries[*count] = VolumeEntry { volume, rejection };
+    *count += 1;
+    true
+}
+
+fn common_volume_rejection(disk_entry: &DiskEntry, volume: Volume) -> Option<&'static str> {
+    if disk_entry.protected {
+        Some("LibraryOS boot media; protected")
+    } else {
+        media_rejection(volume.disk.media)
+    }
+}
+
+fn fat_volume_rejection(volume: Volume) -> Option<&'static str> {
+    if fat_layout(volume.sectors).is_none() {
+        return Some("installation volume is too large or unsupported");
+    }
+    match fat32_volume_state(volume.disk, volume.start_lba, volume.sectors) {
+        Fat32State::Empty => None,
+        Fat32State::NonEmpty => Some("volume contains data"),
+        Fat32State::Unformatted => Some("not a FAT32 volume"),
+        Fat32State::Invalid => Some("invalid FAT32 filesystem"),
+        Fat32State::Unreadable => Some("cannot read the volume"),
+    }
+}
+
 fn print_volume_report(entries: &[VolumeEntry]) {
     if entries.is_empty() {
-        console::write(b"No MBR partitions were found on the detected disks.\r\n");
+        console::write(b"No readable GPT or MBR partitions were found on the detected disks.\r\n");
         return;
     }
-    console::write(b"Detected MBR volumes:\r\n");
+    console::write(b"Detected GPT/MBR volumes:\r\n");
     for entry in entries {
         print_volume_summary(entry.volume);
         console::write(b" - ");
@@ -549,8 +660,233 @@ fn print_volume_summary(volume: Volume) {
     console::write(b", partition ");
     console::write_number(volume.partition as u64);
     console::write(b", ");
+    console::write(match volume.table {
+        PartitionTable::Gpt => b"GPT",
+        PartitionTable::Mbr => b"MBR",
+    });
+    console::write(b", ");
     console::write_number(volume.sectors.saturating_mul(SECTOR_SIZE as u64) / (1024 * 1024));
     console::write(b" MiB");
+}
+
+fn protective_mbr_valid(sector: &[u8; SECTOR_SIZE], disk_sectors: u64) -> bool {
+    if sector[510..512] != [0x55, 0xAA] || disk_sectors < 3 {
+        return false;
+    }
+    let expected_sectors = u32::try_from((disk_sectors - 1).min(u32::MAX as u64)).unwrap();
+    let mut protective_entries = 0usize;
+    for index in 0..4 {
+        let Some((partition_type, start_lba, sectors)) = mbr_partition(sector, index) else {
+            let entry = &sector[446 + index * 16..462 + index * 16];
+            if entry.iter().any(|byte| *byte != 0) {
+                return false;
+            }
+            continue;
+        };
+        if partition_type != 0xEE || start_lba != 1 || sectors != expected_sectors {
+            return false;
+        }
+        protective_entries += 1;
+    }
+    protective_entries == 1
+}
+
+fn parse_gpt_header(
+    sector: &[u8; SECTOR_SIZE],
+    disk_sectors: u64,
+    expected_current_lba: u64,
+) -> Result<GptHeader, &'static str> {
+    if sector[..8] != *b"EFI PART" {
+        return Err("missing GPT header signature");
+    }
+    if read_le_u32(&sector[8..12]) != 0x0001_0000 {
+        return Err("unsupported GPT revision");
+    }
+    let header_size = read_le_u32(&sector[12..16]) as usize;
+    if !(92..=SECTOR_SIZE).contains(&header_size) {
+        return Err("invalid GPT header size");
+    }
+    let expected_crc = read_le_u32(&sector[16..20]);
+    let mut checked = *sector;
+    checked[16..20].fill(0);
+    if crc32(&checked[..header_size]) != expected_crc {
+        return Err("GPT header CRC mismatch");
+    }
+    if sector[20..24] != [0; 4] {
+        return Err("invalid GPT reserved field");
+    }
+    let current_lba = read_le_u64(&sector[24..32]);
+    let backup_lba = read_le_u64(&sector[32..40]);
+    let expected_backup_lba = if expected_current_lba == 1 {
+        disk_sectors - 1
+    } else {
+        1
+    };
+    if current_lba != expected_current_lba || backup_lba != expected_backup_lba {
+        return Err("inconsistent GPT header locations");
+    }
+    let first_usable_lba = read_le_u64(&sector[40..48]);
+    let last_usable_lba = read_le_u64(&sector[48..56]);
+    if first_usable_lba > last_usable_lba || last_usable_lba >= expected_current_lba.max(backup_lba)
+    {
+        return Err("invalid GPT usable LBA range");
+    }
+    let mut disk_guid = [0; 16];
+    disk_guid.copy_from_slice(&sector[56..72]);
+    if disk_guid == [0; 16] {
+        return Err("missing GPT disk GUID");
+    }
+    let entries_lba = read_le_u64(&sector[72..80]);
+    let entry_count = read_le_u32(&sector[80..84]);
+    let entry_size = read_le_u32(&sector[84..88]);
+    let entries_crc = read_le_u32(&sector[88..92]);
+    if entry_count == 0 || entry_count as usize > MAX_GPT_PARTITIONS {
+        return Err("unsupported GPT partition count");
+    }
+    if entry_size < GPT_ENTRY_SIZE as u32 || !entry_size.is_power_of_two() {
+        return Err("invalid GPT partition entry size");
+    }
+    let entry_bytes = (entry_count as usize)
+        .checked_mul(entry_size as usize)
+        .ok_or("GPT partition array size overflow")?;
+    let array_sectors = entry_bytes.div_ceil(SECTOR_SIZE);
+    let array_end = entries_lba.checked_add(array_sectors as u64);
+    let array_bounds_valid = if expected_current_lba == 1 {
+        entries_lba >= 2 && array_end.is_some_and(|end| end <= first_usable_lba)
+    } else {
+        entries_lba > last_usable_lba && array_end.is_some_and(|end| end <= expected_current_lba)
+    };
+    if array_sectors > IO_BUFFER_SIZE / SECTOR_SIZE || !array_bounds_valid {
+        return Err("invalid GPT partition array bounds");
+    }
+    Ok(GptHeader {
+        disk_guid,
+        first_usable_lba,
+        last_usable_lba,
+        entries_lba,
+        entry_count,
+        entry_size,
+        entries_crc,
+    })
+}
+
+fn parse_gpt_disk(disk: Disk) -> Result<GptTable, &'static str> {
+    let disk_sectors = disk_byte_count(disk) / SECTOR_SIZE as u64;
+    if !read_disk_sector(disk, 0) {
+        return Err("cannot read protective MBR");
+    }
+    if !protective_mbr_valid(&io_buffer_sector(), disk_sectors) {
+        return Err("invalid protective MBR");
+    }
+    if !read_disk_sector(disk, 1) {
+        return Err("cannot read primary GPT header");
+    }
+    let primary = parse_gpt_header(&io_buffer_sector(), disk_sectors, 1)?;
+    let entry_bytes = primary.entry_count as usize * primary.entry_size as usize;
+    let array_sectors = entry_bytes.div_ceil(SECTOR_SIZE);
+    let backup_lba = disk_sectors - 1;
+    if !read_disk_sector(disk, backup_lba) {
+        return Err("cannot read backup GPT header");
+    }
+    let backup = parse_gpt_header(&io_buffer_sector(), disk_sectors, backup_lba)?;
+    if primary.disk_guid != backup.disk_guid
+        || primary.first_usable_lba != backup.first_usable_lba
+        || primary.last_usable_lba != backup.last_usable_lba
+        || primary.entry_count != backup.entry_count
+        || primary.entry_size != backup.entry_size
+        || primary.entries_crc != backup.entries_crc
+    {
+        return Err("primary and backup GPT metadata differ");
+    }
+
+    let primary_buffer = unsafe { &mut *(&raw mut IO_BUFFER.0) };
+    if !read_disk_blocks(
+        disk,
+        primary.entries_lba,
+        array_sectors,
+        primary_buffer.as_mut_ptr(),
+    ) {
+        return Err("cannot read primary GPT partition array");
+    }
+    if crc32(&primary_buffer[..entry_bytes]) != primary.entries_crc {
+        return Err("primary GPT partition array CRC mismatch");
+    }
+    let backup_buffer = unsafe { &mut *(&raw mut COMPARE_BUFFER.0) };
+    if !read_disk_blocks(
+        disk,
+        backup.entries_lba,
+        array_sectors,
+        backup_buffer.as_mut_ptr(),
+    ) {
+        return Err("cannot read backup GPT partition array");
+    }
+    if crc32(&backup_buffer[..entry_bytes]) != backup.entries_crc
+        || primary_buffer[..entry_bytes] != backup_buffer[..entry_bytes]
+    {
+        return Err("backup GPT partition array does not match primary");
+    }
+
+    let mut table = GptTable {
+        header: primary,
+        partitions: [EMPTY_GPT_PARTITION; MAX_GPT_PARTITIONS],
+    };
+    for (index, slot) in table
+        .partitions
+        .iter_mut()
+        .enumerate()
+        .take(primary.entry_count as usize)
+    {
+        let offset = index * primary.entry_size as usize;
+        let entry = &primary_buffer[offset..offset + primary.entry_size as usize];
+        let mut partition = EMPTY_GPT_PARTITION;
+        partition.partition_type.copy_from_slice(&entry[..16]);
+        partition.unique_guid.copy_from_slice(&entry[16..32]);
+        partition.first_lba = read_le_u64(&entry[32..40]);
+        partition.last_lba = read_le_u64(&entry[40..48]);
+        if partition.partition_type == [0; 16] {
+            if entry.iter().any(|byte| *byte != 0) {
+                return Err("unused GPT partition entry is not empty");
+            }
+            continue;
+        }
+        if partition.unique_guid == [0; 16]
+            || partition.first_lba < primary.first_usable_lba
+            || partition.last_lba > primary.last_usable_lba
+            || partition.first_lba > partition.last_lba
+        {
+            return Err("invalid GPT partition bounds or GUID");
+        }
+        *slot = partition;
+    }
+    for first in 0..primary.entry_count as usize {
+        if table.partitions[first].partition_type == [0; 16] {
+            continue;
+        }
+        for second in first + 1..primary.entry_count as usize {
+            if table.partitions[second].partition_type == [0; 16] {
+                continue;
+            }
+            let first_partition = table.partitions[first];
+            let second_partition = table.partitions[second];
+            if first_partition.first_lba <= second_partition.last_lba
+                && second_partition.first_lba <= first_partition.last_lba
+            {
+                return Err("overlapping GPT partitions");
+            }
+        }
+    }
+    Ok(table)
+}
+
+fn crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &byte in bytes {
+        crc ^= u32::from(byte);
+        for _ in 0..8 {
+            crc = (crc >> 1) ^ (0xEDB8_8320u32 & 0u32.wrapping_sub(crc & 1));
+        }
+    }
+    !crc
 }
 
 fn mbr_partition(sector: &[u8; SECTOR_SIZE], index: usize) -> Option<(u8, u32, u32)> {
@@ -642,6 +978,23 @@ fn is_libraryos_boot_disk(disk: Disk) -> bool {
     let mbr = io_buffer_sector();
     if mbr[510..512] != [0x55, 0xAA] {
         return false;
+    }
+    let partitions: [Option<(u8, u32, u32)>; 4] =
+        core::array::from_fn(|index| mbr_partition(&mbr, index));
+    let gpt = partitions
+        .iter()
+        .flatten()
+        .any(|(partition_type, _, _)| *partition_type == 0xEE)
+        || (read_disk_sector(disk, 1) && io_buffer_sector()[..8] == *b"EFI PART");
+    if gpt {
+        let Ok(table) = parse_gpt_disk(disk) else {
+            return false;
+        };
+        return table.partitions.iter().any(|partition| {
+            partition.partition_type == GPT_EFI_SYSTEM_TYPE
+                && read_disk_sector(disk, partition.first_lba)
+                && is_libraryos_volume(&io_buffer_sector())
+        });
     }
     for index in 0..4 {
         let entry = &mbr[446 + index * 16..462 + index * 16];
@@ -1546,22 +1899,263 @@ fn read_le_u32(bytes: &[u8]) -> u32 {
     u32::from_le_bytes(bytes[..4].try_into().unwrap())
 }
 
+fn read_le_u64(bytes: &[u8]) -> u64 {
+    u64::from_le_bytes(bytes[..8].try_into().unwrap())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         build_bpb, build_directory_sector, build_fat_sector, build_fsinfo, build_mbr,
-        confirmation_matches, fat32_directory_sector_is_empty, fat32_volume_state, fat_layout,
-        fat_name, is_libraryos_volume, mbr_partition, mbr_partition_overlaps, media_rejection,
-        parse_fat32_geometry, parse_number, partition_bounds_valid, partition_table_is_empty,
-        put_fat_entry, put_u32, Disk, Fat32State, Plan, DISK_SECTORS, EMPTY_DISK,
-        FAT_BACKUP_SECTOR, FAT_DIRECTORY_CLUSTERS, FAT_FSINFO_SECTOR, FAT_LIBOS_CLUSTER,
-        FAT_RESERVED_SECTORS, FAT_ROOT_CLUSTER, PARTITION_LBA, PARTITION_SECTORS, SECTOR_SIZE,
+        confirmation_matches, crc32, fat32_directory_sector_is_empty, fat32_volume_state,
+        fat_layout, fat_name, is_libraryos_volume, mbr_partition, mbr_partition_overlaps,
+        media_rejection, parse_fat32_geometry, parse_gpt_disk, parse_number,
+        partition_bounds_valid, partition_table_is_empty, protective_mbr_valid, put_fat_entry,
+        put_u32, Disk, Fat32State, Plan, DISK_SECTORS, EMPTY_DISK, FAT_BACKUP_SECTOR,
+        FAT_DIRECTORY_CLUSTERS, FAT_FSINFO_SECTOR, FAT_LIBOS_CLUSTER, FAT_RESERVED_SECTORS,
+        FAT_ROOT_CLUSTER, GPT_EFI_SYSTEM_TYPE, MAX_GPT_PARTITIONS, PARTITION_LBA,
+        PARTITION_SECTORS, SECTOR_SIZE,
     };
     use crate::uefi::{BlockIoMedia, BlockIoProtocol, EFI_ERROR, EFI_SUCCESS};
     use std::collections::HashMap;
+    use std::sync::Mutex;
+
+    static IO_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     fn test_layout() -> super::FatLayout {
         fat_layout(PARTITION_SECTORS as u64).unwrap()
+    }
+
+    const TEST_GPT_DISK_SECTORS: u64 = 160 * 1024 * 1024 / SECTOR_SIZE as u64;
+    const TEST_GPT_ENTRY_COUNT: u32 = MAX_GPT_PARTITIONS as u32;
+    const TEST_GPT_ENTRY_SIZE: u32 = 128;
+    const TEST_GPT_PRIMARY_ENTRIES_LBA: u64 = 2;
+    const TEST_GPT_ARRAY_SECTORS: u64 =
+        (TEST_GPT_ENTRY_COUNT as usize * TEST_GPT_ENTRY_SIZE as usize / SECTOR_SIZE) as u64;
+    const TEST_GPT_FIRST_USABLE_LBA: u64 = TEST_GPT_PRIMARY_ENTRIES_LBA + TEST_GPT_ARRAY_SECTORS;
+    const TEST_GPT_BACKUP_HEADER_LBA: u64 = TEST_GPT_DISK_SECTORS - 1;
+    const TEST_GPT_BACKUP_ENTRIES_LBA: u64 = TEST_GPT_BACKUP_HEADER_LBA - TEST_GPT_ARRAY_SECTORS;
+    const TEST_GPT_LAST_USABLE_LBA: u64 = TEST_GPT_BACKUP_ENTRIES_LBA - 1;
+    const TEST_GPT_MSR_TYPE: [u8; 16] = [
+        0x16, 0xE3, 0xC9, 0x3E, 0x5C, 0x0B, 0xB8, 0x4D, 0x81, 0x7D, 0xF9, 0x2D, 0xF0, 0x02, 0x15,
+        0xAE,
+    ];
+
+    fn put_u64(output: &mut [u8], value: u64) {
+        output[..8].copy_from_slice(&value.to_le_bytes());
+    }
+
+    fn seal_test_gpt_header(header: &mut [u8; SECTOR_SIZE]) {
+        header[16..20].fill(0);
+        let header_size = u32::from_le_bytes(header[12..16].try_into().unwrap()) as usize;
+        let checksum = crc32(&header[..header_size]);
+        put_u32(&mut header[16..20], checksum);
+    }
+
+    fn test_gpt_header(
+        current_lba: u64,
+        backup_lba: u64,
+        entries_lba: u64,
+        entries_crc: u32,
+    ) -> [u8; SECTOR_SIZE] {
+        let mut header = [0u8; SECTOR_SIZE];
+        header[..8].copy_from_slice(b"EFI PART");
+        put_u32(&mut header[8..12], 0x0001_0000);
+        put_u32(&mut header[12..16], 92);
+        put_u64(&mut header[24..32], current_lba);
+        put_u64(&mut header[32..40], backup_lba);
+        put_u64(&mut header[40..48], TEST_GPT_FIRST_USABLE_LBA);
+        put_u64(&mut header[48..56], TEST_GPT_LAST_USABLE_LBA);
+        header[56..72].fill(0x5A);
+        put_u64(&mut header[72..80], entries_lba);
+        put_u32(&mut header[80..84], TEST_GPT_ENTRY_COUNT);
+        put_u32(&mut header[84..88], TEST_GPT_ENTRY_SIZE);
+        put_u32(&mut header[88..92], entries_crc);
+        seal_test_gpt_header(&mut header);
+        header
+    }
+
+    fn test_gpt_array() -> Vec<u8> {
+        let mut array = vec![0u8; TEST_GPT_ENTRY_COUNT as usize * TEST_GPT_ENTRY_SIZE as usize];
+        let partitions = [
+            (TEST_GPT_MSR_TYPE, 2048u64, 4095u64),
+            (GPT_EFI_SYSTEM_TYPE, 8192u64, 139263u64),
+            (GPT_EFI_SYSTEM_TYPE, 139264u64, 270335u64),
+        ];
+        for (index, (partition_type, first_lba, last_lba)) in partitions.into_iter().enumerate() {
+            let entry = &mut array[index * TEST_GPT_ENTRY_SIZE as usize..];
+            entry[..16].copy_from_slice(&partition_type);
+            entry[16..32].fill(0x80 + index as u8);
+            put_u64(&mut entry[32..40], first_lba);
+            put_u64(&mut entry[40..48], last_lba);
+        }
+        array
+    }
+
+    fn insert_test_gpt_array(
+        sectors: &mut HashMap<u64, [u8; SECTOR_SIZE]>,
+        start_lba: u64,
+        array: &[u8],
+    ) {
+        for index in 0..TEST_GPT_ARRAY_SECTORS as usize {
+            let offset = index * SECTOR_SIZE;
+            let mut sector = [0u8; SECTOR_SIZE];
+            sector.copy_from_slice(&array[offset..offset + SECTOR_SIZE]);
+            sectors.insert(start_lba + index as u64, sector);
+        }
+    }
+
+    fn replace_test_gpt_arrays(sectors: &mut HashMap<u64, [u8; SECTOR_SIZE]>, array: &[u8]) {
+        let entries_crc = crc32(array);
+        insert_test_gpt_array(sectors, TEST_GPT_PRIMARY_ENTRIES_LBA, array);
+        insert_test_gpt_array(sectors, TEST_GPT_BACKUP_ENTRIES_LBA, array);
+        for lba in [1, TEST_GPT_BACKUP_HEADER_LBA] {
+            let entries_lba = if lba == 1 {
+                TEST_GPT_PRIMARY_ENTRIES_LBA
+            } else {
+                TEST_GPT_BACKUP_ENTRIES_LBA
+            };
+            let header = test_gpt_header(
+                lba,
+                if lba == 1 {
+                    TEST_GPT_BACKUP_HEADER_LBA
+                } else {
+                    1
+                },
+                entries_lba,
+                entries_crc,
+            );
+            sectors.insert(lba, header);
+        }
+    }
+
+    fn test_gpt_fixture() -> HashMap<u64, [u8; SECTOR_SIZE]> {
+        let mut sectors = HashMap::new();
+        let mut mbr = [0u8; SECTOR_SIZE];
+        mbr[450] = 0xEE;
+        put_u32(&mut mbr[454..458], 1);
+        put_u32(&mut mbr[458..462], TEST_GPT_DISK_SECTORS as u32 - 1);
+        mbr[510..512].copy_from_slice(&[0x55, 0xAA]);
+        sectors.insert(0, mbr);
+        let array = test_gpt_array();
+        let entries_crc = crc32(&array);
+        sectors.insert(
+            1,
+            test_gpt_header(
+                1,
+                TEST_GPT_BACKUP_HEADER_LBA,
+                TEST_GPT_PRIMARY_ENTRIES_LBA,
+                entries_crc,
+            ),
+        );
+        sectors.insert(
+            TEST_GPT_BACKUP_HEADER_LBA,
+            test_gpt_header(
+                TEST_GPT_BACKUP_HEADER_LBA,
+                1,
+                TEST_GPT_BACKUP_ENTRIES_LBA,
+                entries_crc,
+            ),
+        );
+        insert_test_gpt_array(&mut sectors, TEST_GPT_PRIMARY_ENTRIES_LBA, &array);
+        insert_test_gpt_array(&mut sectors, TEST_GPT_BACKUP_ENTRIES_LBA, &array);
+        sectors
+    }
+
+    struct GptMockDisk {
+        sectors: HashMap<u64, [u8; SECTOR_SIZE]>,
+        fail_lba: Option<u64>,
+    }
+
+    static mut GPT_MOCK_DISK: Option<GptMockDisk> = None;
+
+    unsafe extern "win64" fn gpt_mock_read_blocks(
+        _protocol: *mut BlockIoProtocol,
+        _media_id: u32,
+        lba: u64,
+        buffer_size: usize,
+        buffer: *mut std::ffi::c_void,
+    ) -> usize {
+        if buffer_size % SECTOR_SIZE != 0 {
+            return EFI_ERROR;
+        }
+        let mock = unsafe {
+            (&raw mut GPT_MOCK_DISK)
+                .as_mut()
+                .and_then(|slot| slot.as_mut())
+                .unwrap()
+        };
+        if mock.fail_lba == Some(lba) {
+            return EFI_ERROR;
+        }
+        let output = buffer.cast::<u8>();
+        for index in 0..buffer_size / SECTOR_SIZE {
+            let sector = mock
+                .sectors
+                .get(&(lba + index as u64))
+                .copied()
+                .unwrap_or([0; SECTOR_SIZE]);
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    sector.as_ptr(),
+                    output.add(index * SECTOR_SIZE),
+                    SECTOR_SIZE,
+                );
+            }
+        }
+        EFI_SUCCESS
+    }
+
+    unsafe extern "win64" fn gpt_mock_reset(
+        _protocol: *mut BlockIoProtocol,
+        _extended: bool,
+    ) -> usize {
+        EFI_SUCCESS
+    }
+
+    unsafe extern "win64" fn gpt_mock_write_blocks(
+        _protocol: *mut BlockIoProtocol,
+        _media_id: u32,
+        _lba: u64,
+        _buffer_size: usize,
+        _buffer: *mut std::ffi::c_void,
+    ) -> usize {
+        EFI_ERROR
+    }
+
+    unsafe extern "win64" fn gpt_mock_flush_blocks(_protocol: *mut BlockIoProtocol) -> usize {
+        EFI_SUCCESS
+    }
+
+    fn parse_test_gpt_disk(
+        sectors: HashMap<u64, [u8; SECTOR_SIZE]>,
+        fail_lba: Option<u64>,
+    ) -> Result<super::GptTable, &'static str> {
+        let mut media = EMPTY_DISK.media;
+        media.media_present = true;
+        media.block_size = SECTOR_SIZE as u32;
+        media.media_id = 1;
+        media.last_block = TEST_GPT_DISK_SECTORS - 1;
+        let mut protocol = BlockIoProtocol {
+            revision: 0,
+            media: &mut media,
+            reset: gpt_mock_reset,
+            read_blocks: gpt_mock_read_blocks,
+            write_blocks: gpt_mock_write_blocks,
+            flush_blocks: gpt_mock_flush_blocks,
+        };
+        let disk = Disk {
+            number: 1,
+            protocol: &mut protocol,
+            media: BlockIoMedia {
+                media_id: 1,
+                ..media
+            },
+        };
+        unsafe {
+            GPT_MOCK_DISK = Some(GptMockDisk { sectors, fail_lba });
+        }
+        parse_gpt_disk(disk)
     }
 
     #[test]
@@ -1622,6 +2216,194 @@ mod tests {
         assert!(is_libraryos_volume(&sector));
         sector[82] = b'X';
         assert!(!is_libraryos_volume(&sector));
+    }
+
+    #[test]
+    fn gpt_parser_accepts_valid_primary_and_backup_metadata() {
+        let _io_guard = IO_TEST_LOCK.lock().unwrap();
+        assert_eq!(crc32(b"123456789"), 0xCBF4_3926);
+        let sectors = test_gpt_fixture();
+        assert!(protective_mbr_valid(&sectors[&0], TEST_GPT_DISK_SECTORS));
+        let table = parse_test_gpt_disk(sectors, None).unwrap();
+        assert_eq!(table.header.entry_count, TEST_GPT_ENTRY_COUNT);
+        assert_eq!(table.header.entry_size, TEST_GPT_ENTRY_SIZE);
+        assert_eq!(table.header.entries_lba, TEST_GPT_PRIMARY_ENTRIES_LBA);
+        assert_eq!(table.header.first_usable_lba, TEST_GPT_FIRST_USABLE_LBA);
+        assert_eq!(table.header.last_usable_lba, TEST_GPT_LAST_USABLE_LBA);
+        assert_eq!(table.partitions[0].partition_type, TEST_GPT_MSR_TYPE);
+        assert_eq!(table.partitions[0].first_lba, 2048);
+        assert_eq!(table.partitions[0].last_lba, 4095);
+        assert_eq!(table.partitions[1].partition_type, GPT_EFI_SYSTEM_TYPE);
+        assert_eq!(table.partitions[1].first_lba, 8192);
+        assert_eq!(table.partitions[1].last_lba, 139263);
+        assert_eq!(table.partitions[2].partition_type, GPT_EFI_SYSTEM_TYPE);
+        assert_eq!(table.partitions[2].first_lba, 139264);
+        assert_eq!(table.partitions[2].last_lba, 270335);
+        assert_eq!(table.partitions[3].partition_type, [0; 16]);
+    }
+
+    #[test]
+    fn gpt_parser_rejects_corrupt_headers_and_partition_arrays() {
+        let _io_guard = IO_TEST_LOCK.lock().unwrap();
+        let valid = test_gpt_fixture();
+
+        let mut sectors = valid.clone();
+        sectors.get_mut(&1).unwrap()[56] ^= 1;
+        assert_eq!(
+            parse_test_gpt_disk(sectors, None).err(),
+            Some("GPT header CRC mismatch")
+        );
+
+        let mut sectors = valid.clone();
+        sectors.get_mut(&TEST_GPT_BACKUP_HEADER_LBA).unwrap()[56] ^= 1;
+        assert_eq!(
+            parse_test_gpt_disk(sectors, None).err(),
+            Some("GPT header CRC mismatch")
+        );
+
+        let mut sectors = valid.clone();
+        sectors.get_mut(&TEST_GPT_PRIMARY_ENTRIES_LBA).unwrap()[16] ^= 1;
+        assert_eq!(
+            parse_test_gpt_disk(sectors, None).err(),
+            Some("primary GPT partition array CRC mismatch")
+        );
+
+        let mut sectors = valid.clone();
+        sectors.get_mut(&TEST_GPT_BACKUP_ENTRIES_LBA).unwrap()[16] ^= 1;
+        assert_eq!(
+            parse_test_gpt_disk(sectors, None).err(),
+            Some("backup GPT partition array does not match primary")
+        );
+
+        let mut sectors = valid.clone();
+        let mut backup_header = sectors[&TEST_GPT_BACKUP_HEADER_LBA];
+        backup_header[56] ^= 1;
+        seal_test_gpt_header(&mut backup_header);
+        sectors.insert(TEST_GPT_BACKUP_HEADER_LBA, backup_header);
+        assert_eq!(
+            parse_test_gpt_disk(sectors, None).err(),
+            Some("primary and backup GPT metadata differ")
+        );
+    }
+
+    #[test]
+    fn gpt_parser_rejects_invalid_partition_bounds_and_overlaps() {
+        let _io_guard = IO_TEST_LOCK.lock().unwrap();
+        let mut sectors = test_gpt_fixture();
+        let mut array = test_gpt_array();
+        let target = 2 * TEST_GPT_ENTRY_SIZE as usize;
+        put_u64(
+            &mut array[target + 32..target + 40],
+            TEST_GPT_FIRST_USABLE_LBA - 1,
+        );
+        replace_test_gpt_arrays(&mut sectors, &array);
+        assert_eq!(
+            parse_test_gpt_disk(sectors, None).err(),
+            Some("invalid GPT partition bounds or GUID")
+        );
+
+        let mut sectors = test_gpt_fixture();
+        let mut array = test_gpt_array();
+        let target = 2 * TEST_GPT_ENTRY_SIZE as usize;
+        put_u64(&mut array[target + 32..target + 40], 8192);
+        replace_test_gpt_arrays(&mut sectors, &array);
+        assert_eq!(
+            parse_test_gpt_disk(sectors, None).err(),
+            Some("overlapping GPT partitions")
+        );
+
+        let mut sectors = test_gpt_fixture();
+        let mut array = test_gpt_array();
+        let target = 2 * TEST_GPT_ENTRY_SIZE as usize;
+        array[target + 16..target + 32].fill(0);
+        replace_test_gpt_arrays(&mut sectors, &array);
+        assert_eq!(
+            parse_test_gpt_disk(sectors, None).err(),
+            Some("invalid GPT partition bounds or GUID")
+        );
+
+        let mut sectors = test_gpt_fixture();
+        let mut array = test_gpt_array();
+        array[3 * TEST_GPT_ENTRY_SIZE as usize + 16] = 1;
+        replace_test_gpt_arrays(&mut sectors, &array);
+        assert_eq!(
+            parse_test_gpt_disk(sectors, None).err(),
+            Some("unused GPT partition entry is not empty")
+        );
+    }
+
+    #[test]
+    fn gpt_parser_rejects_invalid_layouts_and_unreadable_sectors() {
+        let _io_guard = IO_TEST_LOCK.lock().unwrap();
+        let mut mbr = [0u8; SECTOR_SIZE];
+        mbr[450] = 0xEE;
+        put_u32(&mut mbr[454..458], 1);
+        put_u32(&mut mbr[458..462], TEST_GPT_DISK_SECTORS as u32 - 2);
+        mbr[510..512].copy_from_slice(&[0x55, 0xAA]);
+        assert!(!protective_mbr_valid(&mbr, TEST_GPT_DISK_SECTORS));
+        mbr[458..462].copy_from_slice(&(TEST_GPT_DISK_SECTORS as u32 - 1).to_le_bytes());
+        mbr[466] = 0x07;
+        assert!(!protective_mbr_valid(&mbr, TEST_GPT_DISK_SECTORS));
+
+        let mut sectors = test_gpt_fixture();
+        let mut primary_header = sectors[&1];
+        put_u32(&mut primary_header[12..16], 91);
+        seal_test_gpt_header(&mut primary_header);
+        sectors.insert(1, primary_header);
+        assert_eq!(
+            parse_test_gpt_disk(sectors, None).err(),
+            Some("invalid GPT header size")
+        );
+
+        let mut sectors = test_gpt_fixture();
+        let mut primary_header = sectors[&1];
+        put_u32(&mut primary_header[80..84], MAX_GPT_PARTITIONS as u32 + 1);
+        seal_test_gpt_header(&mut primary_header);
+        sectors.insert(1, primary_header);
+        assert_eq!(
+            parse_test_gpt_disk(sectors, None).err(),
+            Some("unsupported GPT partition count")
+        );
+
+        let mut sectors = test_gpt_fixture();
+        let mut primary_header = sectors[&1];
+        put_u32(&mut primary_header[84..88], 96);
+        seal_test_gpt_header(&mut primary_header);
+        sectors.insert(1, primary_header);
+        assert_eq!(
+            parse_test_gpt_disk(sectors, None).err(),
+            Some("invalid GPT partition entry size")
+        );
+
+        let mut sectors = test_gpt_fixture();
+        let mut primary_header = sectors[&1];
+        put_u64(&mut primary_header[72..80], 1);
+        seal_test_gpt_header(&mut primary_header);
+        sectors.insert(1, primary_header);
+        assert_eq!(
+            parse_test_gpt_disk(sectors, None).err(),
+            Some("invalid GPT partition array bounds")
+        );
+
+        let valid = test_gpt_fixture();
+        for lba in [
+            0,
+            1,
+            TEST_GPT_PRIMARY_ENTRIES_LBA,
+            TEST_GPT_BACKUP_HEADER_LBA,
+            TEST_GPT_BACKUP_ENTRIES_LBA,
+        ] {
+            assert_eq!(
+                parse_test_gpt_disk(valid.clone(), Some(lba)).err(),
+                Some(match lba {
+                    0 => "cannot read protective MBR",
+                    1 => "cannot read primary GPT header",
+                    TEST_GPT_BACKUP_HEADER_LBA => "cannot read backup GPT header",
+                    TEST_GPT_BACKUP_ENTRIES_LBA => "cannot read backup GPT partition array",
+                    _ => "cannot read primary GPT partition array",
+                })
+            );
+        }
     }
 
     #[test]
@@ -1847,6 +2629,8 @@ mod tests {
     #[test]
     fn empty_fat32_detection_rejects_files_allocations_and_divergent_copies() {
         use std::ffi::c_void;
+
+        let _io_guard = IO_TEST_LOCK.lock().unwrap();
 
         struct MockDisk {
             sectors: HashMap<u64, [u8; SECTOR_SIZE]>,

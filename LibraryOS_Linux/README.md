@@ -121,8 +121,8 @@ bash build.sh
 
 - `target/x86_64-unknown-uefi/release/libraryos.efi`：UEFI PE32+ 應用程式。
 - `build/init`：預設靜態 Linux x86_64 ELF 範例。
-- `build/LibraryOS.img`：MBR + 64 MiB FAT32 EFI System Partition。
-- `build/LibraryOS.iso`：ISO9660，內嵌 16 MiB FAT16 ESP 作為 OVMF El Torito boot image，並在根目錄提供完整的 `LIBRARYOS.IMG;1`（內容等同 FAT32 的 `LibraryOS.img`）。
+- `build/LibraryOS.img`：MBR + 64 MiB FAT32 EFI System Partition，保留給舊式 x86_64 UEFI。
+- `build/LibraryOS.iso`：ISO9660，內嵌 16 MiB FAT16 ESP 作為 OVMF El Torito boot image，並在根目錄提供完整的 `LIBRARYOS.IMG;1`（內容等同 FAT32 的 `LibraryOS.img`）。ISO／IMG 的 live installer 可另外安裝到既有 GPT 或 MBR ESP。
 - `build/staging/`：與 ESP 內容相同的檔案樹。
 
 只執行 `cargo build --release` 也會編譯 EFI 和內嵌的 init ELF，但不會打包磁碟 / ISO。
@@ -142,22 +142,25 @@ Select volume, disk, or cancel: volume
 
 ### 安裝到既有 EFI 磁碟區
 
-Volume mode 類似 Windows 的「安裝到分割區」：保留 MBR 與所有無關分割區，只清除明確選取的空白 EFI System Partition。安裝器會列出偵測到的 MBR 磁碟區、容量與拒絕原因，例如：
+Volume mode 類似 Windows 的「安裝到分割區」：現代 x86_64 UEFI 以 **GPT** 為主要支援，同時保留 **MBR primary partition** 給舊式 64-bit UEFI 電腦。安裝器只清除明確選取的空白 EFI System Partition，保留分割表與所有無關分割區。它會列出偵測到的 GPT／MBR 磁碟區、容量與拒絕原因，例如：
 
 ```text
-Detected MBR volumes:
-  1: disk 1, partition 2, 512 MiB - eligible empty FAT32 EFI volume
-  2: disk 2, partition 1, 128 MiB - volume contains data
+Detected GPT/MBR volumes:
+  1: disk 1, partition 1, GPT, 1 MiB - not an EFI System partition
+  2: disk 1, partition 2, GPT, 64 MiB - volume contains data
+  3: disk 1, partition 3, GPT, 64 MiB - eligible empty FAT32 EFI volume
 Available target volumes:
-  1: disk 1, partition 2, 512 MiB - eligible
+  3: disk 1, partition 3, GPT, 64 MiB - eligible
 Only the selected volume will be erased.
-Select a volume number, or type cancel: 1
-Type ERASE VOLUME 1 exactly to confirm: ERASE VOLUME 1
+Select a volume number, or type cancel: 3
+Type ERASE VOLUME 3 exactly to confirm: ERASE VOLUME 3
 Installing LibraryOS...
 LibraryOS: installation complete
 ```
 
-Volume mode 只接受 MBR 內型別為 `0xEF`、已格式化為 FAT32、且沒有檔案的既有分割區。FAT 必須只配置 root cluster，root directory 只能有 volume label、`.`、`..` 或已刪除項目；有任何檔案、其他已配置 cluster、FAT 副本不一致或無效幾何都會拒絕。分割區至少 64 MiB，安裝器會依實際容量重新計算 FAT 大小，而不強制使用 64 MiB；超過目前 FAT32 配置上限的磁碟區會在選單中直接標記為不支援。
+Volume mode 只接受 MBR 型別 `0xEF` 或 GPT EFI System Partition GUID（`C12A7328-F81F-11D2-BA4B-00A0C93EC93B`）、已格式化為 FAT32、且沒有檔案的既有分割區。FAT 必須只配置 root cluster，root directory 只能有 volume label、`.`、`..` 或已刪除項目；有任何檔案、其他已配置 cluster、FAT 副本不一致或無效幾何都會拒絕。Windows／系統 ESP 若有資料，只會列為拒絕，不會成為安裝目標。分割區至少 64 MiB，安裝器會依實際容量重新計算 FAT 大小，而不強制使用 64 MiB；超過目前 FAT32 配置上限的磁碟區會在選單中直接標記為不支援。
+
+GPT 磁碟仍必須有標準 protective MBR（LBA 0 的 `0xEE` 項目），但安裝器不會把 GPT 當成 MBR 磁碟，也不會建立 hybrid MBR partition。安裝前會驗證 protective MBR、primary／backup GPT headers、header CRC32、partition-entry array CRC32、兩份 array 完全一致、可用 LBA 範圍、partition GUID 與邊界，以及分割區不重疊。目前支援最多 128 個 GPT partition entries；invalid GPT 會整顆磁碟拒絕，不嘗試修復或改寫 GPT metadata。
 
 完成後移除安裝媒體，從 UEFI 開機選單選擇目標 EFI 磁碟區；目標同樣會先進入 live shell，輸入 `run-init` 才離開 UEFI、執行 `/init` 並進入核心 shell。安裝器寫入標準 fallback path `\EFI\BOOT\BOOTX64.EFI`，但不建立 UEFI `Boot####` variable；若主機韌體沒有自動列出 target，請在 firmware setup 中手動選擇該 EFI 檔案。兩種模式都會複製 `/EFI/BOOT/BOOTX64.EFI`、`/LIBOS/INIT` 及 `/LIBOS` 中的 shared libraries。
 
@@ -178,8 +181,8 @@ LibraryOS: installation complete
 
 安全限制：
 
-- Volume mode **不會寫入 MBR LBA 0**，所有檔案系統寫入都限制在選取分割區的 LBA 範圍內；MBR 或其他分割區保留不變。
-- Volume mode 支援 MBR primary partition；偵測到 GPT protective partition (`0xEE`) 或 GPT header 會拒絕整顆磁碟，不嘗試修改 GPT 或 protective MBR。與其他 MBR primary partition 重疊的候選分割區也會拒絕。
+- Volume mode **不會寫入 LBA 0 或 GPT metadata**，所有檔案系統寫入都限制在選取分割區的 LBA 範圍內。protective MBR、primary／backup GPT headers、兩份 partition-entry arrays、MBR 與其他分割區都保留不變；與其他 MBR primary partition 重疊的候選分割區也會拒絕。
+- GPT 與 MBR volume mode 都只支援空白 FAT32 EFI partition。Disk mode 仍建立 MBR + 64 MiB FAT32 ESP，`LibraryOS.img` 也維持 MBR 格式，讓不支援 GPT 的舊式 x86_64 UEFI 電腦仍可開機；GPT volume mode 不會把既有 GPT 磁碟轉成 MBR。
 - Disk mode 需要至少 65 MiB 的空白整顆磁碟；Volume mode 要求選取的分割區至少 64 MiB。兩者都只接受可寫入、512-byte block、I/O alignment 不超過 4096 bytes 的媒體。
 - `install` 會列出偵測結果與拒絕原因；LibraryOS 開機媒體及裝有 LibraryOS 的磁碟會受到保護。**永遠不要選擇 Windows 系統碟或開機碟。**
 - Volume mode 必須輸入完全相符的 `ERASE VOLUME <編號>`；Disk mode 必須輸入 `ERASE <編號>`。輸入 `cancel` 或不符的確認文字會取消，尚未寫入任何資料。
