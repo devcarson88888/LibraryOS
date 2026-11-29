@@ -14,7 +14,7 @@ MODE="${1:-build}"
 
 usage() {
     printf 'Usage: bash build.sh [build|run|test]\n'
-    printf '  build  Build EFI, init ELF, FAT16 ESP disk and El Torito ISO\n'
+    printf '  build  Build EFI, init ELF, FAT32 ESP disk and El Torito ISO\n'
     printf '  run    Build, then boot the ESP disk in QEMU + OVMF\n'
     printf '  test   Build, then run a QEMU smoke test and check output markers\n'
     printf '\nEnvironment: OVMF_CODE, OVMF_VARS, LIBRARYOS_BOOT=disk|iso\n'

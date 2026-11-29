@@ -9,18 +9,25 @@ const PARTITION_SECTORS: u32 = 64 * 1024 * 1024 / SECTOR_SIZE as u32;
 const PARTITION_BYTES: usize = PARTITION_SECTORS as usize * SECTOR_SIZE;
 const DISK_SECTORS: u32 = PARTITION_LBA + PARTITION_SECTORS;
 
-const FAT_RESERVED_SECTORS: usize = 1;
+const FAT_RESERVED_SECTORS: usize = 32;
 const FAT_COPIES: usize = 2;
-const FAT_ROOT_ENTRIES: usize = 512;
-const FAT_ROOT_SECTORS: usize = FAT_ROOT_ENTRIES * 32 / SECTOR_SIZE;
-const FAT_SECTORS_PER_CLUSTER: usize = 4;
+const FAT_SECTORS_PER_CLUSTER: usize = 1;
 const FAT_CLUSTER_BYTES: usize = SECTOR_SIZE * FAT_SECTORS_PER_CLUSTER;
-const FAT_FAT_SECTORS: usize = 128;
+const FAT_FAT_SECTORS: usize = 1009;
+const FAT_FSINFO_SECTOR: usize = 1;
+const FAT_BACKUP_SECTOR: usize = 6;
+const FAT_BACKUP_FSINFO_SECTOR: usize = 7;
+const FAT_ROOT_CLUSTER: u32 = 2;
+const FAT_EFI_CLUSTER: u32 = 3;
+const FAT_BOOT_CLUSTER: u32 = 4;
+const FAT_LIBOS_CLUSTER: u32 = 5;
+const FAT_DIRECTORY_CLUSTERS: usize = 8;
+const FAT_LIBOS_DIRECTORY_CLUSTERS: usize = FAT_DIRECTORY_CLUSTERS - 3;
 const FAT_DATA_START_SECTOR: usize =
-    FAT_RESERVED_SECTORS + FAT_COPIES * FAT_FAT_SECTORS + FAT_ROOT_SECTORS;
+    FAT_RESERVED_SECTORS + FAT_COPIES * FAT_FAT_SECTORS;
 const FAT_DATA_CLUSTERS: usize =
     (PARTITION_SECTORS as usize - FAT_DATA_START_SECTOR) / FAT_SECTORS_PER_CLUSTER;
-const FAT_DIRECTORY_CLUSTERS: usize = 3;
+const FAT_FIRST_FILE_CLUSTER: u32 = FAT_ROOT_CLUSTER + FAT_DIRECTORY_CLUSTERS as u32;
 
 const ISO_SECTOR_SIZE: usize = 2048;
 const ISO_PVD_LBA: u32 = 16;
@@ -228,7 +235,7 @@ fn validate_inputs(boot: &[u8], init: &[u8], extras: &[ExtraFile]) -> ToolResult
     }
     if needed > (FAT_DATA_CLUSTERS - FAT_DIRECTORY_CLUSTERS) as u32 {
         return Err(format!(
-            "inputs need {needed} data clusters, but the 64 MiB FAT16 ESP has only {} available",
+            "inputs need {needed} data clusters, but the 64 MiB FAT32 ESP has only {} available",
             FAT_DATA_CLUSTERS - FAT_DIRECTORY_CLUSTERS
         ));
     }
@@ -259,22 +266,28 @@ fn build_fat_image_with_extras(
         "FAT data area lies outside the partition",
     )?;
     require(
-        FAT_DATA_CLUSTERS >= 4085 && FAT_DATA_CLUSTERS < 65_525,
-        "computed FAT cluster count is outside the FAT16 range",
+        FAT_DATA_CLUSTERS >= 65_525 && FAT_DATA_CLUSTERS < 0x0FFF_FFF5,
+        "computed FAT cluster count is outside the FAT32 range",
     )?;
     require(
-        (FAT_DATA_CLUSTERS + 2) * 2 <= FAT_FAT_SECTORS * SECTOR_SIZE,
+        (FAT_DATA_CLUSTERS + 2) * 4 <= FAT_FAT_SECTORS * SECTOR_SIZE,
         "FAT is too small for its data clusters",
     )?;
+    require(
+        extras.len() + 3 <= FAT_LIBOS_DIRECTORY_CLUSTERS * 16,
+        "LIBOS directory does not fit in its FAT clusters",
+    )?;
 
-    let boot_clusters = clusters_for(boot.len())? as usize;
-    let init_clusters = clusters_for(init.len())? as usize;
-    let mut next_cluster = FAT_DIRECTORY_CLUSTERS as u32 + 2 + boot_clusters as u32;
+    let boot_clusters = clusters_for(boot.len())?;
+    let init_clusters = clusters_for(init.len())?;
+    let mut next_cluster = FAT_FIRST_FILE_CLUSTER;
+    let boot_start = next_cluster;
+    next_cluster += boot_clusters;
     let init_start = next_cluster;
-    next_cluster += init_clusters as u32;
+    next_cluster += init_clusters;
     require(
         next_cluster <= FAT_DATA_CLUSTERS as u32 + 2,
-        "files do not fit in the FAT16 data area",
+        "files do not fit in the FAT32 data area",
     )?;
 
     let mut disk = vec![0_u8; DISK_SECTORS as usize * SECTOR_SIZE];
@@ -286,35 +299,37 @@ fn build_fat_image_with_extras(
     )?;
 
     build_mbr(&mut mbr_area[..SECTOR_SIZE]);
-    build_bpb(&mut partition[..SECTOR_SIZE]);
+    build_bpb(&mut partition[..SECTOR_SIZE], PARTITION_LBA);
 
     let fat_offset = FAT_RESERVED_SECTORS * SECTOR_SIZE;
-    let fat_bytes = FAT_FAT_SECTORS * SECTOR_SIZE;
-    let root_offset = (FAT_RESERVED_SECTORS + FAT_COPIES * FAT_FAT_SECTORS) * SECTOR_SIZE;
     let data_offset = FAT_DATA_START_SECTOR * SECTOR_SIZE;
     require(
-        fat_offset + FAT_COPIES * fat_bytes <= root_offset
-            && root_offset + FAT_ROOT_SECTORS * SECTOR_SIZE <= data_offset
-            && data_offset <= partition.len(),
+        data_offset <= partition.len(),
         "internal error: invalid FAT layout offsets",
     )?;
 
     for copy in 0..FAT_COPIES {
-        let base = fat_offset + copy * fat_bytes;
-        write_fat_entry(partition, base, 0, 0xFFF8)?;
-        write_fat_entry(partition, base, 1, 0xFFFF)?;
-    }
-
-    // Clusters 2, 3, and 4 hold EFI, BOOT, and LIBOS respectively.
-    for cluster in 2..FAT_DIRECTORY_CLUSTERS as u16 + 2 {
-        write_fat_chain_entry(partition, fat_offset, cluster, 0xFFFF)?;
+        let base = fat_offset + copy * FAT_FAT_SECTORS * SECTOR_SIZE;
+        write_fat_entry(partition, base, 0, 0x0FFF_FFF8)?;
+        write_fat_entry(partition, base, 1, 0x0FFF_FFFF)?;
+        for cluster in FAT_ROOT_CLUSTER..=FAT_BOOT_CLUSTER {
+            write_fat_entry(partition, base, cluster as usize, 0x0FFF_FFFF)?;
+        }
+        for cluster in FAT_LIBOS_CLUSTER..FAT_LIBOS_CLUSTER + FAT_LIBOS_DIRECTORY_CLUSTERS as u32 {
+            let value = if cluster + 1 == FAT_LIBOS_CLUSTER + FAT_LIBOS_DIRECTORY_CLUSTERS as u32 {
+                0x0FFF_FFFF
+            } else {
+                cluster + 1
+            };
+            write_fat_entry(partition, base, cluster as usize, value)?;
+        }
     }
 
     write_file_chain(
         partition,
         fat_offset,
         data_offset,
-        2 + FAT_DIRECTORY_CLUSTERS as u32,
+        boot_start,
         boot,
         FAT_CLUSTER_BYTES,
         FAT_DATA_CLUSTERS,
@@ -341,38 +356,38 @@ fn build_fat_image_with_extras(
         next_cluster += clusters_for(extra.data.len())?;
     }
 
-    let mut root = vec![0_u8; FAT_ROOT_SECTORS * SECTOR_SIZE];
+    write_fsinfo(partition, next_cluster)?;
+    backup_reserved_sectors(partition)?;
+
+    let mut root = vec![0_u8; FAT_CLUSTER_BYTES];
     let mut efi_dir = vec![0_u8; FAT_CLUSTER_BYTES];
     let mut boot_dir = vec![0_u8; FAT_CLUSTER_BYTES];
-    let mut libos_dir = vec![0_u8; FAT_CLUSTER_BYTES];
+    let mut libos_dir = vec![0_u8; FAT_LIBOS_DIRECTORY_CLUSTERS * FAT_CLUSTER_BYTES];
 
     put_entry(&mut root, 0, fat_entry(*b"LIBRARYOS  ", 0x08, 0, 0));
-    put_entry(&mut root, 32, fat_entry(*b"EFI        ", 0x10, 2, 0));
-    put_entry(&mut root, 64, fat_entry(*b"LIBOS      ", 0x10, 4, 0));
+    put_entry(&mut root, 32, fat_entry(*b".          ", 0x10, FAT_ROOT_CLUSTER, 0));
+    put_entry(&mut root, 64, fat_entry(*b"..         ", 0x10, 0, 0));
+    put_entry(&mut root, 96, fat_entry(*b"EFI        ", 0x10, FAT_EFI_CLUSTER, 0));
+    put_entry(&mut root, 128, fat_entry(*b"LIBOS      ", 0x10, FAT_LIBOS_CLUSTER, 0));
 
-    put_entry(&mut efi_dir, 0, fat_entry(*b".          ", 0x10, 2, 0));
-    put_entry(&mut efi_dir, 32, fat_entry(*b"..         ", 0x10, 0, 0));
-    put_entry(&mut efi_dir, 64, fat_entry(*b"BOOT       ", 0x10, 3, 0));
+    put_entry(&mut efi_dir, 0, fat_entry(*b".          ", 0x10, FAT_EFI_CLUSTER, 0));
+    put_entry(&mut efi_dir, 32, fat_entry(*b"..         ", 0x10, FAT_ROOT_CLUSTER, 0));
+    put_entry(&mut efi_dir, 64, fat_entry(*b"BOOT       ", 0x10, FAT_BOOT_CLUSTER, 0));
 
-    put_entry(&mut boot_dir, 0, fat_entry(*b".          ", 0x10, 3, 0));
-    put_entry(&mut boot_dir, 32, fat_entry(*b"..         ", 0x10, 2, 0));
+    put_entry(&mut boot_dir, 0, fat_entry(*b".          ", 0x10, FAT_BOOT_CLUSTER, 0));
+    put_entry(&mut boot_dir, 32, fat_entry(*b"..         ", 0x10, FAT_EFI_CLUSTER, 0));
     put_entry(
         &mut boot_dir,
         64,
-        fat_entry(
-            *b"BOOTX64 EFI",
-            0x20,
-            2 + FAT_DIRECTORY_CLUSTERS as u16,
-            boot.len() as u32,
-        ),
+        fat_entry(*b"BOOTX64 EFI", 0x20, boot_start, boot.len() as u32),
     );
 
-    put_entry(&mut libos_dir, 0, fat_entry(*b".          ", 0x10, 4, 0));
-    put_entry(&mut libos_dir, 32, fat_entry(*b"..         ", 0x10, 0, 0));
+    put_entry(&mut libos_dir, 0, fat_entry(*b".          ", 0x10, FAT_LIBOS_CLUSTER, 0));
+    put_entry(&mut libos_dir, 32, fat_entry(*b"..         ", 0x10, FAT_ROOT_CLUSTER, 0));
     put_entry(
         &mut libos_dir,
         64,
-        fat_entry(*b"INIT       ", 0x20, init_start as u16, init.len() as u32),
+        fat_entry(*b"INIT       ", 0x20, init_start, init.len() as u32),
     );
     let mut extra_entry_offset = 96;
     let mut extra_cluster = init_start + init_clusters as u32;
@@ -383,7 +398,7 @@ fn build_fat_image_with_extras(
             fat_entry(
                 extra.name,
                 0x20,
-                extra_cluster as u16,
+                extra_cluster,
                 extra.data.len() as u32,
             ),
         );
@@ -395,10 +410,20 @@ fn build_fat_image_with_extras(
         "LIBOS directory does not fit in its FAT cluster",
     )?;
 
-    partition[root_offset..root_offset + root.len()].copy_from_slice(&root);
-    write_cluster(partition, data_offset, 2, &efi_dir, FAT_CLUSTER_BYTES)?;
-    write_cluster(partition, data_offset, 3, &boot_dir, FAT_CLUSTER_BYTES)?;
-    write_cluster(partition, data_offset, 4, &libos_dir, FAT_CLUSTER_BYTES)?;
+    write_cluster(partition, data_offset, FAT_ROOT_CLUSTER, &root, FAT_CLUSTER_BYTES)?;
+    write_cluster(partition, data_offset, FAT_EFI_CLUSTER, &efi_dir, FAT_CLUSTER_BYTES)?;
+    write_cluster(partition, data_offset, FAT_BOOT_CLUSTER, &boot_dir, FAT_CLUSTER_BYTES)?;
+    for index in 0..FAT_LIBOS_DIRECTORY_CLUSTERS {
+        let begin = index * FAT_CLUSTER_BYTES;
+        let end = begin + FAT_CLUSTER_BYTES;
+        write_cluster(
+            partition,
+            data_offset,
+            FAT_LIBOS_CLUSTER + index as u32,
+            &libos_dir[begin..end],
+            FAT_CLUSTER_BYTES,
+        )?;
+    }
 
     require(
         mbr_area[510..512] == [0x55, 0xAA],
@@ -413,21 +438,26 @@ fn build_fat_image_with_extras(
             && partition[13] as usize == FAT_SECTORS_PER_CLUSTER
             && read_le_u16(&partition[14..16]) as usize == FAT_RESERVED_SECTORS
             && partition[16] as usize == FAT_COPIES
-            && read_le_u16(&partition[17..19]) as usize == FAT_ROOT_ENTRIES
-            && read_le_u16(&partition[22..24]) as usize == FAT_FAT_SECTORS
-            && read_le_u32(&partition[32..36]) == PARTITION_SECTORS,
+            && read_le_u16(&partition[17..19]) == 0
+            && read_le_u16(&partition[22..24]) == 0
+            && read_le_u32(&partition[36..40]) as usize == FAT_FAT_SECTORS
+            && read_le_u32(&partition[44..48]) == FAT_ROOT_CLUSTER
+            && read_le_u16(&partition[48..50]) as usize == FAT_FSINFO_SECTOR
+            && read_le_u16(&partition[50..52]) as usize == FAT_BACKUP_SECTOR
+            && read_le_u32(&partition[32..36]) == PARTITION_SECTORS as u32,
         "internal error: generated FAT BPB is inconsistent",
     )?;
 
     Ok(disk)
 }
 
-fn build_esp_image(boot: &[u8], init: &[u8], extras: &[ExtraFile]) -> ToolResult<Vec<u8>> {
+fn build_iso_esp_image(boot: &[u8], init: &[u8], extras: &[ExtraFile]) -> ToolResult<Vec<u8>> {
     const TOTAL_SECTORS: usize = 16 * 1024 * 1024 / SECTOR_SIZE;
     const FAT_SECTORS: usize = 128;
     const ROOT_ENTRIES: usize = 512;
     const ROOT_SECTORS: usize = ROOT_ENTRIES * 32 / SECTOR_SIZE;
-    const DATA_START: usize = FAT_RESERVED_SECTORS + FAT_COPIES * FAT_SECTORS + ROOT_SECTORS;
+    const RESERVED_SECTORS: usize = 1;
+    const DATA_START: usize = RESERVED_SECTORS + FAT_COPIES * FAT_SECTORS + ROOT_SECTORS;
     const DATA_CLUSTERS: usize = TOTAL_SECTORS - DATA_START;
 
     validate_inputs(boot, init, extras)?;
@@ -469,51 +499,41 @@ fn build_esp_image(boot: &[u8], init: &[u8], extras: &[ExtraFile]) -> ToolResult
     let init_start = boot_start + boot_clusters;
     let mut next_cluster = init_start + init_clusters;
     let mut esp = vec![0_u8; TOTAL_SECTORS * SECTOR_SIZE];
-    build_esp_bpb(
+    build_iso_bpb(
         &mut esp[..SECTOR_SIZE],
         TOTAL_SECTORS,
         FAT_SECTORS,
         ROOT_ENTRIES,
     );
 
-    let fat_offset = FAT_RESERVED_SECTORS * SECTOR_SIZE;
-    let root_offset = (FAT_RESERVED_SECTORS + FAT_COPIES * FAT_SECTORS) * SECTOR_SIZE;
+    let fat_offset = RESERVED_SECTORS * SECTOR_SIZE;
+    let root_offset = (RESERVED_SECTORS + FAT_COPIES * FAT_SECTORS) * SECTOR_SIZE;
     let data_offset = DATA_START * SECTOR_SIZE;
     for copy in 0..FAT_COPIES {
         let base = fat_offset + copy * FAT_SECTORS * SECTOR_SIZE;
-        write_fat_entry(&mut esp, base, 0, 0xFFF8)?;
-        write_fat_entry(&mut esp, base, 1, 0xFFFF)?;
+        write_fat16_entry(&mut esp, base, 0, 0xFFF8)?;
+        write_fat16_entry(&mut esp, base, 1, 0xFFFF)?;
         for cluster in 2..5 {
-            write_fat_entry(&mut esp, base, cluster, 0xFFFF)?;
+            write_fat16_entry(&mut esp, base, cluster, 0xFFFF)?;
         }
     }
 
-    write_file_chain(
-        &mut esp,
-        fat_offset,
-        data_offset,
-        boot_start,
-        boot,
-        SECTOR_SIZE,
-        DATA_CLUSTERS,
-    )?;
-    write_file_chain(
+    write_fat16_file_chain(&mut esp, fat_offset, data_offset, boot_start, boot, DATA_CLUSTERS)?;
+    write_fat16_file_chain(
         &mut esp,
         fat_offset,
         data_offset,
         init_start,
         init,
-        SECTOR_SIZE,
         DATA_CLUSTERS,
     )?;
     for extra in extras {
-        write_file_chain(
+        write_fat16_file_chain(
             &mut esp,
             fat_offset,
             data_offset,
             next_cluster,
             &extra.data,
-            SECTOR_SIZE,
             DATA_CLUSTERS,
         )?;
         next_cluster += sector_clusters(extra.data.len())?;
@@ -534,14 +554,14 @@ fn build_esp_image(boot: &[u8], init: &[u8], extras: &[ExtraFile]) -> ToolResult
     put_entry(
         &mut boot_dir,
         64,
-        fat_entry(*b"BOOTX64 EFI", 0x20, boot_start as u16, boot.len() as u32),
+        fat_entry(*b"BOOTX64 EFI", 0x20, boot_start, boot.len() as u32),
     );
     put_entry(&mut libos_dir, 0, fat_entry(*b".          ", 0x10, 4, 0));
     put_entry(&mut libos_dir, 32, fat_entry(*b"..         ", 0x10, 0, 0));
     put_entry(
         &mut libos_dir,
         64,
-        fat_entry(*b"INIT       ", 0x20, init_start as u16, init.len() as u32),
+        fat_entry(*b"INIT       ", 0x20, init_start, init.len() as u32),
     );
     let mut extra_entry_offset = 96;
     let mut extra_cluster = init_start + init_clusters;
@@ -552,7 +572,7 @@ fn build_esp_image(boot: &[u8], init: &[u8], extras: &[ExtraFile]) -> ToolResult
             fat_entry(
                 extra.name,
                 0x20,
-                extra_cluster as u16,
+                extra_cluster,
                 extra.data.len() as u32,
             ),
         );
@@ -580,39 +600,50 @@ fn build_esp_image(boot: &[u8], init: &[u8], extras: &[ExtraFile]) -> ToolResult
     Ok(esp)
 }
 
-fn build_esp_bpb(
-    boot_sector: &mut [u8],
-    total_sectors: usize,
-    fat_sectors: usize,
-    root_entries: usize,
-) {
-    require(
-        boot_sector.len() == SECTOR_SIZE,
-        "internal error: ESP boot-sector size",
-    )
-    .unwrap();
-    boot_sector[0..3].copy_from_slice(&[0xEB, 0x3C, 0x90]);
-    boot_sector[3..11].copy_from_slice(b"LIBRARY ");
-    put_le_u16(&mut boot_sector[11..13], SECTOR_SIZE as u16);
-    boot_sector[13] = 1;
-    put_le_u16(&mut boot_sector[14..16], FAT_RESERVED_SECTORS as u16);
-    boot_sector[16] = FAT_COPIES as u8;
-    put_le_u16(&mut boot_sector[17..19], root_entries as u16);
-    put_le_u16(&mut boot_sector[19..21], 0);
-    boot_sector[21] = 0xF8;
-    put_le_u16(&mut boot_sector[22..24], fat_sectors as u16);
-    put_le_u16(&mut boot_sector[24..26], 63);
-    put_le_u16(&mut boot_sector[26..28], 255);
-    put_le_u16(&mut boot_sector[28..30], 0);
-    put_le_u32(&mut boot_sector[32..36], total_sectors as u32);
-    boot_sector[36] = 0x80;
-    boot_sector[37] = 0;
-    boot_sector[38] = 0x29;
-    put_le_u32(&mut boot_sector[39..43], 0x4C49_4252);
-    boot_sector[43..54].copy_from_slice(b"LIBRARYOS  ");
-    boot_sector[54..62].copy_from_slice(b"FAT16   ");
-    boot_sector[510] = 0x55;
-    boot_sector[511] = 0xAA;
+fn write_fsinfo(volume: &mut [u8], next_free_cluster: u32) -> ToolResult<()> {
+    let sector = volume
+        .get_mut(FAT_FSINFO_SECTOR * SECTOR_SIZE..(FAT_FSINFO_SECTOR + 1) * SECTOR_SIZE)
+        .ok_or_else(|| "internal error: FSInfo sector is out of bounds".to_owned())?;
+    sector.fill(0);
+    put_le_u32(&mut sector[0..4], 0x4161_5252);
+    put_le_u32(&mut sector[484..488], 0x6141_7272);
+    let allocated = (FAT_DIRECTORY_CLUSTERS as u32)
+        .checked_add(next_free_cluster - FAT_FIRST_FILE_CLUSTER)
+        .ok_or_else(|| "FSInfo free-cluster count overflows".to_owned())?;
+    let free = (FAT_DATA_CLUSTERS as u32)
+        .checked_sub(allocated)
+        .ok_or_else(|| "FSInfo allocated-cluster count is invalid".to_owned())?;
+    put_le_u32(&mut sector[488..492], free);
+    put_le_u32(&mut sector[492..496], next_free_cluster);
+    put_le_u32(&mut sector[508..512], 0xAA55_0000);
+    Ok(())
+}
+
+fn backup_reserved_sectors(volume: &mut [u8]) -> ToolResult<()> {
+    let mut boot_sector = [0_u8; SECTOR_SIZE];
+    let mut fsinfo_sector = [0_u8; SECTOR_SIZE];
+    boot_sector.copy_from_slice(
+        volume
+            .get(..SECTOR_SIZE)
+            .ok_or_else(|| "internal error: FAT boot sector is out of bounds".to_owned())?,
+    );
+    fsinfo_sector.copy_from_slice(
+        volume
+            .get(FAT_FSINFO_SECTOR * SECTOR_SIZE..(FAT_FSINFO_SECTOR + 1) * SECTOR_SIZE)
+            .ok_or_else(|| "internal error: FSInfo sector is out of bounds".to_owned())?,
+    );
+    let backup_boot = FAT_BACKUP_SECTOR * SECTOR_SIZE..(FAT_BACKUP_SECTOR + 1) * SECTOR_SIZE;
+    let backup_fsinfo = FAT_BACKUP_FSINFO_SECTOR * SECTOR_SIZE
+        ..(FAT_BACKUP_FSINFO_SECTOR + 1) * SECTOR_SIZE;
+    volume
+        .get_mut(backup_boot)
+        .ok_or_else(|| "internal error: backup boot sector is out of bounds".to_owned())?
+        .copy_from_slice(&boot_sector);
+    volume
+        .get_mut(backup_fsinfo)
+        .ok_or_else(|| "internal error: backup FSInfo sector is out of bounds".to_owned())?
+        .copy_from_slice(&fsinfo_sector);
+    Ok(())
 }
 
 fn build_mbr(mbr: &mut [u8]) {
@@ -628,29 +659,67 @@ fn build_mbr(mbr: &mut [u8]) {
     mbr[511] = 0xAA;
 }
 
-fn build_bpb(boot_sector: &mut [u8]) {
+fn build_bpb(boot_sector: &mut [u8], hidden_lba: u32) {
     require(
         boot_sector.len() == SECTOR_SIZE,
         "internal error: FAT boot-sector size",
     )
     .unwrap();
+    boot_sector.fill(0);
     boot_sector[0..3].copy_from_slice(&[0xEB, 0x3C, 0x90]);
     boot_sector[3..11].copy_from_slice(b"LIBRARY ");
     put_le_u16(&mut boot_sector[11..13], SECTOR_SIZE as u16);
     boot_sector[13] = FAT_SECTORS_PER_CLUSTER as u8;
     put_le_u16(&mut boot_sector[14..16], FAT_RESERVED_SECTORS as u16);
     boot_sector[16] = FAT_COPIES as u8;
-    put_le_u16(&mut boot_sector[17..19], FAT_ROOT_ENTRIES as u16);
+    put_le_u16(&mut boot_sector[17..19], 0);
     put_le_u16(&mut boot_sector[19..21], 0);
     boot_sector[21] = 0xF8;
-    put_le_u16(&mut boot_sector[22..24], FAT_FAT_SECTORS as u16);
+    put_le_u16(&mut boot_sector[22..24], 0);
     put_le_u16(&mut boot_sector[24..26], 63);
     put_le_u16(&mut boot_sector[26..28], 255);
-    put_le_u32(&mut boot_sector[28..32], PARTITION_LBA);
-    put_le_u32(&mut boot_sector[32..36], PARTITION_SECTORS);
+    put_le_u32(&mut boot_sector[28..32], hidden_lba);
+    put_le_u32(&mut boot_sector[32..36], PARTITION_SECTORS as u32);
 
+    put_le_u32(&mut boot_sector[36..40], FAT_FAT_SECTORS as u32);
+    put_le_u16(&mut boot_sector[40..42], 0);
+    put_le_u16(&mut boot_sector[42..44], 0);
+    put_le_u32(&mut boot_sector[44..48], FAT_ROOT_CLUSTER);
+    put_le_u16(&mut boot_sector[48..50], FAT_FSINFO_SECTOR as u16);
+    put_le_u16(&mut boot_sector[50..52], FAT_BACKUP_SECTOR as u16);
+    boot_sector[64] = 0x80;
+    boot_sector[66] = 0x29;
+    put_le_u32(&mut boot_sector[67..71], 0x4C49_4252);
+    boot_sector[71..82].copy_from_slice(b"LIBRARYOS  ");
+    boot_sector[82..90].copy_from_slice(b"FAT32   ");
+    boot_sector[510] = 0x55;
+    boot_sector[511] = 0xAA;
+}
+
+fn build_iso_bpb(
+    boot_sector: &mut [u8],
+    total_sectors: usize,
+    fat_sectors: usize,
+    root_entries: usize,
+) {
+    require(
+        boot_sector.len() == SECTOR_SIZE,
+        "internal error: ESP boot-sector size",
+    )
+    .unwrap();
+    boot_sector[0..3].copy_from_slice(&[0xEB, 0x3C, 0x90]);
+    boot_sector[3..11].copy_from_slice(b"LIBRARY ");
+    put_le_u16(&mut boot_sector[11..13], SECTOR_SIZE as u16);
+    boot_sector[13] = 1;
+    put_le_u16(&mut boot_sector[14..16], 1);
+    boot_sector[16] = FAT_COPIES as u8;
+    put_le_u16(&mut boot_sector[17..19], root_entries as u16);
+    boot_sector[21] = 0xF8;
+    put_le_u16(&mut boot_sector[22..24], fat_sectors as u16);
+    put_le_u16(&mut boot_sector[24..26], 63);
+    put_le_u16(&mut boot_sector[26..28], 255);
+    put_le_u32(&mut boot_sector[32..36], total_sectors as u32);
     boot_sector[36] = 0x80;
-    boot_sector[37] = 0;
     boot_sector[38] = 0x29;
     put_le_u32(&mut boot_sector[39..43], 0x4C49_4252);
     boot_sector[43..54].copy_from_slice(b"LIBRARYOS  ");
@@ -676,7 +745,7 @@ fn lba_to_chs(lba: u32) -> [u8; 3] {
     ]
 }
 
-fn fat_entry(name: [u8; 11], attributes: u8, cluster: u16, size: u32) -> [u8; 32] {
+fn fat_entry(name: [u8; 11], attributes: u8, cluster: u32, size: u32) -> [u8; 32] {
     let mut entry = [0_u8; 32];
     entry[0..11].copy_from_slice(&name);
     entry[11] = attributes;
@@ -686,7 +755,8 @@ fn fat_entry(name: [u8; 11], attributes: u8, cluster: u16, size: u32) -> [u8; 32
     put_le_u16(&mut entry[20..22], 0);
     put_le_u16(&mut entry[22..24], 0);
     put_dos_date(&mut entry[24..26]);
-    put_le_u16(&mut entry[26..28], cluster);
+    put_le_u16(&mut entry[20..22], (cluster >> 16) as u16);
+    put_le_u16(&mut entry[26..28], cluster as u16);
     put_le_u32(&mut entry[28..32], size);
     entry
 }
@@ -703,8 +773,8 @@ fn put_entry(buffer: &mut [u8], offset: usize, entry: [u8; 32]) {
 fn write_fat_chain_entry(
     partition: &mut [u8],
     fat_offset: usize,
-    cluster: u16,
-    value: u16,
+    cluster: u32,
+    value: u32,
 ) -> ToolResult<()> {
     for copy in 0..FAT_COPIES {
         write_fat_entry(
@@ -721,21 +791,44 @@ fn write_fat_entry(
     partition: &mut [u8],
     fat_base: usize,
     index: usize,
-    value: u16,
+    value: u32,
 ) -> ToolResult<()> {
     let offset = fat_base
         .checked_add(
             index
-                .checked_mul(2)
+                .checked_mul(4)
                 .ok_or_else(|| "FAT index overflow".to_owned())?,
         )
         .ok_or_else(|| "FAT offset overflow".to_owned())?;
     let end = offset
-        .checked_add(2)
+        .checked_add(4)
         .ok_or_else(|| "FAT entry offset overflow".to_owned())?;
     let bytes = partition
         .get_mut(offset..end)
         .ok_or_else(|| format!("internal error: FAT entry {index} is out of bounds"))?;
+    bytes.copy_from_slice(&value.to_le_bytes());
+    Ok(())
+}
+
+fn write_fat16_entry(
+    volume: &mut [u8],
+    fat_base: usize,
+    cluster: u32,
+    value: u16,
+) -> ToolResult<()> {
+    let offset = fat_base
+        .checked_add(
+            (cluster as usize)
+                .checked_mul(2)
+                .ok_or_else(|| "FAT16 index overflow".to_owned())?,
+        )
+        .ok_or_else(|| "FAT16 offset overflow".to_owned())?;
+    let end = offset
+        .checked_add(2)
+        .ok_or_else(|| "FAT16 entry offset overflow".to_owned())?;
+    let bytes = volume
+        .get_mut(offset..end)
+        .ok_or_else(|| format!("internal error: FAT16 entry {cluster} is out of bounds"))?;
     bytes.copy_from_slice(&value.to_le_bytes());
     Ok(())
 }
@@ -765,18 +858,18 @@ fn write_file_chain(
             "internal error: allocated FAT cluster is out of range",
         )?;
         let value = if index + 1 == clusters {
-            0xFFFF
+            0x0FFF_FFFF
         } else {
-            (cluster + 1) as u16
+            cluster + 1
         };
-        write_fat_chain_entry(partition, fat_offset, cluster as u16, value)?;
+        write_fat_chain_entry(partition, fat_offset, cluster, value)?;
 
         let begin = index * cluster_bytes;
         let end = (begin + cluster_bytes).min(bytes.len());
         write_cluster(
             partition,
             data_offset,
-            cluster as u16,
+            cluster,
             &bytes[begin..end],
             cluster_bytes,
         )?;
@@ -784,10 +877,53 @@ fn write_file_chain(
     Ok(())
 }
 
+fn write_fat16_file_chain(
+    volume: &mut [u8],
+    fat_offset: usize,
+    data_offset: usize,
+    start_cluster: u32,
+    bytes: &[u8],
+    data_clusters: usize,
+) -> ToolResult<()> {
+    let clusters = bytes
+        .len()
+        .checked_add(SECTOR_SIZE - 1)
+        .ok_or_else(|| "input size is too large".to_owned())?
+        / SECTOR_SIZE;
+    require(
+        clusters > 0,
+        "internal error: empty file passed to FAT16 writer",
+    )?;
+    for index in 0..clusters {
+        let cluster = start_cluster + index as u32;
+        require(
+            cluster >= 2 && (cluster as usize) < data_clusters + 2,
+            "internal error: allocated FAT16 cluster is out of range",
+        )?;
+        let value = if index + 1 == clusters {
+            0xFFFF
+        } else {
+            (cluster + 1) as u16
+        };
+        for copy in 0..FAT_COPIES {
+            write_fat16_entry(
+                volume,
+                fat_offset + copy * 128 * SECTOR_SIZE,
+                cluster,
+                value,
+            )?;
+        }
+        let begin = index * SECTOR_SIZE;
+        let end = (begin + SECTOR_SIZE).min(bytes.len());
+        write_cluster(volume, data_offset, cluster, &bytes[begin..end], SECTOR_SIZE)?;
+    }
+    Ok(())
+}
+
 fn write_cluster(
     partition: &mut [u8],
     data_offset: usize,
-    cluster: u16,
+    cluster: u32,
     bytes: &[u8],
     cluster_bytes: usize,
 ) -> ToolResult<()> {
@@ -827,7 +963,7 @@ fn build_iso_with_extras(
         disk.len() <= u32::MAX as usize,
         "embedded disk image exceeds the 32-bit size limit",
     )?;
-    let esp = build_esp_image(boot, init, extras)?;
+    let esp = build_iso_esp_image(boot, init, extras)?;
     let esp_sectors = ceil_div_iso(esp.len())?;
     let boot_image_sectors = ceil_div_el_torito(esp.len())?;
     let boot_lba = ISO_ESP_LBA
@@ -1333,59 +1469,62 @@ mod tests {
 
         let partition = &disk[PARTITION_LBA as usize * SECTOR_SIZE..];
         assert_eq!(&partition[510..512], &[0x55, 0xAA]);
-        assert_eq!(&partition[54..62], b"FAT16   ");
+        assert_eq!(&partition[82..90], b"FAT32   ");
         assert_eq!(read_le_u32(&partition[28..32]), PARTITION_LBA);
         assert_eq!(read_le_u32(&partition[32..36]), PARTITION_SECTORS);
+        assert_eq!(read_le_u32(&partition[36..40]), FAT_FAT_SECTORS as u32);
+        assert_eq!(read_le_u32(&partition[44..48]), FAT_ROOT_CLUSTER);
+        assert_eq!(&partition[FAT_BACKUP_SECTOR * SECTOR_SIZE..(FAT_BACKUP_SECTOR + 1) * SECTOR_SIZE], &partition[..SECTOR_SIZE]);
+        assert_eq!(&partition[FAT_BACKUP_FSINFO_SECTOR * SECTOR_SIZE..(FAT_BACKUP_FSINFO_SECTOR + 1) * SECTOR_SIZE], &partition[FAT_FSINFO_SECTOR * SECTOR_SIZE..(FAT_FSINFO_SECTOR + 1) * SECTOR_SIZE]);
 
         let fat = FAT_RESERVED_SECTORS * SECTOR_SIZE;
         let fat_copy_2 = fat + FAT_FAT_SECTORS * SECTOR_SIZE;
-        assert_eq!(read_le_u16(&partition[fat..fat + 2]), 0xFFF8);
-        assert_eq!(read_le_u16(&partition[fat + 2..fat + 4]), 0xFFFF);
-        for (index, expected) in [(2, 0xFFFF), (3, 0xFFFF), (4, 0xFFFF)] {
-            let offset = fat + index * 2;
-            assert_eq!(read_le_u16(&partition[offset..offset + 2]), expected);
-            assert_eq!(
-                read_le_u16(&partition[fat_copy_2 + index * 2..fat_copy_2 + index * 2 + 2]),
-                expected
-            );
+        let entry = |offset: usize, cluster: usize| {
+            read_le_u32(&partition[offset + cluster * 4..offset + cluster * 4 + 4])
+        };
+        assert_eq!(entry(fat, 0), 0x0FFF_FFF8);
+        assert_eq!(entry(fat, 1), 0x0FFF_FFFF);
+        for cluster in 2..=4 {
+            assert_eq!(entry(fat, cluster), 0x0FFF_FFFF);
+            assert_eq!(entry(fat_copy_2, cluster), 0x0FFF_FFFF);
         }
-        for (index, expected) in [(5, 6), (6, 7), (7, 0xFFFF), (8, 9), (9, 0xFFFF)] {
-            let offset = fat + index * 2;
-            assert_eq!(read_le_u16(&partition[offset..offset + 2]), expected);
+        for cluster in 5..9 {
+            assert_eq!(entry(fat, cluster), cluster as u32 + 1);
+        }
+        assert_eq!(entry(fat, 9), 0x0FFF_FFFF);
+        for (cluster, expected) in [(10, 11), (11, 12), (18, 19), (19, 0x0FFF_FFFF), (20, 21), (24, 25), (25, 0x0FFF_FFFF)] {
+            assert_eq!(entry(fat, cluster), expected);
         }
 
-        let root_offset = (FAT_RESERVED_SECTORS + FAT_COPIES * FAT_FAT_SECTORS) * SECTOR_SIZE;
-        let root = &partition[root_offset..root_offset + FAT_ROOT_SECTORS * SECTOR_SIZE];
-        assert_eq!(&root[0..11], b"LIBRARYOS  ");
-        assert_eq!(&root[32..43], b"EFI        ");
-        assert_eq!(root[43], 0x10);
-        assert_eq!(read_le_u16(&root[58..60]), 2);
-        assert_eq!(&root[64..75], b"LIBOS      ");
-        assert_eq!(read_le_u16(&root[90..92]), 4);
+        let fsinfo = &partition[FAT_FSINFO_SECTOR * SECTOR_SIZE..];
+        assert_eq!(read_le_u32(&fsinfo[488..492]), (FAT_DATA_CLUSTERS - 24) as u32);
+        assert_eq!(read_le_u32(&fsinfo[492..496]), 26);
 
         let data_offset = FAT_DATA_START_SECTOR * SECTOR_SIZE;
-        let boot_dir_offset = data_offset + FAT_CLUSTER_BYTES;
-        assert_eq!(
-            &partition[boot_dir_offset + 64..boot_dir_offset + 75],
-            b"BOOTX64 EFI"
-        );
-        let boot_cluster_offset = data_offset + (5 - 2) * FAT_CLUSTER_BYTES;
-        assert_eq!(
-            &partition[boot_cluster_offset..boot_cluster_offset + 5000],
-            &boot
-        );
-        let init_cluster_offset = data_offset + (8 - 2) * FAT_CLUSTER_BYTES;
-        assert_eq!(
-            &partition[init_cluster_offset..init_cluster_offset + 3000],
-            &init
-        );
+        let root = &partition[data_offset..data_offset + FAT_CLUSTER_BYTES];
+        assert_eq!(&root[0..11], b"LIBRARYOS  ");
+        assert_eq!(&root[32..43], b".          ");
+        assert_eq!(&root[64..75], b"..         ");
+        assert_eq!(&root[96..107], b"EFI        ");
+        assert_eq!(root[107], 0x10);
+        assert_eq!((read_le_u16(&root[116..118]) as u32) << 16 | read_le_u16(&root[122..124]) as u32, 3);
+        assert_eq!(&root[128..139], b"LIBOS      ");
+        assert_eq!((read_le_u16(&root[148..150]) as u32) << 16 | read_le_u16(&root[154..156]) as u32, 5);
+
+        let boot_dir_offset = data_offset + (FAT_BOOT_CLUSTER as usize - 2) * FAT_CLUSTER_BYTES;
+        assert_eq!(&partition[boot_dir_offset + 64..boot_dir_offset + 75], b"BOOTX64 EFI");
+        assert_eq!((read_le_u16(&partition[boot_dir_offset + 84..boot_dir_offset + 86]) as u32) << 16 | read_le_u16(&partition[boot_dir_offset + 90..boot_dir_offset + 92]) as u32, 10);
+        let boot_cluster_offset = data_offset + (10 - 2) * FAT_CLUSTER_BYTES;
+        assert_eq!(&partition[boot_cluster_offset..boot_cluster_offset + 5000], &boot);
+        let init_cluster_offset = data_offset + (20 - 2) * FAT_CLUSTER_BYTES;
+        assert_eq!(&partition[init_cluster_offset..init_cluster_offset + 3000], &init);
     }
 
     #[test]
-    fn esp_image_has_valid_fat16_layout_and_boot_files() {
+    fn iso_esp_image_has_valid_fat16_layout_and_boot_files() {
         let boot: Vec<u8> = (0..5000).map(|index| (index % 239) as u8).collect();
         let init = vec![0xA5_u8; 3000];
-        let esp = build_esp_image(&boot, &init, &[]).unwrap();
+        let esp = build_iso_esp_image(&boot, &init, &[]).unwrap();
         assert_eq!(esp.len(), 16 * 1024 * 1024);
         assert_eq!(&esp[3..11], b"LIBRARY ");
         assert_eq!(read_le_u16(&esp[11..13]) as usize, SECTOR_SIZE);
@@ -1402,8 +1541,8 @@ mod tests {
             let offset = fat_offset + cluster * 2;
             assert_eq!(read_le_u16(&esp[offset..offset + 2]), 0xFFFF);
         }
-        assert_eq!(read_le_u16(&esp[fat_offset + 5 * 2..fat_offset + 5 * 2 + 2]), 6);
-        assert_eq!(read_le_u16(&esp[fat_offset + 14 * 2..fat_offset + 14 * 2 + 2]), 0xFFFF);
+        assert_eq!(read_le_u16(&esp[fat_offset + 10..fat_offset + 12]), 6);
+        assert_eq!(read_le_u16(&esp[fat_offset + 28..fat_offset + 30]), 0xFFFF);
 
         let root_offset = (1 + FAT_COPIES * 128) * SECTOR_SIZE;
         assert_eq!(&esp[root_offset..root_offset + 11], b"LIBRARYOS  ");
@@ -1434,7 +1573,7 @@ mod tests {
         let init = vec![0x5A_u8; 3000];
         let disk = build_fat_image_with_extras(&boot, &init, &[]).unwrap();
         let iso = build_iso(&boot, &init).unwrap();
-        let esp = build_esp_image(&boot, &init, &[]).unwrap();
+        let esp = build_iso_esp_image(&boot, &init, &[]).unwrap();
         let esp_sectors = ceil_div_iso(esp.len()).unwrap();
         let boot_lba = ISO_ESP_LBA + esp_sectors;
         let boot_sectors = 3;
@@ -1579,7 +1718,10 @@ mod tests {
         let disk = build_fat_image_with_extras(&boot, &init, &extras).unwrap();
         let partition = &disk[PARTITION_LBA as usize * SECTOR_SIZE..];
         let data_offset = FAT_DATA_START_SECTOR * SECTOR_SIZE;
-        let libos_dir = &partition[data_offset + 2 * FAT_CLUSTER_BYTES..][..FAT_CLUSTER_BYTES];
+        let fsinfo = &partition[FAT_FSINFO_SECTOR * SECTOR_SIZE..];
+        assert_eq!(read_le_u32(&fsinfo[488..492]), FAT_DATA_CLUSTERS as u32 - 56);
+        assert_eq!(read_le_u32(&fsinfo[492..496]), 58);
+        let libos_dir = &partition[data_offset + 3 * FAT_CLUSTER_BYTES..][..FAT_CLUSTER_BYTES];
         assert_eq!(&libos_dir[96..107], b"LD      SO ");
         assert_eq!(&libos_dir[128..139], b"LIBC    SO ");
 

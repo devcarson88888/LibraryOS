@@ -16,7 +16,7 @@ LibraryOS 是一個從零開始的 Rust、x86_64、UEFI 原生輕量內核。**�
 - Ring 3 使用者程式、`syscall` / `sysret`、最小 GDT / TSS / IDT 與 CPU exception 診斷。
 - 單一使用者程序；程式結束後進入內建於核心的互動 shell。
 - 開機前把 ESP 內容預載到 `LoaderData`，形成唯讀、大小寫不敏感的記憶體 VFS。
-- FAT16 ESP 磁碟與 ISO9660 映像；ISO 的 El Torito boot image 包含完整 EFI 與 `/LIBOS` 內容，根目錄另含完整可寫入磁碟映像。
+- FAT32 ESP 磁碟與 ISO9660 映像；ISO 的 El Torito boot image 使用 16 MiB FAT16 live ESP，根目錄另含完整的 64 MiB FAT32 可寫入磁碟映像。
 
 ## Linux ELF 相容範圍
 
@@ -89,7 +89,7 @@ LibraryOS/
     ├── userspace/
     │   ├── hello.rs          # 無 libc 的靜態 Linux ABI 測試程式
     │   └── linker.ld
-    ├── tools/mkimage.rs      # 無外部依賴的 FAT16 + ISO9660 打包器
+    ├── tools/mkimage.rs      # 無外部依賴的 FAT32 / FAT16 + ISO9660 打包器
     ├── tools/install.rs      # 主機端安裝映像與實體磁碟寫入工具
     ├── tools/shell_tests.rs  # shell 命令列解析 host 測試入口
     ├── tools/installer_tests.rs # UEFI 磁碟安裝器 host 測試入口
@@ -106,7 +106,7 @@ LibraryOS/
 - Git Bash / WSL / Linux shell 來執行 `build.sh`。
 - GNU Make 可選，僅用於 `make install`；Windows 也可直接用 `bash install.sh`。
 
-不需要 Linux kernel source、GNU `mtools`、`xorriso`、C compiler 或外部 Rust crate。`tools/mkimage.rs` 會直接產生 FAT16 ESP 磁碟與 ISO9660；ISO 的 El Torito UEFI boot image 是完整的 16 MiB FAT16 ESP 映像，並同時把完整 64 MiB ESP + MBR 磁碟映像放在根目錄 `LIBRARYOS.IMG;1`。
+不需要 Linux kernel source、GNU `mtools`、`xorriso`、C compiler 或外部 Rust crate。`tools/mkimage.rs` 會直接產生 64 MiB FAT32 ESP 磁碟與 ISO9660；ISO 的 El Torito UEFI boot image 是 16 MiB FAT16 live ESP，並同時把完整 64 MiB FAT32 ESP + MBR 磁碟映像放在根目錄 `LIBRARYOS.IMG;1`。El Torito 的單一 boot image sector count 只有 16 bit（最多 65,535 個 512-byte sector），小於標準 FAT32 最少 65,525 個 cluster 加上 metadata 所需的空間，因此 ISO live ESP 保留 FAT16 stub；可安裝磁碟與安裝器皆使用 FAT32。
 
 ## 建置
 
@@ -120,8 +120,8 @@ bash build.sh
 
 - `target/x86_64-unknown-uefi/release/libraryos.efi`：UEFI PE32+ 應用程式。
 - `build/init`：預設靜態 Linux x86_64 ELF 範例。
-- `build/LibraryOS.img`：MBR + 64 MiB FAT16 EFI System Partition。
-- `build/LibraryOS.iso`：ISO9660，內嵌 16 MiB FAT16 ESP 作為 OVMF El Torito boot image，並在根目錄提供完整的 `LIBRARYOS.IMG;1`（內容等同 `LibraryOS.img`）。
+- `build/LibraryOS.img`：MBR + 64 MiB FAT32 EFI System Partition。
+- `build/LibraryOS.iso`：ISO9660，內嵌 16 MiB FAT16 ESP 作為 OVMF El Torito boot image，並在根目錄提供完整的 `LIBRARYOS.IMG;1`（內容等同 FAT32 的 `LibraryOS.img`）。
 - `build/staging/`：與 ESP 內容相同的檔案樹。
 
 只執行 `cargo build --release` 也會編譯 EFI 和內嵌的 init ELF，但不會打包磁碟 / ISO。
@@ -143,7 +143,7 @@ Installing LibraryOS...
 LibraryOS: installation complete
 ```
 
-安裝器會建立 64 MiB FAT16 EFI System Partition，並複製 `/EFI/BOOT/BOOTX64.EFI`、`/LIBOS/INIT` 及 `/LIBOS` 中的 shared libraries。完成後移除安裝媒體，從 UEFI 開機選單選擇目標磁碟；目標同樣會先進入 live shell，輸入 `run-init` 才離開 UEFI、執行 `/init` 並進入核心 shell。
+安裝器會建立 64 MiB FAT32 EFI System Partition，並複製 `/EFI/BOOT/BOOTX64.EFI`、`/LIBOS/INIT` 及 `/LIBOS` 中的 shared libraries。完成後移除安裝媒體，從 UEFI 開機選單選擇目標磁碟；目標同樣會先進入 live shell，輸入 `run-init` 才離開 UEFI、執行 `/init` 並進入核心 shell。
 
 安全限制：
 
@@ -228,7 +228,7 @@ bash -n build.sh
 bash -n install.sh
 ```
 
-packager 測試檢查 FAT16 BPB、FAT 鏈結、8.3 名稱、ISO9660 描述項、路徑表、目錄、El Torito catalog 與完整 ESP 內容；shell 測試檢查輸入、quoted token、目錄 / 變數 / alias 狀態、文字命令、printf 與錯誤狀態；UEFI installer 測試檢查 FAT 名稱、MBR / BPB、cluster 配置、FAT / directory 鏈結、數字輸入與 VFS 安裝計畫；keyboard 測試檢查 scancode 解碼；主機端 installer 測試檢查映像複製、實體磁碟路徑與確認比對。
+packager 測試檢查 FAT32 BPB、FSInfo、備份 sectors、32-bit FAT 鏈結、8.3 名稱、ISO9660 描述項、路徑表、目錄、El Torito catalog 與完整 ESP 內容，並單獨驗證 ISO 的 FAT16 live stub；shell 測試檢查輸入、quoted token、目錄 / 變數 / alias 狀態、文字命令、printf 與錯誤狀態；UEFI installer 測試檢查 FAT 名稱、MBR / BPB、cluster 配置、FAT / directory 鏈結、數字輸入與 VFS 安裝計畫；keyboard 測試檢查 scancode 解碼；主機端 installer 測試檢查映像複製、實體磁碟路徑與確認比對。
 
 ## 專案內可攜 QEMU 與 OVMF
 
