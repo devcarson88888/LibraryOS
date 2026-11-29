@@ -1,4 +1,4 @@
-use crate::{arch::x86_64, console, keyboard, memory, vfs};
+use crate::{arch::x86_64, console, installer, keyboard, memory, vfs};
 
 const MAX_LINE_LENGTH: usize = 256;
 const MAX_WORDS: usize = 16;
@@ -13,11 +13,35 @@ const OS_VERSION: &[u8] = b"0.1";
 const ARCH_NAME: &[u8] = b"x86_64";
 const UNAME_ALL: &[u8] = b"LibraryOS 0.1 x86_64";
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ShellExit {
+    Halt,
+    StartKernel,
+}
+
 pub fn run() -> ! {
+    match run_shell(false) {
+        ShellExit::Halt => x86_64::halt_forever(),
+        ShellExit::StartKernel => {
+            console::write(b"shell: run-init is only available in the live UEFI shell\r\n");
+            x86_64::halt_forever();
+        }
+    }
+}
+
+pub fn run_live() -> ShellExit {
+    run_shell(true)
+}
+
+fn run_shell(live: bool) -> ShellExit {
     let mut shell = Shell::new();
     let mut keyboard_input = keyboard::Keyboard::new();
     keyboard_input.init();
-    console::write(b"\r\nLibraryOS kernel shell\r\nType 'help' for available commands.\r\n");
+    if live {
+        console::write(b"\r\nLibraryOS live shell\r\nType 'help' for available commands.\r\n");
+    } else {
+        console::write(b"\r\nLibraryOS kernel shell\r\nType 'help' for available commands.\r\n");
+    }
     print_prompt();
 
     loop {
@@ -34,7 +58,11 @@ pub fn run() -> ! {
             InputAction::Execute => {
                 console::write(b"\r\n");
                 if !shell.execute_current() {
-                    x86_64::halt_forever();
+                    return if shell.start_kernel {
+                        ShellExit::StartKernel
+                    } else {
+                        ShellExit::Halt
+                    };
                 }
                 print_prompt();
             }
@@ -135,6 +163,7 @@ struct Shell {
     last_status: i64,
     umask: u16,
     script_depth: usize,
+    start_kernel: bool,
 }
 
 impl Shell {
@@ -163,6 +192,7 @@ impl Shell {
             last_status: 0,
             umask: 0o022,
             script_depth: 0,
+            start_kernel: false,
         };
         shell.current_directory[0] = b'/';
         shell.previous_directory[0] = b'/';
@@ -412,6 +442,28 @@ impl Shell {
                 }
             }
             b"hash" => self.last_status = print_hash(arguments),
+            b"install" => {
+                if trim_spaces(arguments) == b"--help" {
+                    console::write(b"install: open the LibraryOS disk installation interface\r\n");
+                    self.last_status = 0;
+                } else if !trim_spaces(arguments).is_empty() {
+                    console::write(b"install: this command takes no arguments\r\n");
+                    self.last_status = 2;
+                } else {
+                    self.last_status = installer::run();
+                }
+            }
+            b"run-init" => {
+                if !trim_spaces(arguments).is_empty() {
+                    console::write(b"run-init: this command takes no arguments\r\n");
+                    self.last_status = 2;
+                } else {
+                    console::write(b"LibraryOS: leaving live shell and starting kernel mode\r\n");
+                    self.last_status = 0;
+                    self.start_kernel = true;
+                    return false;
+                }
+            }
             b"jobs" | b"fg" | b"bg" | b"wait" | b"disown" | b"suspend" => {
                 console::write(b"shell: no jobs in the single-process kernel\r\n");
                 self.last_status = 1;
@@ -1117,6 +1169,8 @@ fn print_help() {
   eval / source / read / let / printf -v\r\n\
   umask / ulimit / times / hash\r\n\
   time                 Run a builtin; timing is unavailable\r\n\
+  install              Open the disk installation interface\r\n\
+  run-init             Leave live mode and execute /init in kernel mode\r\n\
   clear                Clear the console\r\n\
   exit [status]        Halt the kernel\r\n\
 \r\n\
@@ -2110,6 +2164,8 @@ fn is_builtin(name: &[u8]) -> bool {
             | b"times"
             | b"time"
             | b"hash"
+            | b"install"
+            | b"run-init"
             | b"jobs"
             | b"fg"
             | b"bg"
@@ -2166,9 +2222,9 @@ enum InputAction {
 #[cfg(test)]
 mod tests {
     use super::{
-        contains_ascii_case, contains_pipeline, format_decimal, format_unsigned, memory_unit,
-        parse_i64, resolve_path, split_command, test_expression, tokenize, uname_value,
-        InputAction, Shell, MAX_LINE_LENGTH, MAX_WORD_LENGTH,
+        contains_ascii_case, contains_pipeline, format_decimal, format_unsigned, is_builtin,
+        memory_unit, parse_i64, resolve_path, split_command, test_expression, tokenize,
+        uname_value, InputAction, Shell, MAX_LINE_LENGTH, MAX_WORD_LENGTH,
     };
     use crate::console;
 
@@ -2401,5 +2457,23 @@ mod tests {
         assert!(!contains_pipeline(b"echo 'a|b'"));
         assert!(!contains_pipeline(b"echo \"a|b\""));
         assert!(!contains_pipeline(b"echo a\\|b"));
+    }
+
+    #[test]
+    fn live_installation_and_kernel_transition_are_builtins() {
+        console::take_output();
+        let mut shell = Shell::new();
+        assert!(shell.execute_line(b"install --help"));
+        assert_eq!(shell.last_status, 0);
+        assert!(console::take_output().ends_with(b"installation interface\r\n"));
+        assert!(shell.execute_line(b"install"));
+        assert_eq!(shell.last_status, 0);
+        assert!(shell.execute_line(b"run-init unexpected"));
+        assert_eq!(shell.last_status, 2);
+        assert!(!shell.start_kernel);
+        assert!(!shell.execute_line(b"run-init"));
+        assert!(shell.start_kernel);
+        assert!(is_builtin(b"install"));
+        assert!(is_builtin(b"run-init"));
     }
 }

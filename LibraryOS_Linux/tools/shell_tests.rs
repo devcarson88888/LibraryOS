@@ -152,5 +152,11 @@ mod keyboard {
     }
 }
 
+mod installer {
+    pub fn run() -> i64 {
+        0
+    }
+}
+
 #[path = "../src/shell.rs"]
 mod shell;

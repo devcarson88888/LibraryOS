@@ -18,6 +18,7 @@ usage() {
     printf '  run    Build, then boot the ESP disk in QEMU + OVMF\n'
     printf '  test   Build, then run a QEMU smoke test and check output markers\n'
     printf '\nEnvironment: OVMF_CODE, OVMF_VARS, LIBRARYOS_BOOT=disk|iso\n'
+    printf '  LIBRARYOS_QEMU_PORT    TCP serial port used by the smoke test (default: 45454)\n'
     printf '  LIBRARYOS_INIT       Override the Linux init ELF\n'
     printf '  LIBRARYOS_ROOTFS     Package shared libraries from a rootfs directory\n'
     printf '  LIBRARYOS_LD         Explicit dynamic loader ELF\n'
@@ -208,7 +209,8 @@ find_qemu() {
 
 qemu_command() {
     local serial="$1"
-    local code vars boot qemu
+    local serial_log="${2:-}"
+    local code vars qemu
     qemu="$(find_qemu)" || { printf 'error: local build/tools QEMU or PATH qemu-system-x86_64 is required\n' >&2; exit 1; }
     code="$(find_ovmf)" || { printf 'error: OVMF_CODE.fd not found; set OVMF_CODE\n' >&2; exit 1; }
     QEMU=("$qemu"
@@ -230,7 +232,13 @@ qemu_command() {
         iso) QEMU+=(-cdrom "$(native_path "$ISO")" -boot d) ;;
         *) printf 'error: LIBRARYOS_BOOT must be disk or iso\n' >&2; exit 1 ;;
     esac
-    QEMU+=(-serial "$serial")
+    if [[ -n "$serial_log" ]]; then
+        local serial_port="${LIBRARYOS_QEMU_PORT:-45454}"
+        QEMU+=(-chardev "socket,id=ser,host=127.0.0.1,port=$serial_port,server=on,wait=off,logfile=$(native_path "$serial_log")"
+            -serial chardev:ser)
+    else
+        QEMU+=(-serial "$serial")
+    fi
 }
 
 run_qemu() {
@@ -244,14 +252,17 @@ test_qemu() {
     local log="$BUILD/qemu-serial-$boot.log"
     local latest="$BUILD/qemu-serial.log"
     local expected="${LIBRARYOS_EXPECT:-}"
+    local serial_port="${LIBRARYOS_QEMU_PORT:-45454}"
+    local serial_connected=0
     rm -f "$log" "$latest"
-    qemu_command "file:$(native_path "$log")"
+    qemu_command stdio "$log"
     QEMU+=(-display none)
     "${QEMU[@]}" &
     local pid=$!
     local attempt
     for attempt in {1..240}; do
-        if [[ -f "$log" ]] && grep -Eq 'LibraryOS: (CPU exception|panic|ELF load failed|ExitBootServices failed|process exited with status [1-9][0-9]*)|using embedded init ELF' "$log"; then
+        if [[ -f "$log" ]] && grep -Eq 'LibraryOS: (CPU exception|panic|ELF load failed|ExitBootServices failed|process exited with status [1-9][0-9]*)|using embedded init ELF|shell: command not found: run-init' "$log"; then
+            [[ "$serial_connected" == 0 ]] || exec 3>&-
             kill "$pid" 2>/dev/null || true
             wait "$pid" 2>/dev/null || true
             cp "$log" "$latest"
@@ -259,9 +270,22 @@ test_qemu() {
             cat "$log"
             return 1
         fi
-        if [[ -f "$log" ]] \
+        if [[ "$serial_connected" == 0 ]] && [[ -f "$log" ]] && grep -Fq 'libraryos> ' "$log"; then
+            if ! exec 3<>"/dev/tcp/127.0.0.1/$serial_port"; then
+                kill "$pid" 2>/dev/null || true
+                wait "$pid" 2>/dev/null || true
+                [[ ! -f "$log" ]] || cp "$log" "$latest"
+                printf 'QEMU smoke test could not connect to serial port %s.\n\n' "$serial_port" >&2
+                cat "$log" 2>/dev/null || true
+                return 1
+            fi
+            serial_connected=1
+            printf '\nrun-init\n' >&3
+        fi
+        if [[ "$serial_connected" == 1 ]] \
             && grep -Fq 'LibraryOS: process exited with status 0' "$log" \
             && { [[ -z "$expected" ]] || grep -Fq "$expected" "$log"; }; then
+            exec 3>&-
             kill "$pid" 2>/dev/null || true
             wait "$pid" 2>/dev/null || true
             cp "$log" "$latest"
@@ -270,6 +294,7 @@ test_qemu() {
             return 0
         fi
         if ! kill -0 "$pid" 2>/dev/null; then
+            [[ "$serial_connected" == 0 ]] || exec 3>&-
             wait "$pid" || true
             [[ ! -f "$log" ]] || cp "$log" "$latest"
             printf 'QEMU exited before the success marker.\n\n' >&2
@@ -278,6 +303,7 @@ test_qemu() {
         fi
         sleep 0.25
     done
+    [[ "$serial_connected" == 0 ]] || exec 3>&-
     kill "$pid" 2>/dev/null || true
     wait "$pid" 2>/dev/null || true
     [[ ! -f "$log" ]] || cp "$log" "$latest"

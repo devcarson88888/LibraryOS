@@ -9,8 +9,9 @@ LibraryOS 是一個從零開始的 Rust、x86_64、UEFI 原生輕量內核。**�
 - 只走 UEFI，不提供 Legacy BIOS / CSM 開機路徑。
 - UEFI 載入器以 64 位元長模式執行，呼叫 `ExitBootServices` 後切換到自建分頁表。
 - 自建 4 GiB identity map、實體頁 bitmap 配置器、4 KiB 使用者頁、NX 權限與 SMEP。
-- GOP 軟體繪圖抗鋸齒 ASCII 文字控制台，加上 COM1 serial 輸出；沒有 GOP 時仍可使用 serial。
-- i8042 / PS/2 輪詢鍵盤輸入，QEMU 圖形視窗中的按鍵可直接送入核心 shell。
+- GOP 軟體繪圖抗鋸齒 ASCII 文字控制台、UEFI text output fallback，加上 COM1 serial 輸出。
+- i8042 / PS/2 輪詢鍵盤輸入，QEMU 圖形視窗中的按鍵可直接送入 live 或核心 shell。
+- 首次開機進入 live UEFI shell；`install` 在 `ExitBootServices` 前透過 Block I/O 安裝到空白目標磁碟。
 - ELF64 `ET_EXEC` / `ET_DYN` 載入器，支援多個 `PT_LOAD`、BSS 清零、`PT_INTERP`、`PT_PHDR`、Linux 初始堆疊與 auxv。
 - Ring 3 使用者程式、`syscall` / `sysret`、最小 GDT / TSS / IDT 與 CPU exception 診斷。
 - 單一使用者程序；程式結束後進入內建於核心的互動 shell。
@@ -78,7 +79,8 @@ LibraryOS/
     │   ├── elf.rs            # ELF64 static / PIE / dynamic 載入
     │   ├── syscall.rs        # Linux x86_64 syscall 表與程序狀態
     │   ├── vfs.rs            # ESP 預載、唯讀 VFS、目錄列舉
-    │   ├── shell.rs          # 核心互動 shell 與命令列解析
+    │   ├── installer.rs      # live UEFI Block I/O 磁碟安裝器
+    │   ├── shell.rs          # live / 核心互動 shell 與命令列解析
     │   ├── keyboard.rs       # i8042 / PS/2 scancode set 1 解碼
     │   ├── console.rs        # UEFI console、GOP 文字輸出、COM1
     │   ├── font.rs           # 抗鋸齒 ASCII font atlas
@@ -90,6 +92,7 @@ LibraryOS/
     ├── tools/mkimage.rs      # 無外部依賴的 FAT16 + ISO9660 打包器
     ├── tools/install.rs      # 主機端安裝映像與實體磁碟寫入工具
     ├── tools/shell_tests.rs  # shell 命令列解析 host 測試入口
+    ├── tools/installer_tests.rs # UEFI 磁碟安裝器 host 測試入口
     ├── tools/keyboard_tests.rs # PS/2 scancode 解碼 host 測試入口
     └── assets/boot/          # 建置後產生，已由 .gitignore 排除
 ```
@@ -123,26 +126,49 @@ bash build.sh
 
 只執行 `cargo build --release` 也會編譯 EFI 和內嵌的 init ELF，但不會打包磁碟 / ISO。
 
-## 安裝到磁碟
+## 從 live 系統安裝到磁碟
 
-安裝是在主機端進行，不是從 live shell 安裝；目前 kernel VFS 仍是唯讀。`make install` 會重新建置並產生 `build/LibraryOS-install.img`，可供寫入 USB 隨身碟：
+`build/LibraryOS.img` 與 `build/LibraryOS.iso` 首次開機都會進入 **live UEFI shell**，不會自動執行 `/init`。在 `LibraryOS>` 提示字元輸入：
+
+```text
+LibraryOS> install
+
+LibraryOS installation interface
+Available target disks:
+  1: 128 MiB, 512-byte blocks
+All existing data on the selected disk will be destroyed.
+Select a disk number, or type cancel: 1
+Type ERASE 1 exactly to confirm: ERASE 1
+Installing LibraryOS...
+LibraryOS: installation complete
+```
+
+安裝器會建立 64 MiB FAT16 EFI System Partition，並複製 `/EFI/BOOT/BOOTX64.EFI`、`/LIBOS/INIT` 及 `/LIBOS` 中的 shared libraries。完成後移除安裝媒體，從 UEFI 開機選單選擇目標磁碟；目標同樣會先進入 live shell，輸入 `run-init` 才離開 UEFI、執行 `/init` 並進入核心 shell。
+
+安全限制：
+
+- 只接受已插入、可寫入、512-byte block 的整顆磁碟，容量至少 65 MiB。
+- 目標的 MBR partition table 必須全為零；不會保留現有分割區，也不會與 Windows 並排安裝。
+- 安裝來源磁碟不會被列出。**永遠不要選擇 Windows 系統碟或開機碟。**
+- 必須輸入完全相符的 `ERASE <編號>` 才開始寫入；輸入 `cancel` 或不符的確認文字會取消。
+- MBR 最後寫入，並在完成前讀回檢查 ESP boot sector 與 partition table，避免把失敗的回報成成功。
+
+live shell 的 `install` 在 `ExitBootServices` 前直接使用 UEFI Block I/O；核心內的 VFS 仍然是唯讀，沒有可寫檔案系統。
+
+## 主機端寫入安裝映像
+
+如果要在主機端產生安裝媒體或直接寫入實體磁碟，仍可使用：
 
 ```bash
 make install
 # Windows 沒有 GNU Make 時：
 bash install.sh
-```
 
-只產生安裝映像：
-
-```bash
+# 只產生安裝映像
 make install-image
 bash install.sh image
-```
 
-先列出實體磁碟，核對型號、大小與編號：
-
-```bash
+# 先列出實體磁碟，核對型號、大小與編號
 make list-disks
 bash install.sh list-disks
 ```
@@ -152,18 +178,16 @@ bash install.sh list-disks
 ```bash
 # Linux；/dev/sdX 必須是整顆磁碟，不能是分割區
 make install DISK=/dev/sdX
-# 或不用 Make：
 DISK=/dev/sdX bash install.sh
 
 # Windows Git Bash；2 必須是 list-disks 顯示的 Number
 make install DISK=2
-# 或不用 Make：
 DISK=2 bash install.sh
 ```
 
-Windows 實體磁碟寫入需要系統管理員權限。安裝器會拒絕系統碟、開機碟與已掛載分割區，顯示來源與目標容量，並要求輸入完整目標路徑才開始寫入；輸入不符或目標太小會取消。非互動自動化還必須同時設定 `YES=1` 與完全相符的 `LIBRARYOS_CONFIRM`，不建議一般使用。
+Windows 實體磁碟寫入需要系統管理員權限。主機端工具會拒絕系統碟、開機碟與已掛載分割區，顯示來源與目標容量，並要求輸入完整目標路徑才開始寫入；輸入不符或目標太小會取消。非互動自動化還必須同時設定 `YES=1` 與完全相符的 `LIBRARYOS_CONFIRM`，不建議一般使用。
 
-安裝後從 UEFI 開機選單選擇該磁碟即可；LibraryOS 只支援 x86_64 UEFI，不支援 Legacy BIOS。實體磁碟安裝已加入安全檢查，但實際開機仍取決於主機 UEFI 實作。
+LibraryOS 只支援 x86_64 UEFI，不支援 Legacy BIOS。實體磁碟安裝已加入安全檢查，但實際開機仍取決於主機 UEFI 實作。
 
 ## 測試其他 Linux 程式
 
@@ -180,7 +204,7 @@ LIBRARYOS_EXPECT='program success marker' \
 LIBRARYOS_BOOT=iso bash build.sh --test
 ```
 
-也可用 `LIBRARYOS_LD`、`LIBRARYOS_LIBC` 明確指定單一 loader / C library。成功條件是程序輸出 `LibraryOS: process exited with status 0`，並且存在設定的 `LIBRARYOS_EXPECT` marker。CPU exception、panic、ELF 載入失敗、`ExitBootServices` 失敗、非零結束狀態或 embedded init fallback 都會讓 smoke test 失敗。
+也可用 `LIBRARYOS_LD`、`LIBRARYOS_LIBC` 明確指定單一 loader / C library。smoke test 會先等待 live shell，再透過 TCP serial 輸入 `run-init`；成功條件是程序輸出 `LibraryOS: process exited with status 0`，並且存在設定的 `LIBRARYOS_EXPECT` marker。CPU exception、panic、ELF 載入失敗、`ExitBootServices` 失敗、非零結束狀態或 embedded init fallback 都會讓 smoke test 失敗。
 
 ## 開發驗證
 
@@ -193,6 +217,8 @@ rustc --test tools/mkimage.rs --edition=2021 -o build/mkimage-tests
 build/mkimage-tests
 rustc --test tools/shell_tests.rs --edition=2021 -o build/shell-tests
 build/shell-tests
+rustc --test tools/installer_tests.rs --edition=2021 -o build/installer-tests
+build/installer-tests
 rustc --test tools/keyboard_tests.rs --edition=2021 -o build/keyboard-tests
 build/keyboard-tests
 rustfmt --edition 2021 --check tools/install.rs
@@ -202,7 +228,7 @@ bash -n build.sh
 bash -n install.sh
 ```
 
-packager 測試檢查 FAT16 BPB、FAT 鏈結、8.3 名稱、ISO9660 描述項、路徑表、目錄、El Torito catalog 與完整 ESP 內容；shell 測試檢查輸入、quoted token、目錄 / 變數 / alias 狀態、文字命令、printf 與錯誤狀態；keyboard 測試檢查 scancode 解碼；installer 測試檢查映像複製、實體磁碟路徑與確認比對。
+packager 測試檢查 FAT16 BPB、FAT 鏈結、8.3 名稱、ISO9660 描述項、路徑表、目錄、El Torito catalog 與完整 ESP 內容；shell 測試檢查輸入、quoted token、目錄 / 變數 / alias 狀態、文字命令、printf 與錯誤狀態；UEFI installer 測試檢查 FAT 名稱、MBR / BPB、cluster 配置、FAT / directory 鏈結、數字輸入與 VFS 安裝計畫；keyboard 測試檢查 scancode 解碼；主機端 installer 測試檢查映像複製、實體磁碟路徑與確認比對。
 
 ## 專案內可攜 QEMU 與 OVMF
 
@@ -237,11 +263,11 @@ bash build.sh test
 # 或 LIBRARYOS_BOOT=iso bash build.sh test
 ```
 
-`build.sh` 會把 OVMF vars 複製到 `build/OVMF_VARS.fd`，避免修改系統共用的 firmware vars。序列輸出位於 `build/qemu-serial.log`；磁碟與 ISO 測試另保留 `build/qemu-serial-disk.log` 和 `build/qemu-serial-iso.log`。
+`build.sh` 會把 OVMF vars 複製到 `build/OVMF_VARS.fd`，避免修改系統共用的 firmware vars。序列輸出位於 `build/qemu-serial.log`；磁碟與 ISO 測試另保留 `build/qemu-serial-disk.log` 和 `build/qemu-serial-iso.log`。smoke test 預設使用 TCP port 45454；若被占用，可用 `LIBRARYOS_QEMU_PORT` 指定其他 port。
 
-## 核心互動 shell
+## 互動 shell
 
-`bash build.sh run` 會開啟 QEMU 圖形視窗並使用 `-serial stdio`；滑鼠點擊視窗取得焦點後，鍵盤會經由 PS-2 進入 shell，不需要把指令打進 terminal。內建 init 執行 `exit` 後會保留結束狀態 marker，接著進入核心 shell。
+`bash build.sh run` 會開啟 QEMU 圖形視窗並使用 `-serial stdio`；滑鼠點擊視窗取得焦點後，鍵盤會經由 PS-2 進入 live shell，不需要把指令打進 terminal。輸入 `install` 開啟磁碟安裝介面；輸入 `run-init` 才會執行內建 init，init 的 `exit` 狀態會保留在輸出中，接著進入核心 shell。
 
 shell 是有狀態的內核元件，不是使用者程序。它維護自己的工作目錄、目錄堆疊、變數、alias、history、最後狀態與 umask；這些 shell 變數不會傳入先前執行的 Linux init。
 
@@ -255,6 +281,7 @@ shell 是有狀態的內核元件，不是使用者程序。它維護自己的�
 - 變數：`export`、`readonly`、`declare`、`typeset`、`unset`、`set`、`env`、`printenv`、`printf -v`、`let`。
 - Alias / 歷史：`alias`、`unalias`、`history`、`history -c`、`type`、`command`。
 - 執行 / 輸入：`eval`、`.`、`source`、`read`、`time`。
+- Live UEFI：`install` 開啟磁碟安裝介面；`run-init` 離開 live mode 並在核心模式執行 `/init`。
 
 例如：
 
@@ -293,7 +320,7 @@ Bash 風格的程序與語言功能仍有限制：
 - 初始堆疊固定為 `argc=1`、`argv[0]="/init"`，沒有命令列參數或環境變數介面。
 - 單 CPU、單程序，沒有 `fork`、`exec`、`wait4`、排程、真實訊號、pipe、socket 或網路。
 - stdin 回傳 EOF；互動輸入只走核心 shell，不提供一般 tty。
-- VFS 唯讀，沒有可寫檔案系統、持久化、一般 symlink 或完整 inode 語意。
+- VFS 唯讀，沒有可寫檔案系統、持久化、一般 symlink 或完整 inode 語意；live installer 是在 `ExitBootServices` 前直接寫入目標磁碟，不改變 VFS 的唯讀性質。
 - `mmap` 可接受 `MAP_SHARED`，但沒有跨程序共享頁或檔案回寫；單程序下不等於完整 Linux shared-memory 語意。
 - 動態相容只驗證到簡單 musl / glibc 程式，不保證所有發行版、所有 libc 功能或所有 linker 版本。
 - BusyBox 等 multicall 工具可作為單一 applet 程式的基礎，但 BusyBox `init` 需要程序建立與 `wait4`，目前不會成功。

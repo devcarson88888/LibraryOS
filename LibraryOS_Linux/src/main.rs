@@ -10,6 +10,7 @@ mod arch;
 mod console;
 mod elf;
 mod font;
+mod installer;
 mod keyboard;
 mod memory;
 mod shell;
@@ -51,6 +52,7 @@ pub unsafe extern "win64" fn efi_main(
     let boot_services = &mut *system_table.boot_services;
     let uefi_console = console::UefiConsole::new(system_table.con_out);
     console::serial_init();
+    console::install_uefi_output(system_table.con_out);
 
     uefi_console.print(b"LibraryOS: from-scratch x86_64 UEFI kernel\n");
     uefi_console.print(b"LibraryOS: not Linux; Linux x86_64 ABI compatibility layer\n");
@@ -68,6 +70,24 @@ pub unsafe extern "win64" fn efi_main(
         b"/etc/os-release",
         b"NAME=\"LibraryOS\"\nID=libraryos\nVERSION_ID=\"0.1\"\nPRETTY_NAME=\"LibraryOS\"\n",
     );
+
+    if let Some(info) = framebuffer {
+        if let Some(mut fb_console) = FramebufferConsole::new(info) {
+            fb_console.clear();
+            fb_console.write(b"LibraryOS 0.1\n");
+            fb_console.write(b"From-scratch UEFI kernel | Linux x86_64 syscall ABI\n\n");
+            console::install(fb_console);
+        }
+    }
+    installer::init(image_handle, boot_services);
+    console::write(b"LibraryOS: live UEFI mode\n");
+    console::write(b"Type 'install' to install to a disk, or 'run-init' for kernel mode.\n");
+    if shell::run_live() == shell::ShellExit::Halt {
+        x86_64::halt_forever();
+    }
+    installer::deinit();
+    console::clear_uefi_output();
+
     let (memory_map, memory_map_size, memory_map_key, descriptor_size) =
         get_memory_map(boot_services);
     let status = (boot_services.exit_boot_services())(image_handle, memory_map_key);
@@ -88,15 +108,6 @@ pub unsafe extern "win64" fn efi_main(
     let stack_frames = memory::allocate_contiguous(memory::KERNEL_STACK_PAGES)
         .expect("kernel stack allocation failed");
     let kernel_stack_top = (stack_frames as usize + memory::KERNEL_STACK_SIZE) as u64;
-
-    if let Some(info) = framebuffer {
-        if let Some(mut fb_console) = FramebufferConsole::new(info) {
-            fb_console.clear();
-            fb_console.write(b"LibraryOS 0.1\n");
-            fb_console.write(b"From-scratch UEFI kernel | Linux x86_64 syscall ABI\n\n");
-            console::install(fb_console);
-        }
-    }
 
     console::write(b"LibraryOS: boot services exited; kernel is now in control\n");
     console::write(b"LibraryOS: physical memory: ");

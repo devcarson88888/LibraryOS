@@ -16,20 +16,27 @@ impl UefiConsole {
 
     pub unsafe fn print(&self, bytes: &[u8]) {
         serial_write(bytes);
-        let mut buffer = [0u16; 128];
-        for chunk in bytes.chunks(63) {
-            let mut length = 0;
-            for &byte in chunk {
-                if byte == b'\n' {
-                    buffer[length] = b'\r' as u16;
-                    length += 1;
-                }
-                buffer[length] = byte as u16;
+        write_uefi_output(self.output, bytes);
+    }
+}
+
+unsafe fn write_uefi_output(output: *mut SimpleTextOutputProtocol, bytes: &[u8]) {
+    if output.is_null() {
+        return;
+    }
+    let mut buffer = [0u16; 128];
+    for chunk in bytes.chunks(63) {
+        let mut length = 0;
+        for &byte in chunk {
+            if byte == b'\n' {
+                buffer[length] = b'\r' as u16;
                 length += 1;
             }
-            buffer[length] = 0;
-            let _ = ((*self.output).output_string)(self.output, buffer.as_ptr());
+            buffer[length] = byte as u16;
+            length += 1;
         }
+        buffer[length] = 0;
+        let _ = ((*output).output_string)(output, buffer.as_ptr());
     }
 }
 
@@ -73,9 +80,18 @@ pub unsafe fn locate_framebuffer(boot_services: &mut BootServices) -> Option<Fra
 }
 
 static mut ACTIVE_CONSOLE: Option<FramebufferConsole> = None;
+static mut UEFI_OUTPUT: *mut SimpleTextOutputProtocol = core::ptr::null_mut();
 
 pub unsafe fn install(console: FramebufferConsole) {
     ACTIVE_CONSOLE = Some(console);
+}
+
+pub unsafe fn install_uefi_output(output: *mut SimpleTextOutputProtocol) {
+    UEFI_OUTPUT = output;
+}
+
+pub unsafe fn clear_uefi_output() {
+    UEFI_OUTPUT = core::ptr::null_mut();
 }
 
 pub fn write(bytes: &[u8]) {
@@ -83,6 +99,8 @@ pub fn write(bytes: &[u8]) {
     unsafe {
         if let Some(console) = (&mut *&raw mut ACTIVE_CONSOLE).as_mut() {
             console.write(bytes);
+        } else {
+            write_uefi_output(UEFI_OUTPUT, bytes);
         }
     }
 }
@@ -92,6 +110,8 @@ pub fn clear() {
     unsafe {
         if let Some(console) = (&mut *&raw mut ACTIVE_CONSOLE).as_mut() {
             console.clear();
+        } else if !UEFI_OUTPUT.is_null() {
+            let _ = ((*UEFI_OUTPUT).clear_screen)(UEFI_OUTPUT);
         }
     }
 }

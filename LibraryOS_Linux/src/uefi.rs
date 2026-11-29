@@ -53,6 +53,13 @@ pub const GRAPHICS_OUTPUT_PROTOCOL_GUID: Guid = Guid {
     data4: [0x96, 0xfb, 0x7a, 0xde, 0xd0, 0x80, 0x51, 0x6a],
 };
 
+pub const BLOCK_IO_PROTOCOL_GUID: Guid = Guid {
+    data1: 0x964e5b21,
+    data2: 0x6459,
+    data3: 0x11d2,
+    data4: [0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b],
+};
+
 #[repr(C)]
 pub struct SimpleTextOutputProtocol {
     pub reset: unsafe extern "win64" fn(*mut Self, bool) -> EfiStatus,
@@ -61,7 +68,7 @@ pub struct SimpleTextOutputProtocol {
     pub query_mode: usize,
     pub set_mode: usize,
     pub set_attribute: usize,
-    pub clear_screen: usize,
+    pub clear_screen: unsafe extern "win64" fn(*mut Self) -> EfiStatus,
     pub set_cursor_position: usize,
     pub enable_cursor: usize,
     pub mode: usize,
@@ -112,6 +119,18 @@ impl BootServices {
         &mut self,
     ) -> unsafe extern "win64" fn(*const Guid, *mut c_void, *mut *mut c_void) -> EfiStatus {
         mem::transmute(self.functions[37])
+    }
+
+    pub unsafe fn locate_handle_buffer(
+        &mut self,
+    ) -> unsafe extern "win64" fn(
+        usize,
+        *const Guid,
+        *mut c_void,
+        *mut usize,
+        *mut *mut c_void,
+    ) -> EfiStatus {
+        mem::transmute(self.functions[36])
     }
 
     pub unsafe fn exit_boot_services(
@@ -240,10 +259,41 @@ pub struct GraphicsOutputModeInfo {
     pub pixels_per_scan_line: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct BlockIoMedia {
+    pub media_id: u32,
+    pub removable_media: bool,
+    pub media_present: bool,
+    pub logical_partition: bool,
+    pub read_only: bool,
+    pub write_caching: bool,
+    pub block_size: u32,
+    pub io_align: u32,
+    pub last_block: u64,
+    pub lowest_aligned_lba: u64,
+    pub logical_blocks_per_physical_block: u32,
+    pub optimal_transfer_length_granularity: u32,
+}
+
+#[repr(C)]
+pub struct BlockIoProtocol {
+    pub revision: u64,
+    pub media: *mut BlockIoMedia,
+    pub reset: unsafe extern "win64" fn(*mut Self, bool) -> EfiStatus,
+    pub read_blocks:
+        unsafe extern "win64" fn(*mut Self, u32, u64, usize, *mut core::ffi::c_void) -> EfiStatus,
+    pub write_blocks:
+        unsafe extern "win64" fn(*mut Self, u32, u64, usize, *mut core::ffi::c_void) -> EfiStatus,
+    pub flush_blocks: unsafe extern "win64" fn(*mut Self) -> EfiStatus,
+}
+
 const _: () = {
     assert!(mem::size_of::<TableHeader>() == 24);
     assert!(mem::size_of::<MemoryDescriptor>() == 40);
     assert!(mem::size_of::<GraphicsOutputProtocol>() == 32);
     assert!(mem::size_of::<GraphicsOutputMode>() == 40);
     assert!(mem::size_of::<GraphicsOutputModeInfo>() == 36);
+    assert!(mem::size_of::<BlockIoMedia>() == 48);
+    assert!(mem::size_of::<BlockIoProtocol>() == 48);
 };
