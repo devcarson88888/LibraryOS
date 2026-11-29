@@ -8,8 +8,15 @@ const INPUT_FULL: u8 = 0x02;
 const AUXILIARY: u8 = 0x20;
 const CONTROLLER_ERROR: u8 = 0xc0;
 const KEYBOARD_CLOCK_DISABLE: u8 = 0x10;
+const MOUSE_CLOCK_DISABLE: u8 = 0x20;
 const KEYBOARD_IRQ: u8 = 0x01;
+const MOUSE_IRQ: u8 = 0x02;
 const TRANSLATION: u8 = 0x40;
+const ACK: u8 = 0xfa;
+const SET_DEFAULTS: u8 = 0xf6;
+const SET_SCANCODE_SET: u8 = 0xf0;
+const SCANCODE_SET_2: u8 = 0x02;
+const ENABLE_SCANNING: u8 = 0xf4;
 const POLL_LIMIT: usize = 100_000;
 
 const DIGITS: &[u8; 10] = b"1234567890";
@@ -34,15 +41,20 @@ impl Keyboard {
 
     pub fn init(&mut self) {
         drain_output();
-        let Some(configuration) = read_configuration() else {
-            return;
-        };
-        // Keep translation enabled so the decoder receives scancode set 1.
-        let configuration =
-            (configuration | TRANSLATION) & !(KEYBOARD_IRQ | KEYBOARD_CLOCK_DISABLE);
-        if write_configuration(configuration) {
-            drain_output();
+        if let Some(configuration) = read_configuration() {
+            // Polling uses translated set-1 bytes; mouse traffic is not needed by the shell.
+            let configuration = (configuration | TRANSLATION | MOUSE_CLOCK_DISABLE)
+                & !(KEYBOARD_IRQ | MOUSE_IRQ | KEYBOARD_CLOCK_DISABLE);
+            if write_configuration(configuration) {
+                drain_output();
+            }
         }
+        let _ = keyboard_command(SET_DEFAULTS);
+        if keyboard_command(SET_SCANCODE_SET) {
+            let _ = keyboard_command(SCANCODE_SET_2);
+        }
+        let _ = keyboard_command(ENABLE_SCANNING);
+        drain_output();
         *self = Self::new();
     }
 
@@ -188,6 +200,27 @@ fn drain_output() {
         }
         unsafe { x86_64::inb(DATA_PORT) };
     }
+}
+
+fn keyboard_command(command: u8) -> bool {
+    if !wait_for_input() {
+        return false;
+    }
+    unsafe { x86_64::outb(DATA_PORT, command) };
+
+    for _ in 0..POLL_LIMIT {
+        let status = unsafe { x86_64::inb(STATUS_PORT) };
+        if status & OUTPUT_FULL == 0 {
+            unsafe { x86_64::pause() };
+            continue;
+        }
+        let response = unsafe { x86_64::inb(DATA_PORT) };
+        if status & (AUXILIARY | CONTROLLER_ERROR) != 0 {
+            continue;
+        }
+        return response == ACK;
+    }
+    false
 }
 
 fn read_configuration() -> Option<u8> {

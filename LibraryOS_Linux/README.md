@@ -324,7 +324,7 @@ Bash 風格的程序與語言功能仍有限制：
 - `mmap` 可接受 `MAP_SHARED`，但沒有跨程序共享頁或檔案回寫；單程序下不等於完整 Linux shared-memory 語意。
 - 動態相容只驗證到簡單 musl / glibc 程式，不保證所有發行版、所有 libc 功能或所有 linker 版本。
 - BusyBox 等 multicall 工具可作為單一 applet 程式的基礎，但 BusyBox `init` 需要程序建立與 `wait4`，目前不會成功。
-- live shell 使用 UEFI `ConIn`，可透過 firmware 使用 PS/2 或 USB legacy 鍵盤；核心 shell 仍只有 i8042 / PS/2 scancode set 1 與 USB legacy emulation 的基本按鍵，尚無完整 USB 驅動、IRQ 鍵盤處理或方向鍵編輯。
+- live shell 使用 UEFI `ConIn`，可透過 firmware 使用 PS/2 或 USB legacy 鍵盤；核心 shell 在 `ExitBootServices` 後初始化 8042、設定 scancode set 2 與 controller 翻譯，並啟用掃描，USB 鍵盤仍需主機板提供 USB legacy emulation；尚無完整 USB 驅動、IRQ 鍵盤處理或方向鍵編輯。
 - identity map 與實體頁 bitmap 上限為 4 GiB；kernel heap 是 1 MiB bump allocator，`dealloc` 不回收。
 - 真實主機移植前仍需處理 ACPI、APIC、中斷、較高實體位址、不同 GOP pixel format、安全開機與驅動程式。
 
