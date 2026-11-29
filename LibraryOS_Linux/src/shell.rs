@@ -330,7 +330,8 @@ impl Shell {
             self.last_status = 2;
             return true;
         }
-        let (name, arguments) = split_command(line);
+        let name = parsed.word(0).unwrap_or(b"");
+        let (_, arguments) = split_command(line);
         match name {
             b"" => self.last_status = 0,
             b"help" => {
@@ -1196,7 +1197,7 @@ fn print_help() {
   install              Open the disk installation interface\r\n\
   run-init             Leave live mode and execute /init in kernel mode\r\n\
   clear                Clear the console\r\n\
-  exit [status]        Halt the kernel\r\n\
+  exit [status]        Halt the kernel; logout is an alias\r\n\
 \r\n\
 No jobs, external processes, pipelines, writable files, or multiline Bash scripts.\r\n",
     );
@@ -2230,6 +2231,17 @@ fn is_builtin(name: &[u8]) -> bool {
             | b"complete"
             | b"compgen"
             | b"bind"
+            | b"mkdir"
+            | b"rmdir"
+            | b"rm"
+            | b"touch"
+            | b"cp"
+            | b"mv"
+            | b"ln"
+            | b"chmod"
+            | b"chown"
+            | b"dd"
+            | b"tee"
     )
 }
 
@@ -2415,6 +2427,39 @@ mod tests {
         assert_eq!(console::take_output(), b"echo\r\n");
         assert!(shell.execute_line(b"command -v missing"));
         assert_eq!(shell.last_status, 127);
+    }
+
+    #[test]
+    fn quoted_and_escaped_command_names_execute() {
+        console::take_output();
+        let mut shell = Shell::new();
+        for line in [
+            b"\"echo\" quoted".as_slice(),
+            b"'echo' quoted",
+            b"\\echo quoted",
+        ] {
+            assert!(shell.execute_line(line));
+            assert_eq!(shell.last_status, 0);
+            assert_eq!(console::take_output(), b"quoted\r\n");
+        }
+    }
+
+    #[test]
+    fn read_only_command_stubs_are_reported_as_builtins() {
+        console::take_output();
+        let mut shell = Shell::new();
+        assert!(shell.execute_line(b"type rm"));
+        assert_eq!(shell.last_status, 0);
+        assert_eq!(console::take_output(), b"rm is a shell builtin\r\n");
+        assert!(shell.execute_line(b"command -v cp"));
+        assert_eq!(shell.last_status, 0);
+        assert_eq!(console::take_output(), b"cp\r\n");
+        assert!(shell.execute_line(b"rm file"));
+        assert_eq!(shell.last_status, 1);
+        assert_eq!(
+            console::take_output(),
+            b"shell: the boot filesystem is read-only\r\n"
+        );
     }
 
     #[test]

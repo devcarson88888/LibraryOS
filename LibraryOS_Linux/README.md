@@ -134,6 +134,17 @@ bash build.sh
 LibraryOS> install
 
 LibraryOS installation interface
+Detected UEFI whole disks:
+  1: 60160 MiB, 512-byte blocks - LibraryOS boot media; protected
+  2: 499998 MiB, 512-byte blocks - existing partition table; not an empty disk
+No empty writable whole disk was found.
+Existing system disks and the LibraryOS boot disk are never overwritten.
+Attach a separate blank target disk and run install again.
+```
+
+連接合格的空白目標磁碟後，`install` 會列出可用磁碟並要求確認：
+
+```text
 Available target disks:
   1: 128 MiB, 512-byte blocks
 All existing data on the selected disk will be destroyed.
@@ -147,11 +158,11 @@ LibraryOS: installation complete
 
 安全限制：
 
-- 只接受已插入、可寫入、512-byte block 的整顆磁碟，容量至少 65 MiB。
-- 目標的 MBR partition table 必須全為零；不會保留現有分割區，也不會與 Windows 並排安裝。
-- 安裝來源磁碟不會被列出。**永遠不要選擇 Windows 系統碟或開機碟。**
+- 只接受已插入、可寫入、512-byte block 的整顆磁碟，容量至少 65 MiB，且 I/O alignment 不超過 4096 bytes。
+- 目標的 MBR partition table 必須全為零；不會保留現有分割區，也不會與 Windows 並排安裝。只有 Windows 系統碟與 LibraryOS USB 時，沒有安裝目標是預期行為。
+- `install` 會列出 UEFI 曝光的整顆磁碟與拒絕原因；LibraryOS 開機磁碟及既有分割區磁碟會被保護。**永遠不要選擇 Windows 系統碟或開機碟。**
 - 必須輸入完全相符的 `ERASE <編號>` 才開始寫入；輸入 `cancel` 或不符的確認文字會取消。
-- MBR 最後寫入，並在完成前讀回檢查 ESP boot sector 與 partition table，避免把失敗的回報成成功。
+- MBR 最後寫入，並在完成前讀回檢查 ESP boot sector 與 partition table；firmware 回報 `EFI_UNSUPPORTED` 的 flush 仍視為完成，其他寫入錯誤會停止安裝。
 
 live shell 的 `install` 在 `ExitBootServices` 前直接使用 UEFI Block I/O；核心內的 VFS 仍然是唯讀，沒有可寫檔案系統。
 

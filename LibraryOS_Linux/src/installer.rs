@@ -1,6 +1,6 @@
 use crate::uefi::{
     BlockIoMedia, BlockIoProtocol, BootServices, LoadedImage, SimpleTextInputProtocol,
-    BLOCK_IO_PROTOCOL_GUID, EFI_SUCCESS, LOADED_IMAGE_GUID,
+    BLOCK_IO_PROTOCOL_GUID, EFI_SUCCESS, EFI_UNSUPPORTED, LOADED_IMAGE_GUID,
 };
 use crate::{console, keyboard, vfs};
 use core::ffi::c_void;
@@ -92,6 +92,17 @@ const EMPTY_DISK: Disk = Disk {
     },
 };
 
+#[derive(Clone, Copy)]
+struct DiskEntry {
+    disk: Disk,
+    rejection: Option<&'static str>,
+}
+
+const EMPTY_DISK_ENTRY: DiskEntry = DiskEntry {
+    disk: EMPTY_DISK,
+    rejection: Some("unavailable"),
+};
+
 pub fn run(con_in: *mut SimpleTextInputProtocol) -> i64 {
     let Some(context) = context() else {
         console::write(b"install: available only in the live UEFI shell\r\n");
@@ -115,23 +126,32 @@ fn context() -> Option<LiveContext> {
 fn install(context: LiveContext, con_in: *mut SimpleTextInputProtocol) -> Result<(), &'static str> {
     console::write(b"\r\nLibraryOS installation interface\r\n");
     console::write(b"Installs a 64 MiB FAT32 EFI System Partition on an empty disk.\r\n");
-    let (disks, count) = enumerate_disks(context)?;
-    if count == 0 {
+    let (entries, count) = enumerate_disks(context)?;
+    print_disk_report(&entries[..count]);
+    let target_count = entries[..count]
+        .iter()
+        .filter(|entry| entry.rejection.is_none())
+        .count();
+    if target_count == 0 {
         console::write(
             b"No empty writable whole disk was found.\r\n\
-             Attach a target disk and run install again.\r\n",
+             Existing system disks and the LibraryOS boot disk are never overwritten.\r\n\
+             Attach a separate blank target disk and run install again.\r\n",
         );
         return Err("no installation target");
     }
 
     console::write(b"Available target disks:\r\n");
-    for disk in &disks[..count] {
+    for entry in &entries[..count] {
+        if entry.rejection.is_some() {
+            continue;
+        }
         console::write(b"  ");
-        console::write_number(disk.number as u64);
+        console::write_number(entry.disk.number as u64);
         console::write(b": ");
-        console::write_number(disk_byte_count(*disk) / (1024 * 1024));
+        console::write_number(disk_byte_count(entry.disk) / (1024 * 1024));
         console::write(b" MiB, ");
-        console::write_number(disk.media.block_size as u64);
+        console::write_number(entry.disk.media.block_size as u64);
         console::write(b"-byte blocks\r\n");
     }
     console::write(b"All existing data on the selected disk will be destroyed.\r\n");
@@ -144,8 +164,12 @@ fn install(context: LiveContext, con_in: *mut SimpleTextInputProtocol) -> Result
         return Err("cancelled");
     }
     let selected = parse_number(selection)
-        .and_then(|number| disks[..count].iter().find(|disk| disk.number == number))
-        .copied()
+        .and_then(|number| {
+            entries[..count]
+                .iter()
+                .find(|entry| entry.rejection.is_none() && entry.disk.number == number)
+        })
+        .map(|entry| entry.disk)
         .ok_or("invalid disk selection")?;
 
     console::write(b"Type ERASE ");
@@ -173,7 +197,7 @@ fn install(context: LiveContext, con_in: *mut SimpleTextInputProtocol) -> Result
     Ok(())
 }
 
-fn enumerate_disks(context: LiveContext) -> Result<([Disk; MAX_DISKS], usize), &'static str> {
+fn enumerate_disks(context: LiveContext) -> Result<([DiskEntry; MAX_DISKS], usize), &'static str> {
     let boot_services = unsafe { &mut *context.boot_services };
     let mut handle_count = 0usize;
     let mut handles: *mut c_void = core::ptr::null_mut();
@@ -188,26 +212,26 @@ fn enumerate_disks(context: LiveContext) -> Result<([Disk; MAX_DISKS], usize), &
     };
     if status != EFI_SUCCESS {
         return if handle_count == 0 {
-            Ok(([EMPTY_DISK; MAX_DISKS], 0))
+            Ok(([EMPTY_DISK_ENTRY; MAX_DISKS], 0))
         } else {
             Err("cannot enumerate UEFI disks")
         };
     }
     if handles.is_null() {
-        return Ok(([EMPTY_DISK; MAX_DISKS], 0));
+        return Ok(([EMPTY_DISK_ENTRY; MAX_DISKS], 0));
     }
     if handle_count > MAX_DISKS {
         unsafe {
             (boot_services.free_pool())(handles);
         }
-        return Err("too many UEFI disks");
+        return Err("too many UEFI disk handles");
     }
 
-    let mut disks = [EMPTY_DISK; MAX_DISKS];
+    let mut entries = [EMPTY_DISK_ENTRY; MAX_DISKS];
     let mut count = 0usize;
     for index in 0..handle_count {
         let handle = unsafe { *handles.cast::<*mut c_void>().add(index) };
-        if handle.is_null() || handle == context.source_handle {
+        if handle.is_null() {
             continue;
         }
         let mut protocol_pointer: *mut c_void = core::ptr::null_mut();
@@ -227,13 +251,7 @@ fn enumerate_disks(context: LiveContext) -> Result<([Disk; MAX_DISKS], usize), &
             continue;
         }
         let media = unsafe { *media_pointer };
-        if !media.media_present
-            || media.logical_partition
-            || media.read_only
-            || media.block_size != SECTOR_SIZE as u32
-            || media.io_align > 4096
-            || media.last_block.saturating_add(1) < DISK_SECTORS
-        {
+        if media.logical_partition {
             continue;
         }
         let disk = Disk {
@@ -241,29 +259,139 @@ fn enumerate_disks(context: LiveContext) -> Result<([Disk; MAX_DISKS], usize), &
             protocol,
             media,
         };
-        if !has_empty_partition_table(disk) {
-            continue;
-        }
-        disks[count] = disk;
+        let rejection = if handle == context.source_handle || is_libraryos_boot_disk(disk) {
+            Some("LibraryOS boot media; protected")
+        } else {
+            media_rejection(media).or_else(|| match partition_table_state(disk) {
+                PartitionTableState::Empty => None,
+                PartitionTableState::Existing => {
+                    Some("existing partition table; not an empty disk")
+                }
+                PartitionTableState::Unreadable => Some("cannot read the partition table"),
+            })
+        };
+        entries[count] = DiskEntry { disk, rejection };
         count += 1;
     }
     unsafe {
         (boot_services.free_pool())(handles);
     }
-    Ok((disks, count))
+    Ok((entries, count))
 }
 
-fn has_empty_partition_table(disk: Disk) -> bool {
+fn print_disk_report(entries: &[DiskEntry]) {
+    if entries.is_empty() {
+        console::write(b"UEFI exposed no whole-disk Block I/O handles.\r\n");
+        return;
+    }
+    console::write(b"Detected UEFI whole disks:\r\n");
+    for entry in entries {
+        console::write(b"  ");
+        console::write_number(entry.disk.number as u64);
+        console::write(b": ");
+        console::write_number(disk_byte_count(entry.disk) / (1024 * 1024));
+        console::write(b" MiB, ");
+        console::write_number(entry.disk.media.block_size as u64);
+        console::write(b"-byte blocks");
+        if let Some(reason) = entry.rejection {
+            console::write(b" - ");
+            console::write(reason.as_bytes());
+        } else {
+            console::write(b" - eligible");
+        }
+        console::write(b"\r\n");
+    }
+}
+
+fn media_rejection(media: BlockIoMedia) -> Option<&'static str> {
+    if !media.media_present {
+        Some("media not present")
+    } else if media.read_only {
+        Some("read-only")
+    } else if media.block_size != SECTOR_SIZE as u32 {
+        Some("unsupported block size; 512-byte sectors required")
+    } else if media.io_align > 4096 {
+        Some("unsupported I/O alignment")
+    } else if media.last_block.saturating_add(1) < DISK_SECTORS {
+        Some("smaller than 64 MiB")
+    } else {
+        None
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PartitionTableState {
+    Empty,
+    Existing,
+    Unreadable,
+}
+
+fn partition_table_state(disk: Disk) -> PartitionTableState {
+    if !read_disk_sector(disk, 0) {
+        return PartitionTableState::Unreadable;
+    }
+    if partition_table_is_empty(&io_buffer_sector()) {
+        PartitionTableState::Empty
+    } else {
+        PartitionTableState::Existing
+    }
+}
+
+fn is_libraryos_boot_disk(disk: Disk) -> bool {
+    if !read_disk_sector(disk, 0) {
+        return false;
+    }
+    let mbr = io_buffer_sector();
+    if mbr[510..512] != [0x55, 0xAA] {
+        return false;
+    }
+    for index in 0..4 {
+        let entry = &mbr[446 + index * 16..462 + index * 16];
+        if entry[4] == 0 {
+            continue;
+        }
+        let start = u32::from_le_bytes(entry[8..12].try_into().unwrap());
+        if start != 0
+            && read_disk_sector(disk, u64::from(start))
+            && is_libraryos_volume(&io_buffer_sector())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn read_disk_sector(disk: Disk, lba: u64) -> bool {
     let status = unsafe {
         ((*disk.protocol).read_blocks)(
             disk.protocol,
             disk.media.media_id,
-            0,
+            lba,
             SECTOR_SIZE,
             core::ptr::addr_of_mut!(IO_BUFFER.0).cast(),
         )
     };
-    status == EFI_SUCCESS && unsafe { IO_BUFFER.0[446..510].iter().all(|byte| *byte == 0) }
+    status == EFI_SUCCESS
+}
+
+fn io_buffer_sector() -> [u8; SECTOR_SIZE] {
+    let mut sector = [0u8; SECTOR_SIZE];
+    unsafe {
+        core::ptr::copy_nonoverlapping(
+            core::ptr::addr_of!(IO_BUFFER.0).cast::<u8>(),
+            sector.as_mut_ptr(),
+            SECTOR_SIZE,
+        );
+    }
+    sector
+}
+
+fn partition_table_is_empty(sector: &[u8]) -> bool {
+    sector[446..510].iter().all(|byte| *byte == 0)
+}
+
+fn is_libraryos_volume(sector: &[u8]) -> bool {
+    sector[3..11] == *b"LIBRARY " && sector[82..90] == *b"FAT32   "
 }
 
 fn disk_byte_count(disk: Disk) -> u64 {
@@ -610,7 +738,7 @@ fn write_sectors(disk: Disk, lba: u64, sectors: usize, buffer: &[u8]) -> Result<
 
 fn flush(disk: Disk) -> Result<(), &'static str> {
     let status = unsafe { ((*disk.protocol).flush_blocks)(disk.protocol) };
-    if status == EFI_SUCCESS {
+    if status == EFI_SUCCESS || status == EFI_UNSUPPORTED {
         Ok(())
     } else {
         Err("target disk flush failed")
@@ -881,7 +1009,8 @@ fn put_u32(output: &mut [u8], value: u32) {
 mod tests {
     use super::{
         build_bpb, build_directory_sector, build_fat_sector, build_fsinfo, build_mbr, fat_name,
-        parse_number, put_fat_entry, Plan, DISK_SECTORS, FAT_BACKUP_SECTOR, FAT_DATA_CLUSTERS,
+        is_libraryos_volume, media_rejection, parse_number, partition_table_is_empty,
+        put_fat_entry, Plan, DISK_SECTORS, EMPTY_DISK, FAT_BACKUP_SECTOR, FAT_DATA_CLUSTERS,
         FAT_DATA_START_SECTOR, FAT_DIRECTORY_CLUSTERS, FAT_FAT_SECTORS, FAT_FSINFO_SECTOR,
         FAT_LIBOS_CLUSTER, FAT_RESERVED_SECTORS, FAT_ROOT_CLUSTER, PARTITION_LBA,
         PARTITION_SECTORS, SECTOR_SIZE,
@@ -922,6 +1051,45 @@ mod tests {
         assert_eq!(&sector[48..50], &(FAT_FSINFO_SECTOR as u16).to_le_bytes());
         assert_eq!(&sector[50..52], &(FAT_BACKUP_SECTOR as u16).to_le_bytes());
         assert_eq!(&sector[82..90], b"FAT32   ");
+    }
+
+    #[test]
+    fn installer_recognizes_empty_tables_and_libraryos_volumes() {
+        let mut sector = [0u8; SECTOR_SIZE];
+        assert!(partition_table_is_empty(&sector));
+        sector[450] = 0xEE;
+        assert!(!partition_table_is_empty(&sector));
+
+        build_bpb(&mut sector);
+        assert!(is_libraryos_volume(&sector));
+        sector[82] = b'X';
+        assert!(!is_libraryos_volume(&sector));
+    }
+
+    #[test]
+    fn media_rejection_explains_unsupported_targets() {
+        let mut media = EMPTY_DISK.media;
+        assert_eq!(media_rejection(media), Some("media not present"));
+        media.media_present = true;
+        media.block_size = SECTOR_SIZE as u32;
+        media.io_align = 4096;
+        media.last_block = DISK_SECTORS - 1;
+        assert_eq!(media_rejection(media), None);
+
+        media.read_only = true;
+        assert_eq!(media_rejection(media), Some("read-only"));
+        media.read_only = false;
+        media.block_size = 4096;
+        assert_eq!(
+            media_rejection(media),
+            Some("unsupported block size; 512-byte sectors required")
+        );
+        media.block_size = SECTOR_SIZE as u32;
+        media.io_align = 8192;
+        assert_eq!(media_rejection(media), Some("unsupported I/O alignment"));
+        media.io_align = 4096;
+        media.last_block = DISK_SECTORS - 2;
+        assert_eq!(media_rejection(media), Some("smaller than 64 MiB"));
     }
 
     #[test]

@@ -5,6 +5,7 @@ pub type EfiStatus = usize;
 
 pub const EFI_SUCCESS: EfiStatus = 0;
 pub const EFI_ERROR: EfiStatus = 1usize << 63;
+pub const EFI_UNSUPPORTED: EfiStatus = EFI_ERROR | 3;
 pub const EFI_NOT_READY: EfiStatus = EFI_ERROR | 6;
 
 #[repr(C)]
