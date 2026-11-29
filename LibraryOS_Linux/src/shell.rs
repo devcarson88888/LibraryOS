@@ -1,13 +1,30 @@
 use crate::{arch::x86_64, console, installer, keyboard, memory, rtc, uefi, vfs};
 
+#[path = "shell/arithmetic.rs"]
+mod arithmetic;
+#[path = "shell/parse.rs"]
+mod parse;
+
 const MAX_LINE_LENGTH: usize = 256;
 const MAX_WORDS: usize = 16;
 const MAX_WORD_LENGTH: usize = 128;
-const MAX_VARIABLES: usize = 12;
+const MAX_VARIABLES: usize = 32;
 const MAX_ALIASES: usize = 8;
 const MAX_HISTORY: usize = 8;
 const MAX_DIRECTORIES: usize = 8;
+const MAX_SCRIPT_LENGTH: usize = 4096;
+const MAX_FUNCTIONS: usize = 8;
+const MAX_FUNCTION_LENGTH: usize = 512;
+const MAX_ARRAYS: usize = 6;
+const MAX_ARRAY_VALUES: usize = 16;
+const MAX_SCOPES: usize = 6;
+const MAX_POSITIONALS: usize = 16;
+const MAX_COMPLETIONS: usize = 8;
+const MAX_DISABLED_BUILTINS: usize = 16;
+const MAX_TRAPS: usize = 4;
+const MAX_EXECUTION_STEPS: usize = 10_000;
 const PROMPT: &[u8] = b"libraryos> ";
+const CONTINUATION_PROMPT: &[u8] = b"...> ";
 const OS_NAME: &[u8] = b"LibraryOS";
 const OS_VERSION: &[u8] = b"0.1";
 const ARCH_NAME: &[u8] = b"x86_64";
@@ -160,10 +177,12 @@ fn run_shell(live: bool, uefi_input: UefiInput) -> ShellExit {
             }
             InputAction::Cancel => {
                 console::write(b"^C\r\n");
+                shell.clear_pending_script();
                 print_prompt(&mut shell);
             }
             InputAction::Overflow => {
                 console::write(b"\x07\r\nshell: input too long\r\n");
+                shell.clear_pending_script();
                 print_prompt(&mut shell);
             }
         }
@@ -172,18 +191,27 @@ fn run_shell(live: bool, uefi_input: UefiInput) -> ShellExit {
 
 fn print_prompt(shell: &mut Shell) {
     shell.rendered_length = 0;
-    console::write(PROMPT);
+    console::write(if shell.pending_length == 0 {
+        PROMPT
+    } else {
+        CONTINUATION_PROMPT
+    });
 }
 
 fn redraw_line(shell: &mut Shell) {
+    let prompt = if shell.pending_length == 0 {
+        PROMPT
+    } else {
+        CONTINUATION_PROMPT
+    };
     console::write(b"\r");
-    console::write(PROMPT);
+    console::write(prompt);
     console::write(&shell.line[..shell.line_length]);
     for _ in shell.line_length..shell.rendered_length {
         console::write(b" ");
     }
     console::write(b"\r");
-    console::write(PROMPT);
+    console::write(prompt);
     console::write(&shell.line[..shell.cursor]);
     shell.rendered_length = shell.line_length;
 }
@@ -222,6 +250,7 @@ struct Variable {
     value: StoredText,
     exported: bool,
     readonly: bool,
+    scope: u8,
 }
 
 const EMPTY_VARIABLE: Variable = Variable {
@@ -230,6 +259,7 @@ const EMPTY_VARIABLE: Variable = Variable {
     value: StoredText::EMPTY,
     exported: false,
     readonly: false,
+    scope: 0,
 };
 
 #[derive(Clone, Copy)]
@@ -244,6 +274,120 @@ const EMPTY_ALIAS: Alias = Alias {
     name_length: 0,
     value: StoredText::EMPTY,
 };
+
+#[derive(Clone, Copy)]
+struct Function {
+    name: [u8; 32],
+    name_length: usize,
+    body: [u8; MAX_FUNCTION_LENGTH],
+    body_length: usize,
+}
+
+const EMPTY_FUNCTION: Function = Function {
+    name: [0; 32],
+    name_length: 0,
+    body: [0; MAX_FUNCTION_LENGTH],
+    body_length: 0,
+};
+
+#[derive(Clone, Copy)]
+struct Array {
+    name: [u8; 32],
+    name_length: usize,
+    values: [StoredText; MAX_ARRAY_VALUES],
+    present: [bool; MAX_ARRAY_VALUES],
+    value_count: usize,
+}
+
+const EMPTY_ARRAY: Array = Array {
+    name: [0; 32],
+    name_length: 0,
+    values: [StoredText::EMPTY; MAX_ARRAY_VALUES],
+    present: [false; MAX_ARRAY_VALUES],
+    value_count: 0,
+};
+
+#[derive(Clone, Copy)]
+struct CallFrame {
+    name: [u8; 32],
+    name_length: usize,
+    positionals: [[u8; MAX_WORD_LENGTH]; MAX_POSITIONALS],
+    positional_lengths: [usize; MAX_POSITIONALS],
+    positional_count: usize,
+    optind: usize,
+    cluster: usize,
+}
+
+const EMPTY_FRAME: CallFrame = CallFrame {
+    name: [0; 32],
+    name_length: 0,
+    positionals: [[0; MAX_WORD_LENGTH]; MAX_POSITIONALS],
+    positional_lengths: [0; MAX_POSITIONALS],
+    positional_count: 0,
+    optind: 1,
+    cluster: 1,
+};
+
+#[derive(Clone, Copy)]
+struct Completion {
+    name: [u8; 32],
+    name_length: usize,
+    wordlist: StoredText,
+    action: u8,
+    prefix: StoredText,
+    suffix: StoredText,
+}
+
+const EMPTY_COMPLETION: Completion = Completion {
+    name: [0; 32],
+    name_length: 0,
+    wordlist: StoredText::EMPTY,
+    action: 0,
+    prefix: StoredText::EMPTY,
+    suffix: StoredText::EMPTY,
+};
+
+#[derive(Clone, Copy)]
+struct Trap {
+    name: [u8; 16],
+    name_length: usize,
+    action: StoredText,
+}
+
+const EMPTY_TRAP: Trap = Trap {
+    name: [0; 16],
+    name_length: 0,
+    action: StoredText::EMPTY,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Flow {
+    Normal,
+    Break(usize),
+    Continue(usize),
+    Return,
+}
+
+#[derive(Clone, Copy)]
+struct ShellOptions {
+    allexport: bool,
+    errexit: bool,
+    nounset: bool,
+    xtrace: bool,
+    noclobber: bool,
+    nullglob: bool,
+}
+
+impl ShellOptions {
+    const EMPTY: Self = Self {
+        allexport: false,
+        errexit: false,
+        nounset: false,
+        xtrace: false,
+        noclobber: false,
+        nullglob: false,
+    };
+}
 
 struct Shell {
     line: [u8; MAX_LINE_LENGTH],
@@ -264,6 +408,27 @@ struct Shell {
     variable_count: usize,
     aliases: [Alias; MAX_ALIASES],
     alias_count: usize,
+    functions: [Function; MAX_FUNCTIONS],
+    function_count: usize,
+    arrays: [Array; MAX_ARRAYS],
+    array_count: usize,
+    frames: [CallFrame; MAX_SCOPES],
+    frame_count: usize,
+    completions: [Completion; MAX_COMPLETIONS],
+    completion_count: usize,
+    disabled_builtins: [StoredText; MAX_DISABLED_BUILTINS],
+    disabled_builtin_count: usize,
+    traps: [Trap; MAX_TRAPS],
+    trap_count: usize,
+    options: ShellOptions,
+    flow: Flow,
+    loop_depth: usize,
+    alias_depth: usize,
+    condition_depth: usize,
+    execution_steps: usize,
+    pending_script: [u8; MAX_SCRIPT_LENGTH],
+    pending_length: usize,
+    bypass_builtin: bool,
     history: [[u8; MAX_LINE_LENGTH]; MAX_HISTORY],
     history_lengths: [usize; MAX_HISTORY],
     history_count: usize,
@@ -274,8 +439,22 @@ struct Shell {
     last_status: i64,
     umask: u16,
     script_depth: usize,
+    source_depth: usize,
     start_kernel: bool,
     uefi_input: UefiInput,
+}
+
+impl arithmetic::Variables for Shell {
+    fn get(&self, name: &[u8]) -> Option<i64> {
+        self.variable(name)
+            .and_then(|variable| parse_i64(variable.value.as_slice()))
+    }
+
+    fn set(&mut self, name: &[u8], value: i64) -> bool {
+        let mut bytes = [0u8; 32];
+        let length = format_decimal(value, &mut bytes);
+        self.set_variable(name, &bytes[..length], false)
+    }
 }
 
 impl Shell {
@@ -299,6 +478,27 @@ impl Shell {
             variable_count: 0,
             aliases: [EMPTY_ALIAS; MAX_ALIASES],
             alias_count: 0,
+            functions: [EMPTY_FUNCTION; MAX_FUNCTIONS],
+            function_count: 0,
+            arrays: [EMPTY_ARRAY; MAX_ARRAYS],
+            array_count: 0,
+            frames: [EMPTY_FRAME; MAX_SCOPES],
+            frame_count: 1,
+            completions: [EMPTY_COMPLETION; MAX_COMPLETIONS],
+            completion_count: 0,
+            disabled_builtins: [StoredText::EMPTY; MAX_DISABLED_BUILTINS],
+            disabled_builtin_count: 0,
+            traps: [EMPTY_TRAP; MAX_TRAPS],
+            trap_count: 0,
+            options: ShellOptions::EMPTY,
+            flow: Flow::Normal,
+            loop_depth: 0,
+            alias_depth: 0,
+            condition_depth: 0,
+            execution_steps: 0,
+            pending_script: [0; MAX_SCRIPT_LENGTH],
+            pending_length: 0,
+            bypass_builtin: false,
             history: [[0; MAX_LINE_LENGTH]; MAX_HISTORY],
             history_lengths: [0; MAX_HISTORY],
             history_count: 0,
@@ -309,11 +509,14 @@ impl Shell {
             last_status: 0,
             umask: 0o022,
             script_depth: 0,
+            source_depth: 0,
             start_kernel: false,
             uefi_input: None,
         };
         shell.current_directory[0] = b'/';
         shell.previous_directory[0] = b'/';
+        shell.frames[0].name[..9].copy_from_slice(b"libraryos");
+        shell.frames[0].name_length = 9;
         shell.set_variable(b"HOME", b"/", false);
         shell.set_variable(b"PWD", b"/", false);
         shell.set_variable(b"OLDPWD", b"/", false);
@@ -504,46 +707,1108 @@ impl Shell {
         &self.command[..self.command_length]
     }
 
+    fn current_frame(&self) -> &CallFrame {
+        &self.frames[self.frame_count - 1]
+    }
+
+    fn current_frame_mut(&mut self) -> &mut CallFrame {
+        &mut self.frames[self.frame_count - 1]
+    }
+
+    fn positional(&self, number: usize) -> Option<&[u8]> {
+        let frame = self.current_frame();
+        if number == 0 {
+            let frame = &self.frames[0];
+            return Some(&frame.name[..frame.name_length]);
+        }
+        let index = number.checked_sub(1)?;
+        if index < frame.positional_count {
+            Some(&frame.positionals[index][..frame.positional_lengths[index]])
+        } else {
+            None
+        }
+    }
+
+    fn set_positionals(&mut self, tokens: &TokenList, start: usize) -> bool {
+        let count = tokens.count.saturating_sub(start);
+        if count > MAX_POSITIONALS {
+            return false;
+        }
+        let frame = self.current_frame_mut();
+        frame.positional_count = count;
+        frame.optind = 1;
+        frame.cluster = 1;
+        for (index, word) in tokens.words(start, tokens.count).enumerate() {
+            frame.positionals[index][..word.len()].copy_from_slice(word);
+            frame.positional_lengths[index] = word.len();
+        }
+        true
+    }
+
+    fn shift_positionals(&mut self, count: usize) -> bool {
+        let frame = self.current_frame_mut();
+        if count > frame.positional_count {
+            return false;
+        }
+        for index in count..frame.positional_count {
+            frame.positionals[index - count] = frame.positionals[index];
+            frame.positional_lengths[index - count] = frame.positional_lengths[index];
+        }
+        frame.positional_count -= count;
+        frame.optind = 1;
+        frame.cluster = 1;
+        true
+    }
+
+    fn function_index(&self, name: &[u8]) -> Option<usize> {
+        self.functions[..self.function_count]
+            .iter()
+            .position(|function| {
+                function.name_length == name.len() && function.name[..function.name_length] == *name
+            })
+    }
+
+    fn define_function(&mut self, name: &[u8], body: &[u8]) -> bool {
+        if !valid_name(name) || body.len() > MAX_FUNCTION_LENGTH {
+            return false;
+        }
+        let function = Function {
+            name: [0; 32],
+            name_length: name.len(),
+            body: [0; MAX_FUNCTION_LENGTH],
+            body_length: body.len(),
+        };
+        let mut function = function;
+        function.name[..name.len()].copy_from_slice(name);
+        function.body[..body.len()].copy_from_slice(body);
+        if let Some(index) = self.function_index(name) {
+            self.functions[index] = function;
+        } else if self.function_count < MAX_FUNCTIONS {
+            self.functions[self.function_count] = function;
+            self.function_count += 1;
+        } else {
+            return false;
+        }
+        true
+    }
+
+    fn push_function_frame(&mut self, name: &[u8], tokens: &TokenList, start: usize) -> bool {
+        if self.frame_count == MAX_SCOPES || tokens.count.saturating_sub(start) > MAX_POSITIONALS {
+            return false;
+        }
+        self.frame_count += 1;
+        self.frames[self.frame_count - 1] = EMPTY_FRAME;
+        self.frames[self.frame_count - 1].name[..name.len()].copy_from_slice(name);
+        self.frames[self.frame_count - 1].name_length = name.len();
+        if !self.set_positionals(tokens, start) {
+            self.frame_count -= 1;
+            return false;
+        }
+        true
+    }
+
+    fn pop_function_frame(&mut self) {
+        if self.frame_count > 1 {
+            self.frame_count -= 1;
+            let scope = self.frame_count as u8;
+            let mut index = 0usize;
+            while index < self.variable_count {
+                if self.variables[index].scope >= scope {
+                    for next in index + 1..self.variable_count {
+                        self.variables[next - 1] = self.variables[next];
+                    }
+                    self.variable_count -= 1;
+                } else {
+                    index += 1;
+                }
+            }
+        }
+    }
+
+    fn set_local_variable(&mut self, name: &[u8], value: &[u8], readonly: bool) -> bool {
+        if self.frame_count <= 1 || !valid_name(name) {
+            return false;
+        }
+        let allexport = self.options.allexport;
+        let scope = (self.frame_count - 1) as u8;
+        if let Some(variable) =
+            self.variables[..self.variable_count]
+                .iter_mut()
+                .rev()
+                .find(|variable| {
+                    variable.scope == scope
+                        && variable.name_length == name.len()
+                        && variable.name[..variable.name_length] == *name
+                })
+        {
+            if variable.readonly {
+                return false;
+            }
+            let Some(value) = StoredText::from_bytes(value) else {
+                return false;
+            };
+            variable.value = value;
+            variable.readonly |= readonly;
+            variable.exported |= allexport;
+            return true;
+        }
+        if self.variable_count == MAX_VARIABLES {
+            return false;
+        }
+        let Some(value) = StoredText::from_bytes(value) else {
+            return false;
+        };
+        self.variables[self.variable_count] = Variable {
+            name: [0; 32],
+            name_length: name.len(),
+            value,
+            exported: self.options.allexport,
+            readonly,
+            scope,
+        };
+        self.variables[self.variable_count].name[..name.len()].copy_from_slice(name);
+        self.variable_count += 1;
+        true
+    }
+
+    fn array(&self, name: &[u8]) -> Option<&Array> {
+        self.arrays[..self.array_count].iter().find(|array| {
+            array.name_length == name.len() && array.name[..array.name_length] == *name
+        })
+    }
+
+    fn array_mut(&mut self, name: &[u8]) -> Option<&mut Array> {
+        self.arrays[..self.array_count].iter_mut().find(|array| {
+            array.name_length == name.len() && array.name[..array.name_length] == *name
+        })
+    }
+
+    fn ensure_array(&mut self, name: &[u8]) -> bool {
+        if !valid_name(name) {
+            return false;
+        }
+        if self.array(name).is_some() {
+            return true;
+        }
+        if self.array_count == MAX_ARRAYS {
+            return false;
+        }
+        self.arrays[self.array_count].name[..name.len()].copy_from_slice(name);
+        self.arrays[self.array_count].name_length = name.len();
+        self.array_count += 1;
+        true
+    }
+
+    fn set_array_value(&mut self, name: &[u8], index: usize, value: &[u8]) -> bool {
+        if !self.ensure_array(name) || index >= MAX_ARRAY_VALUES {
+            return false;
+        }
+        let Some(stored) = StoredText::from_bytes(value) else {
+            return false;
+        };
+        let array = self.array_mut(name).unwrap();
+        array.values[index] = stored;
+        array.present[index] = true;
+        array.value_count = array.value_count.max(index + 1);
+        true
+    }
+
+    fn unset_array(&mut self, name: &[u8]) -> bool {
+        let Some(index) = self.arrays[..self.array_count].iter().position(|array| {
+            array.name_length == name.len() && array.name[..array.name_length] == *name
+        }) else {
+            return false;
+        };
+        for next in index + 1..self.array_count {
+            self.arrays[next - 1] = self.arrays[next];
+        }
+        self.array_count -= 1;
+        true
+    }
+
+    fn unset_array_element(&mut self, target: &[u8]) -> bool {
+        let Some((name, index_text)) = target.rsplit_once(|&byte| byte == b'[') else {
+            return false;
+        };
+        let Some(index_text) = index_text.strip_suffix(b"]") else {
+            return false;
+        };
+        let Some(index) = parse_usize(index_text) else {
+            return false;
+        };
+        let Some(array) = self.array_mut(name) else {
+            return false;
+        };
+        if index >= array.value_count || !array.present[index] {
+            return true;
+        }
+        array.values[index] = StoredText::EMPTY;
+        array.present[index] = false;
+        while array.value_count > 0 && !array.present[array.value_count - 1] {
+            array.value_count -= 1;
+        }
+        true
+    }
+
+    fn builtin_enabled(&self, name: &[u8]) -> bool {
+        !self.disabled_builtins[..self.disabled_builtin_count]
+            .iter()
+            .any(|disabled| disabled.as_slice() == name)
+    }
+
+    fn set_builtin_enabled(&mut self, name: &[u8], enabled: bool) -> bool {
+        if !is_builtin(name) {
+            return false;
+        }
+        let existing = self.disabled_builtins[..self.disabled_builtin_count]
+            .iter()
+            .position(|disabled| disabled.as_slice() == name);
+        if enabled {
+            if let Some(index) = existing {
+                for next in index + 1..self.disabled_builtin_count {
+                    self.disabled_builtins[next - 1] = self.disabled_builtins[next];
+                }
+                self.disabled_builtin_count -= 1;
+            }
+        } else if existing.is_none() {
+            if self.disabled_builtin_count == MAX_DISABLED_BUILTINS {
+                return false;
+            }
+            self.disabled_builtins[self.disabled_builtin_count] =
+                StoredText::from_bytes(name).unwrap();
+            self.disabled_builtin_count += 1;
+        }
+        true
+    }
+
+    fn option(&self, name: &[u8]) -> Option<bool> {
+        match name {
+            b"allexport" | b"-a" => Some(self.options.allexport),
+            b"errexit" | b"-e" => Some(self.options.errexit),
+            b"nounset" | b"-u" => Some(self.options.nounset),
+            b"xtrace" | b"-x" => Some(self.options.xtrace),
+            b"noclobber" | b"-C" => Some(self.options.noclobber),
+            b"nullglob" => Some(self.options.nullglob),
+            _ => None,
+        }
+    }
+
+    fn set_option(&mut self, name: &[u8], enabled: bool) -> bool {
+        match name {
+            b"allexport" | b"-a" => self.options.allexport = enabled,
+            b"errexit" | b"-e" => self.options.errexit = enabled,
+            b"nounset" | b"-u" => self.options.nounset = enabled,
+            b"xtrace" | b"-x" => self.options.xtrace = enabled,
+            b"noclobber" | b"-C" => self.options.noclobber = enabled,
+            b"nullglob" => self.options.nullglob = enabled,
+            _ => return false,
+        }
+        true
+    }
+
+    fn clear_pending_script(&mut self) {
+        self.pending_length = 0;
+    }
+
     fn execute_current(&mut self) -> bool {
         let mut line = [0u8; MAX_LINE_LENGTH];
         line[..self.command_length].copy_from_slice(&self.command[..self.command_length]);
         let length = self.command_length;
-        self.remember_history(&line[..length]);
-        self.execute_line(&line[..length])
+        if self.pending_length == 0 {
+            self.remember_history(&line[..length]);
+        }
+        let separator = if self.pending_length == 0 { 0 } else { 1 };
+        if self.pending_length + separator + length + 1 > MAX_SCRIPT_LENGTH {
+            console::write(b"shell: input too long\r\n");
+            self.clear_pending_script();
+            self.last_status = 2;
+            return true;
+        }
+        if separator != 0 {
+            self.pending_script[self.pending_length] = b'\n';
+            self.pending_length += 1;
+        }
+        self.pending_script[self.pending_length..self.pending_length + length]
+            .copy_from_slice(&line[..length]);
+        self.pending_length += length;
+        self.pending_script[self.pending_length] = b'\n';
+        self.pending_length += 1;
+
+        let program = parse::parse(&self.pending_script[..self.pending_length]);
+        if program.incomplete {
+            return true;
+        }
+        self.clear_pending_script();
+        match program.error {
+            parse::ParseError::None => {
+                self.flow = Flow::Normal;
+                self.execute_program(&program, program.root)
+            }
+            parse::ParseError::TooLarge => {
+                console::write(b"shell: script is too large\r\n");
+                self.last_status = 2;
+                true
+            }
+            parse::ParseError::TooDeep => {
+                console::write(b"shell: script nesting is too deep\r\n");
+                self.last_status = 2;
+                true
+            }
+            parse::ParseError::Syntax => {
+                console::write(b"shell: syntax error near unexpected token\r\n");
+                self.last_status = 2;
+                true
+            }
+        }
+    }
+
+    fn execute_script(&mut self, source: &[u8]) -> bool {
+        let program = parse::parse(source);
+        if !program.is_complete() {
+            console::write(b"shell: syntax error in script\r\n");
+            self.last_status = 2;
+            return true;
+        }
+        self.execute_program(&program, program.root)
     }
 
     fn execute_line(&mut self, line: &[u8]) -> bool {
         let line = trim_spaces(line);
-        if let Some(rest) = line.strip_prefix(b"!") {
-            if rest.first() == Some(&b' ') || rest.first() == Some(&b'\t') {
-                self.execute_line(trim_spaces(rest));
-                self.last_status = i64::from(self.last_status == 0);
-                return true;
-            }
+        if line.is_empty() {
+            self.last_status = 0;
+            return true;
         }
-        if contains_pipeline(line) {
-            console::write(b"shell: pipelines are not supported\r\n");
+        let program = parse::parse(line);
+        if !program.is_complete() {
+            console::write(b"shell: syntax error or incomplete input\r\n");
             self.last_status = 2;
             return true;
         }
-        let (name, arguments) = split_command(line);
-        if let Some(alias) = self.alias(name) {
+        self.flow = Flow::Normal;
+        self.execute_program(&program, program.root)
+    }
+
+    fn execute_program(&mut self, program: &parse::Program, root: u16) -> bool {
+        if self.script_depth == 8 {
+            console::write(b"shell: script nesting is too deep\r\n");
+            self.last_status = 1;
+            return true;
+        }
+        self.script_depth += 1;
+        if self.script_depth == 1 {
+            self.execution_steps = 0;
+        }
+        if root == u16::MAX {
+            self.last_status = 0;
+            self.script_depth -= 1;
+            return true;
+        }
+        let keep_running = self.execute_list(program, root);
+        self.script_depth -= 1;
+        keep_running
+    }
+
+    fn execute_list(&mut self, program: &parse::Program, mut index: u16) -> bool {
+        while index != u16::MAX {
+            let Some(node) = program.node(index) else {
+                break;
+            };
+            if !self.execute_node(program, node) {
+                return false;
+            }
+            if self.options.errexit
+                && self.condition_depth == 0
+                && self.last_status != 0
+                && matches!(self.flow, Flow::Normal)
+            {
+                console::write(b"LibraryOS: shell halted by errexit\r\n");
+                return false;
+            }
+            if !matches!(self.flow, Flow::Normal) {
+                break;
+            }
+            index = node.next;
+        }
+        true
+    }
+
+    fn execute_condition(&mut self, program: &parse::Program, index: u16) -> bool {
+        self.condition_depth += 1;
+        let keep_running = self.execute_list(program, index);
+        self.condition_depth -= 1;
+        keep_running
+    }
+
+    fn execute_node(&mut self, program: &parse::Program, node: &parse::Node) -> bool {
+        self.execution_steps += 1;
+        if self.execution_steps > MAX_EXECUTION_STEPS {
+            console::write(b"shell: execution limit exceeded\r\n");
+            self.last_status = 124;
+            return false;
+        }
+        match node.kind {
+            parse::NodeKind::Simple => {
+                let source = &program_source(program)[node.start as usize..node.end as usize];
+                self.execute_simple(source)
+            }
+            parse::NodeKind::Group => self.execute_list(program, node.child),
+            parse::NodeKind::Function => {
+                let source = program_source(program);
+                let name = &source[node.aux_start as usize..node.aux_end as usize];
+                let body = &source[node.third_start as usize..node.third_end as usize];
+                if self.define_function(name, body) {
+                    self.last_status = 0;
+                } else {
+                    console::write(b"shell: cannot define function\r\n");
+                    self.last_status = 1;
+                }
+                true
+            }
+            parse::NodeKind::If => {
+                if !self.execute_condition(program, node.child) {
+                    return false;
+                }
+                if matches!(self.flow, Flow::Normal) {
+                    let branch = if self.last_status == 0 {
+                        node.aux
+                    } else {
+                        node.third
+                    };
+                    if branch == u16::MAX {
+                        self.last_status = 0;
+                        true
+                    } else {
+                        self.execute_list(program, branch)
+                    }
+                } else {
+                    true
+                }
+            }
+            parse::NodeKind::While | parse::NodeKind::Until => {
+                self.execute_loop(program, node, matches!(node.kind, parse::NodeKind::Until))
+            }
+            parse::NodeKind::For | parse::NodeKind::Select => {
+                self.execute_for(program, node, matches!(node.kind, parse::NodeKind::Select))
+            }
+            parse::NodeKind::Case => self.execute_case(program, node),
+            parse::NodeKind::Arithmetic => {
+                let expression = &program_source(program)[node.start as usize..node.end as usize];
+                match self.evaluate_arithmetic(expression) {
+                    Some(0) => {
+                        self.last_status = 1;
+                        true
+                    }
+                    Some(_) => {
+                        self.last_status = 0;
+                        true
+                    }
+                    None => {
+                        console::write(b"shell: invalid arithmetic expression\r\n");
+                        self.last_status = 1;
+                        true
+                    }
+                }
+            }
+            parse::NodeKind::And => {
+                if !self.execute_condition(program, node.child) {
+                    return false;
+                }
+                if self.last_status == 0 && matches!(self.flow, Flow::Normal) {
+                    self.execute_condition(program, node.aux)
+                } else {
+                    true
+                }
+            }
+            parse::NodeKind::Or => {
+                if !self.execute_condition(program, node.child) {
+                    return false;
+                }
+                if self.last_status != 0 && matches!(self.flow, Flow::Normal) {
+                    self.execute_condition(program, node.aux)
+                } else {
+                    true
+                }
+            }
+            parse::NodeKind::Not => {
+                if !self.execute_condition(program, node.child) {
+                    return false;
+                }
+                if matches!(self.flow, Flow::Normal) {
+                    self.last_status = i64::from(self.last_status == 0);
+                }
+                true
+            }
+            parse::NodeKind::Pipeline => {
+                console::write(
+                    b"shell: pipelines are not supported by the single-process kernel\r\n",
+                );
+                self.last_status = 2;
+                true
+            }
+            parse::NodeKind::CaseArm => true,
+        }
+    }
+
+    fn execute_loop(&mut self, program: &parse::Program, node: &parse::Node, until: bool) -> bool {
+        self.loop_depth += 1;
+        let mut iterated = false;
+        let mut body_status = 0i64;
+        loop {
+            if !self.execute_condition(program, node.child) {
+                self.loop_depth -= 1;
+                return false;
+            }
+            if !matches!(self.flow, Flow::Normal) {
+                match self.flow {
+                    Flow::Break(1) => {
+                        self.flow = Flow::Normal;
+                        break;
+                    }
+                    Flow::Continue(1) => {
+                        self.flow = Flow::Normal;
+                        continue;
+                    }
+                    Flow::Break(count) => self.flow = Flow::Break(count - 1),
+                    Flow::Continue(count) => self.flow = Flow::Continue(count - 1),
+                    Flow::Return | Flow::Normal => {}
+                }
+                break;
+            }
+            let ready = if until {
+                self.last_status != 0
+            } else {
+                self.last_status == 0
+            };
+            if !ready {
+                break;
+            }
+            iterated = true;
+            if !self.execute_list(program, node.aux) {
+                self.loop_depth -= 1;
+                return false;
+            }
+            if matches!(self.flow, Flow::Normal) {
+                body_status = self.last_status;
+            }
+            match self.flow {
+                Flow::Normal => {}
+                Flow::Break(1) => {
+                    self.flow = Flow::Normal;
+                    break;
+                }
+                Flow::Continue(1) => self.flow = Flow::Normal,
+                _ => break,
+            }
+        }
+        let flow = self.flow;
+        self.loop_depth -= 1;
+        self.flow = match flow {
+            Flow::Break(count) if count > 1 => Flow::Break(count - 1),
+            Flow::Continue(count) if count > 1 => Flow::Continue(count - 1),
+            other => other,
+        };
+        if matches!(self.flow, Flow::Normal) {
+            self.last_status = if iterated { body_status } else { 0 };
+        }
+        true
+    }
+
+    fn execute_for(&mut self, program: &parse::Program, node: &parse::Node, select: bool) -> bool {
+        let source = program_source(program);
+        if node.aux_start == node.aux_end {
+            return self.execute_arithmetic_for(program, node);
+        }
+        let name = &source[node.aux_start as usize..node.aux_end as usize];
+        let value_source = if node.aux == 1 {
+            &b"\"$@\""[..]
+        } else {
+            &source[node.third_start as usize..node.third_end as usize]
+        };
+        let values = self.expand_word_list(value_source);
+        if values.invalid {
+            console::write(b"shell: word list is too long\r\n");
+            self.last_status = 2;
+            return true;
+        }
+        if select {
+            return self.execute_select(program, node, &values);
+        }
+        if values.count == 0 {
+            self.last_status = 0;
+            return true;
+        }
+        self.loop_depth += 1;
+        for value in values.words(0, values.count) {
+            if !self.set_variable(name, value, false) {
+                self.last_status = 1;
+                break;
+            }
+            if !self.execute_list(program, node.child) {
+                self.loop_depth -= 1;
+                return false;
+            }
+            match self.flow {
+                Flow::Normal => {}
+                Flow::Break(1) => {
+                    self.flow = Flow::Normal;
+                    break;
+                }
+                Flow::Continue(1) => self.flow = Flow::Normal,
+                _ => break,
+            }
+        }
+        let flow = self.flow;
+        self.loop_depth -= 1;
+        self.flow = match flow {
+            Flow::Break(count) if count > 1 => Flow::Break(count - 1),
+            Flow::Continue(count) if count > 1 => Flow::Continue(count - 1),
+            other => other,
+        };
+        true
+    }
+
+    fn execute_select(
+        &mut self,
+        program: &parse::Program,
+        node: &parse::Node,
+        values: &TokenList,
+    ) -> bool {
+        if values.count == 0 {
+            self.last_status = 0;
+            return true;
+        }
+        let source = program_source(program);
+        let name = &source[node.aux_start as usize..node.aux_end as usize];
+        let print_menu = || {
+            for (index, value) in values.words(0, values.count).enumerate() {
+                console::write_number(index as u64 + 1);
+                console::write(b") ");
+                console::write(value);
+                console::write(b"\r\n");
+            }
+        };
+        print_menu();
+        self.loop_depth += 1;
+        loop {
+            let Some((reply, length)) = self.read_input_line(b"#? ") else {
+                if self.last_status == 130 {
+                    break;
+                }
+                self.last_status = 0;
+                break;
+            };
+            let reply = trim_spaces(&reply[..length]);
+            if reply.is_empty() {
+                print_menu();
+                continue;
+            }
+            let Some(choice) = parse_usize(reply) else {
+                console::write(b"\x07");
+                continue;
+            };
+            if choice == 0 || choice > values.count {
+                console::write(b"\x07");
+                continue;
+            }
+            let value = values.word(choice - 1).unwrap();
+            if !self.set_variable(name, value, false) || !self.set_variable(b"REPLY", reply, false)
+            {
+                self.last_status = 1;
+                break;
+            }
+            if !self.execute_list(program, node.child) {
+                self.loop_depth -= 1;
+                return false;
+            }
+            match self.flow {
+                Flow::Normal => {}
+                Flow::Break(1) => {
+                    self.flow = Flow::Normal;
+                    break;
+                }
+                Flow::Continue(1) => self.flow = Flow::Normal,
+                _ => break,
+            }
+        }
+        let flow = self.flow;
+        self.loop_depth -= 1;
+        self.flow = match flow {
+            Flow::Break(count) if count > 1 => Flow::Break(count - 1),
+            Flow::Continue(count) if count > 1 => Flow::Continue(count - 1),
+            other => other,
+        };
+        true
+    }
+
+    fn execute_arithmetic_for(&mut self, program: &parse::Program, node: &parse::Node) -> bool {
+        let source = program_source(program);
+        let mut parts =
+            source[node.third_start as usize..node.third_end as usize].split(|&byte| byte == b';');
+        let Some(init) = parts.next() else {
+            return true;
+        };
+        let Some(condition) = parts.next() else {
+            return true;
+        };
+        let Some(update) = parts.next() else {
+            return true;
+        };
+        if !trim_spaces(init).is_empty() && self.evaluate_arithmetic(init).is_none() {
+            console::write(b"shell: invalid arithmetic expression\r\n");
+            self.last_status = 1;
+            return true;
+        }
+        self.loop_depth += 1;
+        let mut iterated = false;
+        let mut body_status = 0i64;
+        loop {
+            let ready = if trim_spaces(condition).is_empty() {
+                true
+            } else {
+                match self.evaluate_arithmetic(condition) {
+                    Some(value) => value != 0,
+                    None => {
+                        console::write(b"shell: invalid arithmetic expression\r\n");
+                        self.last_status = 1;
+                        self.loop_depth -= 1;
+                        return true;
+                    }
+                }
+            };
+            if !ready {
+                break;
+            }
+            iterated = true;
+            if !self.execute_list(program, node.child) {
+                self.loop_depth -= 1;
+                return false;
+            }
+            if matches!(self.flow, Flow::Normal) {
+                body_status = self.last_status;
+            }
+            match self.flow {
+                Flow::Normal => {}
+                Flow::Break(1) => {
+                    self.flow = Flow::Normal;
+                    break;
+                }
+                Flow::Continue(1) => self.flow = Flow::Normal,
+                _ => break,
+            }
+            if !trim_spaces(update).is_empty() && self.evaluate_arithmetic(update).is_none() {
+                console::write(b"shell: invalid arithmetic expression\r\n");
+                self.last_status = 1;
+                self.loop_depth -= 1;
+                return true;
+            }
+        }
+        let flow = self.flow;
+        self.loop_depth -= 1;
+        self.flow = match flow {
+            Flow::Break(count) if count > 1 => Flow::Break(count - 1),
+            Flow::Continue(count) if count > 1 => Flow::Continue(count - 1),
+            other => other,
+        };
+        if matches!(self.flow, Flow::Normal) {
+            self.last_status = if iterated { body_status } else { 0 };
+        }
+        true
+    }
+
+    fn execute_case(&mut self, program: &parse::Program, node: &parse::Node) -> bool {
+        let source = program_source(program);
+        let subject = &source[node.aux_start as usize..node.aux_end as usize];
+        let subject_tokens = tokenize(subject);
+        let mut expanded = [0u8; MAX_LINE_LENGTH];
+        let length = expand_token(self, &subject_tokens, 0, &mut expanded);
+        let value = &expanded[..length];
+        let mut arm = node.child;
+        while arm != u16::MAX {
+            let Some(case_arm) = program.node(arm) else {
+                break;
+            };
+            let patterns = &source[case_arm.start as usize..case_arm.end as usize];
+            let pattern_tokens = tokenize(patterns);
+            let mut matched = false;
+            for pattern_index in 0..pattern_tokens.count {
+                let pattern = pattern_tokens.word(pattern_index).unwrap();
+                if pattern_tokens.quoted[pattern_index] {
+                    matched |= pattern == value;
+                } else {
+                    matched |= pattern
+                        .split(|&byte| byte == b'|')
+                        .any(|pattern| wildcard_match(pattern, value));
+                }
+            }
+            if matched {
+                return self.execute_list(program, case_arm.child);
+            }
+            arm = case_arm.next;
+        }
+        self.last_status = 0;
+        true
+    }
+
+    fn expand_word_list(&mut self, source: &[u8]) -> TokenList {
+        let raw = tokenize(source);
+        let mut expanded = TokenList::new();
+        expanded.invalid = raw.invalid;
+        for raw_index in 0..raw.count {
+            let word = raw.word(raw_index).unwrap();
+            let quoted = raw.quoted[raw_index];
+            if word == b"$@" || word == b"${@}" {
+                for position in 1..=self.current_frame().positional_count {
+                    let value = self.positional(position).unwrap_or(b"");
+                    if quoted {
+                        if !expanded.push_word(value, true) {
+                            expanded.invalid = true;
+                            return expanded;
+                        }
+                    } else if !self.push_expanded_word(value, false, &mut expanded) {
+                        expanded.invalid = true;
+                        return expanded;
+                    }
+                }
+                continue;
+            }
+            let mut bytes = [0u8; MAX_LINE_LENGTH];
+            let length = expand_token(self, &raw, raw_index, &mut bytes);
+            if !self.push_expanded_word(&bytes[..length], quoted, &mut expanded) {
+                expanded.invalid = true;
+                return expanded;
+            }
+        }
+        expanded
+    }
+
+    fn push_expanded_word(&self, bytes: &[u8], quoted: bool, output: &mut TokenList) -> bool {
+        if quoted {
+            return output.push_word(bytes, true);
+        }
+        if bytes.is_empty() {
+            return true;
+        }
+        let default_ifs = *b" \t\n";
+        let mut stored_ifs = [0u8; 96];
+        let ifs = if let Some(variable) = self.variable(b"IFS") {
+            let length = variable.value.length;
+            stored_ifs[..length].copy_from_slice(variable.value.as_slice());
+            &stored_ifs[..length]
+        } else {
+            default_ifs.as_slice()
+        };
+        let whitespace = |byte: u8| matches!(byte, b' ' | b'\t' | b'\n') && ifs.contains(&byte);
+        let separator = |byte: u8| ifs.contains(&byte);
+        let mut position = 0usize;
+        while position < bytes.len() {
+            while position < bytes.len() && whitespace(bytes[position]) {
+                position += 1;
+            }
+            if position == bytes.len() {
+                break;
+            }
+            let start = position;
+            while position < bytes.len() && !separator(bytes[position]) {
+                position += 1;
+            }
+            let mut candidates = [[0u8; MAX_WORD_LENGTH]; MAX_WORDS];
+            let count = expand_globs(self, &bytes[start..position], &mut candidates);
+            for candidate in &candidates[..count] {
+                let length = candidate
+                    .iter()
+                    .position(|byte| *byte == 0)
+                    .unwrap_or(candidate.len());
+                if !output.push_word(&candidate[..length], false) {
+                    return false;
+                }
+            }
+            if position == bytes.len() {
+                break;
+            }
+            let delimiter = bytes[position];
+            position += 1;
+            if !whitespace(delimiter)
+                && position < bytes.len()
+                && separator(bytes[position])
+                && !whitespace(bytes[position])
+                && !output.push_word(b"", false)
+            {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn evaluate_arithmetic(&mut self, expression: &[u8]) -> Option<i64> {
+        arithmetic::evaluate(expression, self)
+    }
+
+    fn expand_arithmetic_substitutions(
+        &mut self,
+        source: &[u8],
+    ) -> Option<([u8; MAX_LINE_LENGTH], usize)> {
+        let mut output = [0u8; MAX_LINE_LENGTH];
+        let mut length = 0usize;
+        let mut quote = 0u8;
+        let mut index = 0usize;
+        while index < source.len() {
+            let byte = source[index];
+            if byte == b'\\' && quote != b'\'' && index + 1 < source.len() {
+                if !append_byte(&mut output, &mut length, byte)
+                    || !append_byte(&mut output, &mut length, source[index + 1])
+                {
+                    return None;
+                }
+                index += 2;
+                continue;
+            }
+            if (byte == b'\'' || byte == b'"') && quote == 0 {
+                quote = byte;
+            } else if byte == quote {
+                quote = 0;
+            }
+            if quote != b'\'' && source[index..].starts_with(b"$((") {
+                let mut cursor = index + 3;
+                let mut depth = 2usize;
+                while cursor < source.len() {
+                    match source[cursor] {
+                        b'(' => depth += 1,
+                        b')' => {
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                    cursor += 1;
+                }
+                if cursor >= source.len() {
+                    return None;
+                }
+                let Some(value) = self.evaluate_arithmetic(&source[index + 3..cursor - 1]) else {
+                    console::write(b"shell: invalid arithmetic substitution\r\n");
+                    self.last_status = 1;
+                    return None;
+                };
+                let mut digits = [0u8; 32];
+                let digits_length = format_decimal(value, &mut digits);
+                if !append_bytes(&mut output, &mut length, &digits[..digits_length]) {
+                    return None;
+                }
+                index = cursor + 1;
+                continue;
+            }
+            if !append_byte(&mut output, &mut length, byte) {
+                return None;
+            }
+            index += 1;
+        }
+        Some((output, length))
+    }
+
+    fn execute_simple(&mut self, line: &[u8]) -> bool {
+        let line = trim_spaces(line);
+        if line.is_empty() {
+            self.last_status = 0;
+            return true;
+        }
+        let Some((storage, length)) = self.expand_arithmetic_substitutions(line) else {
+            if self.last_status == 0 {
+                console::write(b"shell: arithmetic substitution is too long or invalid\r\n");
+                self.last_status = 2;
+            }
+            return true;
+        };
+        let line = &storage[..length];
+        if has_redirection(line) {
+            console::write(b"shell: redirection is unavailable on the read-only filesystem\r\n");
+            self.last_status = 1;
+            return true;
+        }
+        let tokens = tokenize(line);
+        if tokens.invalid {
+            console::write(b"shell: invalid quoting or input is too long\r\n");
+            self.last_status = 2;
+            return true;
+        }
+        if self.options.nounset && token_has_unset_reference(self, &tokens) {
+            console::write(b"shell: unset variable\r\n");
+            self.last_status = 2;
+            return true;
+        }
+        if let Some(first) = tokens.word(0) {
+            if let Some((name, value)) = assignment_parts(first) {
+                let mut expanded = [0u8; MAX_LINE_LENGTH];
+                let length = expand_token_range(
+                    self,
+                    &tokens,
+                    0,
+                    first.len() - value.len(),
+                    first.len(),
+                    &mut expanded,
+                );
+                if name.ends_with(b"]") {
+                    self.assign_array(name, &expanded[..length]);
+                } else if !self.set_variable(name, &expanded[..length], false) {
+                    console::write(b"shell: cannot assign variable\r\n");
+                    self.last_status = 1;
+                } else {
+                    self.last_status = 0;
+                }
+                return true;
+            }
+        }
+        if let Some(alias) = self.alias(tokens.word(0).unwrap_or(b"")) {
+            if self.alias_depth == 16 {
+                console::write(b"shell: alias expansion is too deep\r\n");
+                self.last_status = 2;
+                return true;
+            }
+            self.alias_depth += 1;
             let mut expanded = [0u8; MAX_LINE_LENGTH];
             let mut length = alias.value.length;
             expanded[..length].copy_from_slice(alias.value.as_slice());
+            let arguments = &line[tokens.lengths[0]..];
             if !arguments.is_empty() {
-                if length + 1 + arguments.len() >= MAX_LINE_LENGTH {
+                if length + arguments.len() >= MAX_LINE_LENGTH {
+                    self.alias_depth -= 1;
                     self.last_status = 2;
                     return true;
                 }
-                expanded[length] = b' ';
-                length += 1;
                 expanded[length..length + arguments.len()].copy_from_slice(arguments);
                 length += arguments.len();
             }
-            return self.execute_command(&expanded[..length]);
+            let keep_running = self.execute_simple(&expanded[..length]);
+            self.alias_depth -= 1;
+            return keep_running;
+        }
+        if self.options.xtrace {
+            console::write(b"+ ");
+            console::write(line);
+            console::write(b"\r\n");
         }
         self.execute_command(line)
+    }
+
+    fn assign_array(&mut self, target: &[u8], value: &[u8]) {
+        let Some((name, index)) = target
+            .strip_suffix(b"]")
+            .and_then(|target| target.rsplit_once(|&byte| byte == b'['))
+        else {
+            self.last_status = 2;
+            return;
+        };
+        let Some(index) = parse_usize(index) else {
+            self.last_status = 2;
+            return;
+        };
+        if self.set_array_value(name, index, value) {
+            self.last_status = 0;
+        } else {
+            console::write(b"shell: cannot assign array element\r\n");
+            self.last_status = 1;
+        }
     }
 
     fn execute_command(&mut self, line: &[u8]) -> bool {
@@ -556,11 +1821,17 @@ impl Shell {
         }
         let name = parsed.word(0).unwrap_or(b"");
         let (_, arguments) = split_command(line);
+        if is_builtin(name) && !self.bypass_builtin && !self.builtin_enabled(name) {
+            console::write(b"shell: command not found: ");
+            console::write(name);
+            console::write(b"\r\n");
+            self.last_status = 127;
+            return true;
+        }
         match name {
             b"" => self.last_status = 0,
             b"help" => {
-                print_help();
-                self.last_status = 0;
+                self.last_status = i64::from(!print_help_command(arguments));
             }
             b":" | b"true" => self.last_status = 0,
             b"false" => self.last_status = 1,
@@ -596,6 +1867,21 @@ impl Shell {
                     2
                 };
             }
+            b"[[" => {
+                let tokens = tokenize(arguments);
+                let valid =
+                    tokens.count >= 2 && tokens.word(tokens.count - 1) == Some(b"]]".as_slice());
+                self.last_status = if valid {
+                    i64::from(!conditional_tokens(self, &tokens, tokens.count - 1))
+                } else {
+                    console::write(b"[[: missing closing ]]\r\n");
+                    2
+                };
+            }
+            b"]]" => {
+                console::write(b"shell: unexpected ]]\r\n");
+                self.last_status = 2;
+            }
             b"uname" => self.last_status = i64::from(!print_uname(arguments)),
             b"date" => self.last_status = i64::from(!print_date(arguments)),
             b"whoami" => {
@@ -619,15 +1905,7 @@ impl Shell {
             b"unset" => {
                 self.unset_variables(arguments);
             }
-            b"set" => {
-                if trim_spaces(arguments).is_empty() {
-                    self.print_variables();
-                    self.last_status = 0;
-                } else {
-                    console::write(b"set: options and positional parameters are not supported\r\n");
-                    self.last_status = 2;
-                }
-            }
+            b"set" => self.set_shell_options(arguments),
             b"env" => {
                 if trim_spaces(arguments).is_empty() {
                     self.print_environment();
@@ -647,6 +1925,23 @@ impl Shell {
                 self.remove_alias(arguments);
             }
             b"history" => self.print_history_command(arguments),
+            b"fc" => self.fix_history(arguments),
+            b"enable" => self.enable_builtins(arguments),
+            b"builtin" => {
+                let tokens = tokenize(arguments);
+                if tokens.count == 0 {
+                    console::write(b"builtin: missing command\r\n");
+                    self.last_status = 2;
+                } else if !is_builtin(tokens.word(0).unwrap_or(b"")) {
+                    console::write(b"builtin: not a shell builtin\r\n");
+                    self.last_status = 127;
+                } else {
+                    self.bypass_builtin = true;
+                    let keep_running = self.execute_words(tokens.words(0, tokens.count));
+                    self.bypass_builtin = false;
+                    return keep_running;
+                }
+            }
             b"type" => {
                 self.print_type(arguments);
             }
@@ -655,7 +1950,7 @@ impl Shell {
                 let tokens = tokenize(arguments);
                 return self.execute_words(tokens.words(0, tokens.count));
             }
-            b"." | b"source" => self.source_file(arguments),
+            b"." | b"source" => return self.source_file(arguments),
             b"read" => self.read_variable(arguments),
             b"let" => {
                 self.assign_number(arguments);
@@ -670,10 +1965,11 @@ impl Shell {
             }
             b"time" => {
                 let tokens = tokenize(arguments);
-                if tokens.count == 0 {
+                let start = usize::from(tokens.word(0) == Some(b"-p".as_slice()));
+                if tokens.count == start {
                     console::write(b"time: missing command\r\n");
                     self.last_status = 2;
-                } else if self.execute_words(tokens.words(0, tokens.count)) {
+                } else if self.execute_words(tokens.words(start, tokens.count)) {
                     console::write(b"shell: time measurement is not available\r\n");
                 } else {
                     return false;
@@ -707,16 +2003,30 @@ impl Shell {
                     return false;
                 }
             }
-            b"jobs" | b"fg" | b"bg" | b"wait" | b"disown" | b"suspend" => {
+            b"jobs" | b"fg" | b"bg" | b"wait" | b"disown" | b"suspend" | b"coproc" => {
                 console::write(b"shell: no jobs in the single-process kernel\r\n");
                 self.last_status = 1;
             }
             b"kill" => {
-                console::write(b"shell: no jobs to signal\r\n");
-                self.last_status = 1;
+                if trim_spaces(arguments) == b"-l" {
+                    console::write(b"EXIT HUP INT QUIT KILL TERM\r\n");
+                    self.last_status = 0;
+                } else {
+                    console::write(b"shell: no jobs to signal\r\n");
+                    self.last_status = 1;
+                }
             }
             b"exit" | b"logout" => {
-                let status = parse_i64(trim_spaces(arguments)).unwrap_or(0);
+                let value = trim_spaces(arguments);
+                let status = if value.is_empty() {
+                    self.last_status
+                } else if let Some(status) = parse_i64(value) {
+                    status
+                } else {
+                    console::write(b"exit: numeric argument required\r\n");
+                    self.last_status = 2;
+                    return true;
+                };
                 console::write(b"LibraryOS: shell halted\r\n");
                 self.last_status = status;
                 return false;
@@ -727,13 +2037,24 @@ impl Shell {
             }
             b"if" | b"then" | b"else" | b"elif" | b"fi" | b"for" | b"while" | b"until" | b"do"
             | b"done" | b"case" | b"esac" | b"select" | b"function" | b"{" | b"}" => {
-                console::write(b"shell: multiline scripting is not supported\r\n");
+                console::write(b"shell: incomplete or unexpected compound command\r\n");
                 self.last_status = 2;
             }
-            b"break" | b"continue" | b"return" | b"shift" | b"getopts" | b"mapfile"
-            | b"readarray" | b"local" | b"caller" | b"trap" | b"shopt" | b"complete"
-            | b"compgen" | b"bind" => {
-                print_unsupported(name);
+            b"break" => self.break_loop(arguments),
+            b"continue" => self.continue_loop(arguments),
+            b"return" => self.return_function(arguments),
+            b"shift" => self.shift_arguments(arguments),
+            b"getopts" => self.getopts(arguments),
+            b"mapfile" | b"readarray" => self.map_file(arguments),
+            b"local" => self.local_variables(arguments),
+            b"caller" => self.print_caller(arguments),
+            b"trap" => self.trap_command(arguments),
+            b"shopt" => self.shopt_command(arguments),
+            b"complete" => self.complete_command(arguments),
+            b"compgen" => self.compgen_command(arguments),
+            b"compopt" => self.compopt_command(arguments),
+            b"bind" => {
+                console::write(b"bind: no readline keymap engine is available\r\n");
                 self.last_status = 2;
             }
             b"mkdir" | b"rmdir" | b"rm" | b"touch" | b"cp" | b"mv" | b"ln" | b"chmod"
@@ -742,10 +2063,38 @@ impl Shell {
                 self.last_status = 1;
             }
             _ => {
-                console::write(b"shell: command not found: ");
-                console::write(name);
-                console::write(b"\r\n");
-                self.last_status = 127;
+                if let Some(index) = self.function_index(name) {
+                    let mut body = [0u8; MAX_FUNCTION_LENGTH];
+                    let mut name_bytes = [0u8; 32];
+                    let body_length = self.functions[index].body_length;
+                    let name_length = self.functions[index].name_length;
+                    body[..body_length].copy_from_slice(&self.functions[index].body[..body_length]);
+                    name_bytes[..name_length]
+                        .copy_from_slice(&self.functions[index].name[..name_length]);
+                    let call = self.expand_word_list(line);
+                    if !self.push_function_frame(&name_bytes[..name_length], &call, 1) {
+                        console::write(b"shell: function call stack is full\r\n");
+                        self.last_status = 1;
+                        return true;
+                    }
+                    let caller_loop_depth = self.loop_depth;
+                    self.loop_depth = 0;
+                    let keep_running = self.execute_script(&body[..body_length]);
+                    let flow = self.flow;
+                    self.pop_function_frame();
+                    self.loop_depth = caller_loop_depth;
+                    self.flow = if flow == Flow::Return {
+                        Flow::Normal
+                    } else {
+                        flow
+                    };
+                    return keep_running;
+                } else {
+                    console::write(b"shell: command not found: ");
+                    console::write(name);
+                    console::write(b"\r\n");
+                    self.last_status = 127;
+                }
             }
         }
         true
@@ -756,8 +2105,9 @@ impl Shell {
         let mut length = 0usize;
         for word in words {
             if length + word.len() + 1 >= MAX_LINE_LENGTH {
+                console::write(b"shell: command is too long\r\n");
                 self.last_status = 2;
-                return false;
+                return true;
             }
             if length != 0 {
                 line[length] = b' ';
@@ -771,6 +2121,1184 @@ impl Shell {
 
     fn current_directory(&self) -> &[u8] {
         &self.current_directory[..self.current_directory_length]
+    }
+
+    fn set_shell_options(&mut self, arguments: &[u8]) {
+        let tokens = tokenize(arguments);
+        if tokens.count == 0 {
+            self.print_variables();
+            self.print_options();
+            self.last_status = 0;
+            return;
+        }
+        let mut index = 0usize;
+        while let Some(word) = tokens.word(index) {
+            if word == b"--" {
+                index += 1;
+                break;
+            }
+            if word == b"-o" || word == b"+o" {
+                let enabled = word == b"-o";
+                if let Some(name) = tokens.word(index + 1) {
+                    if !self.set_option(name, enabled) {
+                        console::write(b"set: invalid option\r\n");
+                        self.last_status = 2;
+                        return;
+                    }
+                    index += 2;
+                    continue;
+                }
+                self.print_options();
+                index += 1;
+                continue;
+            }
+            if word.len() > 1 && (word[0] == b'-' || word[0] == b'+') {
+                let enabled = word[0] == b'-';
+                for option in &word[1..] {
+                    let name = match option {
+                        b'a' => b"-a".as_slice(),
+                        b'e' => b"-e".as_slice(),
+                        b'u' => b"-u".as_slice(),
+                        b'x' => b"-x".as_slice(),
+                        b'C' => b"-C".as_slice(),
+                        _ => {
+                            console::write(b"set: unsupported option\r\n");
+                            self.last_status = 2;
+                            return;
+                        }
+                    };
+                    if !self.set_option(name, enabled) {
+                        self.last_status = 2;
+                        return;
+                    }
+                }
+                index += 1;
+                continue;
+            }
+            break;
+        }
+        if index == tokens.count && tokens.word(0) != Some(b"--".as_slice()) {
+            self.last_status = 0;
+        } else if !self.set_positionals(&tokens, index) {
+            console::write(b"set: too many positional parameters\r\n");
+            self.last_status = 2;
+        } else {
+            self.last_status = 0;
+        }
+    }
+
+    fn print_options(&self) {
+        for (name, enabled) in [
+            (b"allexport".as_slice(), self.options.allexport),
+            (b"errexit", self.options.errexit),
+            (b"nounset", self.options.nounset),
+            (b"xtrace", self.options.xtrace),
+            (b"noclobber", self.options.noclobber),
+            (b"nullglob", self.options.nullglob),
+        ] {
+            console::write(name);
+            console::write(if enabled { b"\ton\r\n" } else { b"\toff\r\n" });
+        }
+    }
+
+    fn enable_builtins(&mut self, arguments: &[u8]) {
+        let tokens = tokenize(arguments);
+        let mut enabled = true;
+        let mut enable_all = false;
+        let mut index = 0usize;
+        if tokens.word(0) == Some(b"-n".as_slice()) {
+            enabled = false;
+            index = 1;
+        } else if tokens.word(0) == Some(b"-a".as_slice()) {
+            enable_all = true;
+            index = 1;
+        } else if tokens.word(0) == Some(b"-f".as_slice()) {
+            console::write(b"enable: dynamic builtin loading is not available\r\n");
+            self.last_status = 2;
+            return;
+        }
+        if enable_all {
+            for name in BUILTIN_NAMES {
+                if !self.set_builtin_enabled(name, true) {
+                    self.last_status = 1;
+                    return;
+                }
+            }
+            self.last_status = 0;
+            return;
+        }
+        if tokens.count == index {
+            for name in BUILTIN_NAMES {
+                console::write(b"enable ");
+                console::write(name);
+                console::write(if self.builtin_enabled(name) {
+                    b"\r\n"
+                } else {
+                    b" -n\r\n"
+                });
+            }
+            self.last_status = 0;
+            return;
+        }
+        for name in tokens.words(index, tokens.count) {
+            if !self.set_builtin_enabled(name, enabled) {
+                console::write(b"enable: not a shell builtin\r\n");
+                self.last_status = 1;
+                return;
+            }
+        }
+        self.last_status = 0;
+    }
+
+    fn history_entry(&self, position: usize) -> Option<&[u8]> {
+        if position == 0 || position > self.history_count {
+            return None;
+        }
+        let index = self.history_index(position - 1);
+        Some(&self.history[index][..self.history_lengths[index]])
+    }
+
+    fn fix_history(&mut self, arguments: &[u8]) {
+        let tokens = tokenize(arguments);
+        let mut list = tokens.count == 0;
+        let mut substitute = false;
+        let mut index = 0usize;
+        while let Some(word) = tokens.word(index) {
+            match word {
+                b"-l" => {
+                    list = true;
+                    index += 1;
+                }
+                b"-s" => {
+                    substitute = true;
+                    list = false;
+                    index += 1;
+                }
+                b"-e" => {
+                    console::write(b"fc: external editors are not available\r\n");
+                    self.last_status = 2;
+                    return;
+                }
+                _ => break,
+            }
+        }
+        if list {
+            let count = self.history_count;
+            let first = tokens
+                .word(index)
+                .and_then(history_number)
+                .unwrap_or(count.saturating_sub(15).max(1));
+            let last = tokens
+                .word(index + 1)
+                .and_then(history_number)
+                .unwrap_or(count);
+            if first == 0 || last == 0 || first > count || last > count || first > last {
+                console::write(b"fc: history specification out of range\r\n");
+                self.last_status = 1;
+                return;
+            }
+            for position in first..=last {
+                if let Some(entry) = self.history_entry(position) {
+                    console::write_number(position as u64);
+                    console::write(b"\t");
+                    console::write(entry);
+                    console::write(b"\r\n");
+                }
+            }
+            self.last_status = 0;
+            return;
+        }
+        if substitute {
+            let mut entry = [0u8; MAX_LINE_LENGTH];
+            let mut length = 0usize;
+            if let Some(specification) = tokens.word(index) {
+                if let Some((old, new)) = specification.split_once(|&byte| byte == b'=') {
+                    if old.is_empty() {
+                        console::write(b"fc: empty search string\r\n");
+                        self.last_status = 2;
+                        return;
+                    }
+                    let position = tokens.word(index + 1).and_then(history_number).unwrap_or(1);
+                    let Some(source) =
+                        self.history_entry(self.history_count.saturating_sub(position - 1))
+                    else {
+                        console::write(b"fc: history specification out of range\r\n");
+                        self.last_status = 1;
+                        return;
+                    };
+                    let mut replaced = false;
+                    for &byte in source {
+                        if !replaced && byte == old[0] {
+                            if !append_bytes(&mut entry, &mut length, new) {
+                                break;
+                            }
+                            replaced = true;
+                        } else if !append_byte(&mut entry, &mut length, byte) {
+                            break;
+                        }
+                    }
+                } else if let Some(position) = history_number(specification) {
+                    let Some(source) = self.history_entry(position) else {
+                        console::write(b"fc: history specification out of range\r\n");
+                        self.last_status = 1;
+                        return;
+                    };
+                    entry[..source.len()].copy_from_slice(source);
+                    length = source.len();
+                } else {
+                    entry[..specification.len()].copy_from_slice(specification);
+                    length = specification.len();
+                }
+            } else {
+                let Some(source) = self.history_entry(self.history_count) else {
+                    console::write(b"fc: history is empty\r\n");
+                    self.last_status = 1;
+                    return;
+                };
+                entry[..source.len()].copy_from_slice(source);
+                length = source.len();
+            }
+            console::write(&entry[..length]);
+            console::write(b"\r\n");
+            let _ = self.execute_line(&entry[..length]);
+            return;
+        }
+        console::write(b"fc: use -l to list or -s to re-execute history\r\n");
+        self.last_status = 2;
+    }
+
+    fn break_loop(&mut self, arguments: &[u8]) {
+        let value = trim_spaces(arguments);
+        let count = if value.is_empty() {
+            1
+        } else if let Some(count) = parse_usize(value) {
+            count.min(self.loop_depth)
+        } else {
+            console::write(b"break: numeric argument required\r\n");
+            self.last_status = 2;
+            return;
+        };
+        if self.loop_depth == 0 || count == 0 {
+            console::write(b"break: only meaningful inside a loop\r\n");
+            self.last_status = 1;
+        } else {
+            self.flow = Flow::Break(count);
+            self.last_status = 0;
+        }
+    }
+
+    fn continue_loop(&mut self, arguments: &[u8]) {
+        let value = trim_spaces(arguments);
+        let count = if value.is_empty() {
+            1
+        } else if let Some(count) = parse_usize(value) {
+            count.min(self.loop_depth)
+        } else {
+            console::write(b"continue: numeric argument required\r\n");
+            self.last_status = 2;
+            return;
+        };
+        if self.loop_depth == 0 || count == 0 {
+            console::write(b"continue: only meaningful inside a loop\r\n");
+            self.last_status = 1;
+        } else {
+            self.flow = Flow::Continue(count);
+            self.last_status = 0;
+        }
+    }
+
+    fn return_function(&mut self, arguments: &[u8]) {
+        if self.frame_count <= 1 && self.source_depth == 0 {
+            console::write(b"return: can only return from a function or sourced file\r\n");
+            self.last_status = 1;
+            return;
+        }
+        let value = trim_spaces(arguments);
+        let status = if value.is_empty() {
+            self.last_status
+        } else if let Some(status) = parse_i64(value) {
+            status
+        } else {
+            console::write(b"return: numeric argument required\r\n");
+            self.last_status = 2;
+            return;
+        };
+        self.last_status = status;
+        self.flow = Flow::Return;
+    }
+
+    fn shift_arguments(&mut self, arguments: &[u8]) {
+        let value = trim_spaces(arguments);
+        let count = if value.is_empty() {
+            1
+        } else if let Some(count) = parse_usize(value) {
+            count
+        } else {
+            console::write(b"shift: numeric argument required\r\n");
+            self.last_status = 2;
+            return;
+        };
+        if self.shift_positionals(count) {
+            self.last_status = 0;
+        } else {
+            console::write(b"shift: shift count out of range\r\n");
+            self.last_status = 1;
+        }
+    }
+
+    fn getopts(&mut self, arguments: &[u8]) {
+        let tokens = tokenize(arguments);
+        let Some(optstring) = tokens.word(0) else {
+            console::write(b"getopts: missing option string\r\n");
+            self.last_status = 2;
+            return;
+        };
+        let Some(name) = tokens.word(1) else {
+            console::write(b"getopts: missing variable name\r\n");
+            self.last_status = 2;
+            return;
+        };
+        if !valid_name(name) {
+            console::write(b"getopts: invalid variable name\r\n");
+            self.last_status = 2;
+            return;
+        }
+        let explicit = tokens.count > 2;
+        let argument_count = if explicit {
+            tokens.count - 2
+        } else {
+            self.current_frame().positional_count
+        };
+        let silent = optstring.first() == Some(&b':');
+        let search_start = usize::from(silent);
+        loop {
+            let optind = self.current_frame().optind;
+            if optind > argument_count {
+                self.last_status = 1;
+                return;
+            }
+            let source = if explicit {
+                tokens.word(optind + 1).unwrap_or(b"")
+            } else {
+                self.positional(optind).unwrap_or(b"")
+            };
+            let mut argument = [0u8; MAX_WORD_LENGTH];
+            let argument_length = source.len();
+            argument[..argument_length].copy_from_slice(source);
+            let mut cluster = self.current_frame().cluster;
+            if cluster >= argument_length {
+                self.current_frame_mut().optind = optind + 1;
+                self.current_frame_mut().cluster = 1;
+                continue;
+            }
+            if argument[..argument_length] == *b"--" {
+                self.current_frame_mut().optind = optind + 1;
+                self.current_frame_mut().cluster = 1;
+                self.set_optind(optind + 1);
+                self.last_status = 1;
+                return;
+            }
+            if argument[0] != b'-' || argument_length == 1 {
+                self.last_status = 1;
+                return;
+            }
+            let option = argument[cluster];
+            cluster += 1;
+            let position = optstring[search_start..]
+                .iter()
+                .position(|byte| *byte == option)
+                .map(|position| position + search_start);
+            if position.is_none() || option == b':' {
+                self.set_variable(name, b"?", false);
+                self.set_variable(
+                    b"OPTARG",
+                    if silent {
+                        &argument[cluster - 1..cluster]
+                    } else {
+                        b""
+                    },
+                    false,
+                );
+                if !silent {
+                    console::write(b"getopts: illegal option -- ");
+                    console::write(&[option]);
+                    console::write(b"\r\n");
+                }
+                self.finish_getopts(optind, cluster, argument_length);
+                self.last_status = 0;
+                return;
+            }
+            let requires_argument = optstring.get(position.unwrap_or(0) + 1) == Some(&b':');
+            if requires_argument {
+                if cluster < argument_length {
+                    self.set_variable(name, &[option], false);
+                    self.set_variable(b"OPTARG", &argument[cluster..argument_length], false);
+                    self.finish_getopts(optind + 1, 1, 0);
+                } else if optind < argument_count {
+                    let next = if explicit {
+                        tokens.word(optind + 2).unwrap_or(b"")
+                    } else {
+                        self.positional(optind + 1).unwrap_or(b"")
+                    };
+                    let mut stored = [0u8; MAX_WORD_LENGTH];
+                    let next_length = next.len();
+                    stored[..next_length].copy_from_slice(next);
+                    self.set_variable(name, &[option], false);
+                    self.set_variable(b"OPTARG", &stored[..next_length], false);
+                    self.finish_getopts(optind + 2, 1, 0);
+                } else {
+                    let option_bytes = [option];
+                    self.set_variable(
+                        name,
+                        if silent {
+                            b":".as_slice()
+                        } else {
+                            b"?".as_slice()
+                        },
+                        false,
+                    );
+                    self.set_variable(
+                        b"OPTARG",
+                        if silent { option_bytes.as_slice() } else { b"" },
+                        false,
+                    );
+                    if !silent {
+                        console::write(b"getopts: option requires an argument -- ");
+                        console::write(&[option]);
+                        console::write(b"\r\n");
+                    }
+                    self.finish_getopts(optind + 1, 1, 0);
+                }
+            } else {
+                self.set_variable(name, &[option], false);
+                self.set_variable(b"OPTARG", b"", false);
+                self.finish_getopts(optind, cluster, argument_length);
+            }
+            self.last_status = 0;
+            return;
+        }
+    }
+
+    fn finish_getopts(&mut self, optind: usize, cluster: usize, argument_length: usize) {
+        let next = if argument_length != 0 && cluster >= argument_length {
+            optind + 1
+        } else {
+            optind
+        };
+        self.current_frame_mut().optind = next;
+        self.current_frame_mut().cluster = if argument_length != 0 && cluster < argument_length {
+            cluster
+        } else {
+            1
+        };
+        self.set_optind(next);
+    }
+
+    fn set_optind(&mut self, value: usize) {
+        let mut digits = [0u8; 32];
+        let length = format_decimal(value as i64, &mut digits);
+        self.set_variable(b"OPTIND", &digits[..length], false);
+    }
+
+    fn sync_optind(&mut self, value: &[u8]) {
+        if let Some(value) = parse_usize(value) {
+            let frame = self.current_frame_mut();
+            frame.optind = value.max(1);
+            frame.cluster = 1;
+        }
+    }
+
+    fn local_variables(&mut self, arguments: &[u8]) {
+        let tokens = tokenize(arguments);
+        if tokens.count == 0 {
+            self.print_variables();
+            self.last_status = 0;
+            return;
+        }
+        for index in 0..tokens.count {
+            let word = tokens.word(index).unwrap_or(b"");
+            if word.starts_with(b"-") {
+                continue;
+            }
+            let (name, value) = match word.split_once(|&byte| byte == b'=') {
+                Some((name, value)) => (name, value),
+                None => (word, b"".as_slice()),
+            };
+            let mut expanded = [0u8; MAX_LINE_LENGTH];
+            let length = expand_token_range(
+                self,
+                &tokens,
+                index,
+                word.len() - value.len(),
+                word.len(),
+                &mut expanded,
+            );
+            if !self.set_local_variable(name, &expanded[..length], false) {
+                console::write(b"local: cannot create local variable\r\n");
+                self.last_status = 1;
+                return;
+            }
+        }
+        self.last_status = 0;
+    }
+
+    fn print_caller(&mut self, arguments: &[u8]) {
+        if self.frame_count <= 1 {
+            console::write(b"caller: no active function\r\n");
+            self.last_status = 1;
+            return;
+        }
+        let _ = arguments;
+        console::write_number((self.frame_count - 1) as u64);
+        console::write(b" ");
+        console::write(&self.current_frame().name[..self.current_frame().name_length]);
+        console::write(b"\r\n");
+        self.last_status = 0;
+    }
+
+    fn trap_command(&mut self, arguments: &[u8]) {
+        let tokens = tokenize(arguments);
+        if tokens.count == 0 || tokens.word(0) == Some(b"-p".as_slice()) {
+            for trap in &self.traps[..self.trap_count] {
+                console::write(b"trap -- '");
+                console::write(trap.action.as_slice());
+                console::write(b"' ");
+                console::write(&trap.name[..trap.name_length]);
+                console::write(b"\r\n");
+            }
+            self.last_status = 0;
+            return;
+        }
+        if tokens.word(0) == Some(b"-l".as_slice()) {
+            console::write(b"EXIT ERR DEBUG RETURN HUP INT QUIT KILL TERM\r\n");
+            self.last_status = 0;
+            return;
+        }
+        let action = tokens.word(0).unwrap_or(b"");
+        for name in tokens.words(1, tokens.count) {
+            let existing = self.traps[..self.trap_count]
+                .iter()
+                .position(|trap| &trap.name[..trap.name_length] == name);
+            if action == b"-" {
+                if let Some(index) = existing {
+                    for next in index + 1..self.trap_count {
+                        self.traps[next - 1] = self.traps[next];
+                    }
+                    self.trap_count -= 1;
+                }
+                continue;
+            }
+            if name.len() > 16 || StoredText::from_bytes(action).is_none() {
+                self.last_status = 2;
+                return;
+            }
+            let trap = Trap {
+                name: [0; 16],
+                name_length: name.len(),
+                action: StoredText::from_bytes(action).unwrap(),
+            };
+            let mut trap = trap;
+            trap.name[..name.len()].copy_from_slice(name);
+            if let Some(index) = existing {
+                self.traps[index] = trap;
+            } else if self.trap_count < MAX_TRAPS {
+                self.traps[self.trap_count] = trap;
+                self.trap_count += 1;
+            } else {
+                self.last_status = 1;
+                return;
+            }
+        }
+        self.last_status = 0;
+    }
+
+    fn shopt_command(&mut self, arguments: &[u8]) {
+        let tokens = tokenize(arguments);
+        let mut enabled = true;
+        let mut quiet = false;
+        let mut mutating = false;
+        let mut index = 0usize;
+        while let Some(word) = tokens.word(index) {
+            match word {
+                b"-s" => {
+                    enabled = true;
+                    mutating = true;
+                    index += 1;
+                }
+                b"-u" => {
+                    enabled = false;
+                    mutating = true;
+                    index += 1;
+                }
+                b"-q" => {
+                    quiet = true;
+                    index += 1;
+                }
+                b"-p" => index += 1,
+                _ => break,
+            }
+        }
+        if tokens.count == index {
+            for name in [
+                b"allexport".as_slice(),
+                b"errexit",
+                b"nounset",
+                b"xtrace",
+                b"noclobber",
+                b"nullglob",
+            ] {
+                if !quiet {
+                    console::write(b"shopt -");
+                    console::write(if self.option(name).unwrap_or(false) {
+                        b"s "
+                    } else {
+                        b"u "
+                    });
+                    console::write(name);
+                    console::write(b"\r\n");
+                }
+            }
+            self.last_status = 0;
+            return;
+        }
+        let mut status = 0i64;
+        for name in tokens.words(index, tokens.count) {
+            let Some(current) = self.option(name) else {
+                console::write(b"shopt: invalid option\r\n");
+                self.last_status = 2;
+                return;
+            };
+            if !mutating {
+                if !quiet {
+                    console::write(name);
+                    console::write(if current { b"\ton\r\n" } else { b"\toff\r\n" });
+                } else if current != enabled {
+                    status = 1;
+                }
+                continue;
+            }
+            self.set_option(name, enabled);
+        }
+        self.last_status = status;
+    }
+
+    fn map_file(&mut self, arguments: &[u8]) {
+        let tokens = tokenize(arguments);
+        let mut strip = false;
+        let mut delimiter = b'\n';
+        let mut count = MAX_ARRAY_VALUES;
+        let mut origin = 0usize;
+        let mut skip = 0usize;
+        let mut index = 0usize;
+        while let Some(word) = tokens.word(index) {
+            match word {
+                b"-t" => {
+                    strip = true;
+                    index += 1;
+                }
+                b"-d" => {
+                    let Some(value) = tokens.word(index + 1).and_then(|word| word.first()) else {
+                        console::write(b"mapfile: missing delimiter\r\n");
+                        self.last_status = 2;
+                        return;
+                    };
+                    delimiter = *value;
+                    index += 2;
+                }
+                b"-n" => {
+                    let Some(value) = tokens.word(index + 1).and_then(parse_usize) else {
+                        console::write(b"mapfile: invalid count\r\n");
+                        self.last_status = 2;
+                        return;
+                    };
+                    count = value;
+                    index += 2;
+                }
+                b"-O" => {
+                    let Some(value) = tokens.word(index + 1).and_then(parse_usize) else {
+                        console::write(b"mapfile: invalid origin\r\n");
+                        self.last_status = 2;
+                        return;
+                    };
+                    origin = value;
+                    index += 2;
+                }
+                b"-s" => {
+                    let Some(value) = tokens.word(index + 1).and_then(parse_usize) else {
+                        console::write(b"mapfile: invalid skip count\r\n");
+                        self.last_status = 2;
+                        return;
+                    };
+                    skip = value;
+                    index += 2;
+                }
+                b"-u" => {
+                    if tokens.word(index + 1) != Some(b"0".as_slice()) {
+                        console::write(b"mapfile: only stdin is available\r\n");
+                        self.last_status = 2;
+                        return;
+                    }
+                    index += 2;
+                }
+                b"-C" | b"-c" => {
+                    console::write(b"mapfile: callbacks are not available\r\n");
+                    self.last_status = 2;
+                    return;
+                }
+                _ => break,
+            }
+        }
+        let Some(name) = tokens.word(index) else {
+            console::write(b"mapfile: missing array name\r\n");
+            self.last_status = 2;
+            return;
+        };
+        if origin >= MAX_ARRAY_VALUES || !self.ensure_array(name) {
+            console::write(b"mapfile: cannot create array\r\n");
+            self.last_status = 1;
+            return;
+        }
+        let path = tokens.word(index + 1);
+        let mut input = [0u8; MAX_SCRIPT_LENGTH];
+        let input_length = if let Some(path) = path {
+            let Some((resolved, length)) = resolve_path(self, path) else {
+                print_path_error(b"mapfile", path, b"No such file or directory");
+                self.last_status = 1;
+                return;
+            };
+            let Some(data) = vfs::lookup(&resolved[..length]) else {
+                print_path_error(b"mapfile", path, b"No such file or directory");
+                self.last_status = 1;
+                return;
+            };
+            if data.len() > input.len() {
+                console::write(b"mapfile: input too long\r\n");
+                self.last_status = 2;
+                return;
+            }
+            input[..data.len()].copy_from_slice(data);
+            data.len()
+        } else {
+            self.read_script_input(&mut input)
+        };
+        let array = self.array_mut(name).unwrap();
+        array.values = [StoredText::EMPTY; MAX_ARRAY_VALUES];
+        array.present = [false; MAX_ARRAY_VALUES];
+        array.value_count = 0;
+        let mut position = 0usize;
+        let mut skipped = 0usize;
+        let mut stored = 0usize;
+        while position < input_length && stored < count {
+            let remaining = &input[position..input_length];
+            let Some(relative) = remaining.iter().position(|byte| *byte == delimiter) else {
+                if skipped >= skip {
+                    let value = if strip {
+                        remaining.strip_suffix(b"\r").unwrap_or(remaining)
+                    } else {
+                        remaining
+                    };
+                    if origin + stored < MAX_ARRAY_VALUES {
+                        array.values[origin + stored] =
+                            StoredText::from_bytes(value).unwrap_or(StoredText::EMPTY);
+                        array.present[origin + stored] = true;
+                        array.value_count = array.value_count.max(origin + stored + 1);
+                    }
+                }
+                break;
+            };
+            let value = &remaining[..relative];
+            position += relative + 1;
+            if skipped < skip {
+                skipped += 1;
+                continue;
+            }
+            let value = if strip {
+                value.strip_suffix(b"\r").unwrap_or(value)
+            } else {
+                value
+            };
+            if origin + stored < MAX_ARRAY_VALUES {
+                array.values[origin + stored] =
+                    StoredText::from_bytes(value).unwrap_or(StoredText::EMPTY);
+                array.present[origin + stored] = true;
+                array.value_count = array.value_count.max(origin + stored + 1);
+            }
+            stored += 1;
+        }
+        self.last_status = 0;
+    }
+
+    fn read_script_input(&mut self, output: &mut [u8; MAX_SCRIPT_LENGTH]) -> usize {
+        let mut keyboard = keyboard::Keyboard::new();
+        if self.uefi_input.is_none() {
+            keyboard.init();
+        }
+        let mut length = 0usize;
+        loop {
+            let byte = if let Some(protocol) = self.uefi_input {
+                keyboard
+                    .poll_uefi(protocol.as_ptr())
+                    .or_else(console::serial_read_byte)
+            } else {
+                keyboard.poll().or_else(console::serial_read_byte)
+            };
+            let Some(byte) = byte else {
+                unsafe { x86_64::pause() };
+                continue;
+            };
+            match byte {
+                4 => break,
+                3 => {
+                    console::write(b"^C\r\n");
+                    self.last_status = 130;
+                    break;
+                }
+                b'\r' | b'\n' => {
+                    if length < output.len() {
+                        output[length] = b'\n';
+                        length += 1;
+                    }
+                    console::write(b"\r\n");
+                }
+                8 | 127 => {
+                    if length != 0 {
+                        length -= 1;
+                        console::write(b"\x08 \x08");
+                    }
+                }
+                32..=126 if length < output.len() => {
+                    output[length] = byte;
+                    length += 1;
+                    console::write(&[byte]);
+                }
+                _ => {}
+            }
+        }
+        length
+    }
+
+    fn completion_index(&self, name: &[u8]) -> Option<usize> {
+        self.completions[..self.completion_count]
+            .iter()
+            .position(|completion| {
+                completion.name_length == name.len()
+                    && completion.name[..completion.name_length] == *name
+            })
+    }
+
+    fn remove_completion(&mut self, name: &[u8]) -> bool {
+        let Some(index) = self.completion_index(name) else {
+            return false;
+        };
+        for next in index + 1..self.completion_count {
+            self.completions[next - 1] = self.completions[next];
+        }
+        self.completion_count -= 1;
+        true
+    }
+
+    fn print_completion(&self, completion: &Completion) {
+        console::write(b"complete ");
+        if !completion.wordlist.as_slice().is_empty() {
+            console::write(b"-W '");
+            console::write(completion.wordlist.as_slice());
+            console::write(b"' ");
+        }
+        if completion.action != 0 {
+            console::write(b"-A ");
+            console::write(&[completion.action]);
+            console::write(b" ");
+        }
+        if !completion.prefix.as_slice().is_empty() {
+            console::write(b"-P '");
+            console::write(completion.prefix.as_slice());
+            console::write(b"' ");
+        }
+        if !completion.suffix.as_slice().is_empty() {
+            console::write(b"-S '");
+            console::write(completion.suffix.as_slice());
+            console::write(b"' ");
+        }
+        console::write(&completion.name[..completion.name_length]);
+        console::write(b"\r\n");
+    }
+
+    fn complete_command(&mut self, arguments: &[u8]) {
+        let tokens = tokenize(arguments);
+        if tokens.count == 0 {
+            for completion in &self.completions[..self.completion_count] {
+                self.print_completion(completion);
+            }
+            self.last_status = 0;
+            return;
+        }
+        let mut remove = false;
+        let mut print = false;
+        let mut wordlist = StoredText::EMPTY;
+        let mut action = 0u8;
+        let mut prefix = StoredText::EMPTY;
+        let mut suffix = StoredText::EMPTY;
+        let mut index = 0usize;
+        while let Some(word) = tokens.word(index) {
+            match word {
+                b"-r" => {
+                    remove = true;
+                    index += 1;
+                }
+                b"-p" => {
+                    print = true;
+                    index += 1;
+                }
+                b"-W" | b"-A" | b"-P" | b"-S" | b"-G" | b"-X" | b"-F" | b"-C" => {
+                    let Some(value) = tokens.word(index + 1) else {
+                        console::write(b"complete: missing option argument\r\n");
+                        self.last_status = 2;
+                        return;
+                    };
+                    match word {
+                        b"-W" | b"-G" => {
+                            wordlist = StoredText::from_bytes(value).unwrap_or(StoredText::EMPTY)
+                        }
+                        b"-A" => action = value.first().copied().unwrap_or(0),
+                        b"-P" => {
+                            prefix = StoredText::from_bytes(value).unwrap_or(StoredText::EMPTY)
+                        }
+                        b"-S" => {
+                            suffix = StoredText::from_bytes(value).unwrap_or(StoredText::EMPTY)
+                        }
+                        _ => {}
+                    }
+                    index += 2;
+                }
+                _ if word.starts_with(b"-") => index += 1,
+                _ => break,
+            }
+        }
+        if tokens.count == index {
+            console::write(b"complete: missing command name\r\n");
+            self.last_status = 2;
+            return;
+        }
+        for name in tokens.words(index, tokens.count) {
+            if remove {
+                if !self.remove_completion(name) {
+                    self.last_status = 1;
+                    return;
+                }
+                continue;
+            }
+            if print {
+                if let Some(index) = self.completion_index(name) {
+                    self.print_completion(&self.completions[index]);
+                } else {
+                    self.last_status = 1;
+                    return;
+                }
+                continue;
+            }
+            if name.len() > 32 {
+                self.last_status = 2;
+                return;
+            }
+            let completion = Completion {
+                name: [0; 32],
+                name_length: name.len(),
+                wordlist,
+                action,
+                prefix,
+                suffix,
+            };
+            let mut completion = completion;
+            completion.name[..name.len()].copy_from_slice(name);
+            if let Some(index) = self.completion_index(name) {
+                self.completions[index] = completion;
+            } else if self.completion_count < MAX_COMPLETIONS {
+                self.completions[self.completion_count] = completion;
+                self.completion_count += 1;
+            } else {
+                self.last_status = 1;
+                return;
+            }
+        }
+        self.last_status = 0;
+    }
+
+    fn compopt_command(&mut self, arguments: &[u8]) {
+        let tokens = tokenize(arguments);
+        if tokens.count == 0 {
+            for completion in &self.completions[..self.completion_count] {
+                self.print_completion(completion);
+            }
+            self.last_status = 0;
+            return;
+        }
+        let mut wordlist = None;
+        let mut action = None;
+        let mut prefix = None;
+        let mut suffix = None;
+        let mut index = 0usize;
+        while let Some(word) = tokens.word(index) {
+            match word {
+                b"-W" | b"-A" | b"-P" | b"-S" => {
+                    let Some(value) = tokens.word(index + 1) else {
+                        self.last_status = 2;
+                        return;
+                    };
+                    match word {
+                        b"-W" => wordlist = StoredText::from_bytes(value),
+                        b"-A" => action = value.first().copied(),
+                        b"-P" => prefix = StoredText::from_bytes(value),
+                        b"-S" => suffix = StoredText::from_bytes(value),
+                        _ => {}
+                    }
+                    index += 2;
+                }
+                b"-p" => index += 1,
+                _ if word.starts_with(b"-") => index += 1,
+                _ => break,
+            }
+        }
+        if tokens.count == index {
+            console::write(b"compopt: missing command name\r\n");
+            self.last_status = 2;
+            return;
+        }
+        for name in tokens.words(index, tokens.count) {
+            let Some(completion_index) = self.completion_index(name) else {
+                self.last_status = 1;
+                return;
+            };
+            let completion = &mut self.completions[completion_index];
+            if let Some(value) = wordlist {
+                completion.wordlist = value;
+            }
+            if let Some(value) = action {
+                completion.action = value;
+            }
+            if let Some(value) = prefix {
+                completion.prefix = value;
+            }
+            if let Some(value) = suffix {
+                completion.suffix = value;
+            }
+        }
+        self.last_status = 0;
+    }
+
+    fn compgen_command(&mut self, arguments: &[u8]) {
+        let tokens = tokenize(arguments);
+        let mut action = 0u8;
+        let mut wordlist = StoredText::EMPTY;
+        let mut prefix = StoredText::EMPTY;
+        let mut suffix = StoredText::EMPTY;
+        let mut index = 0usize;
+        while let Some(word) = tokens.word(index) {
+            match word {
+                b"-A" => {
+                    let Some(value) = tokens.word(index + 1) else {
+                        self.last_status = 2;
+                        return;
+                    };
+                    action = value.first().copied().unwrap_or(0);
+                    index += 2;
+                }
+                b"-W" | b"-G" => {
+                    let Some(value) = tokens.word(index + 1) else {
+                        self.last_status = 2;
+                        return;
+                    };
+                    wordlist = StoredText::from_bytes(value).unwrap_or(StoredText::EMPTY);
+                    index += 2;
+                }
+                b"-P" => {
+                    let Some(value) = tokens.word(index + 1) else {
+                        self.last_status = 2;
+                        return;
+                    };
+                    prefix = StoredText::from_bytes(value).unwrap_or(StoredText::EMPTY);
+                    index += 2;
+                }
+                b"-S" => {
+                    let Some(value) = tokens.word(index + 1) else {
+                        self.last_status = 2;
+                        return;
+                    };
+                    suffix = StoredText::from_bytes(value).unwrap_or(StoredText::EMPTY);
+                    index += 2;
+                }
+                b"-X" | b"-F" | b"-C" => {
+                    console::write(b"compgen: filter functions are not available\r\n");
+                    self.last_status = 2;
+                    return;
+                }
+                _ if word.starts_with(b"-") => index += 1,
+                _ => break,
+            }
+        }
+        let current = tokens.word(index).unwrap_or(b"".as_slice());
+        self.print_completion_candidates(
+            action,
+            wordlist.as_slice(),
+            prefix.as_slice(),
+            suffix.as_slice(),
+            current,
+        );
+        self.last_status = 0;
+    }
+
+    fn print_completion_candidates(
+        &self,
+        action: u8,
+        wordlist: &[u8],
+        prefix: &[u8],
+        suffix: &[u8],
+        current: &[u8],
+    ) {
+        let emit = |candidate: &[u8]| {
+            if candidate.starts_with(current) {
+                console::write(prefix);
+                console::write(candidate);
+                console::write(suffix);
+                console::write(b"\r\n");
+            }
+        };
+        if !wordlist.is_empty() {
+            for word in tokenize(wordlist).words(0, MAX_WORDS) {
+                emit(word);
+            }
+        }
+        if action == b'b' || action == b'c' {
+            for name in BUILTIN_NAMES {
+                if self.builtin_enabled(name) {
+                    emit(name);
+                }
+            }
+        }
+        if action == b'a' || action == b'c' {
+            for alias in &self.aliases[..self.alias_count] {
+                emit(&alias.name[..alias.name_length]);
+            }
+        }
+        if action == b'c' {
+            for function in &self.functions[..self.function_count] {
+                emit(&function.name[..function.name_length]);
+            }
+        }
+        if action == b'v' {
+            for variable in &self.variables[..self.variable_count] {
+                emit(&variable.name[..variable.name_length]);
+            }
+            for array in &self.arrays[..self.array_count] {
+                emit(&array.name[..array.name_length]);
+            }
+        }
+        if action == b'd' {
+            if let Some((entries, count)) = vfs::directory_entries(self.current_directory()) {
+                for entry in &entries[..count] {
+                    emit(&entry.name[..entry.name_length]);
+                }
+            }
+        }
     }
 
     fn set_current_directory(&mut self, path: &[u8]) {
@@ -875,6 +3403,7 @@ impl Shell {
     fn variable(&self, name: &[u8]) -> Option<&Variable> {
         self.variables[..self.variable_count]
             .iter()
+            .rev()
             .find(|variable| {
                 variable.name_length == name.len() && variable.name[..variable.name_length] == *name
             })
@@ -883,6 +3412,7 @@ impl Shell {
     fn variable_mut(&mut self, name: &[u8]) -> Option<&mut Variable> {
         self.variables[..self.variable_count]
             .iter_mut()
+            .rev()
             .find(|variable| {
                 variable.name_length == name.len() && variable.name[..variable.name_length] == *name
             })
@@ -892,6 +3422,7 @@ impl Shell {
         if !valid_name(name) {
             return false;
         }
+        let allexport = self.options.allexport;
         let Some(value) = StoredText::from_bytes(value) else {
             return false;
         };
@@ -901,6 +3432,11 @@ impl Shell {
             }
             variable.value = value;
             variable.readonly |= readonly;
+            variable.exported |= allexport;
+            if name == b"OPTIND" {
+                let stored = variable.value;
+                self.sync_optind(stored.as_slice());
+            }
             return true;
         }
         if self.variable_count == MAX_VARIABLES {
@@ -910,18 +3446,22 @@ impl Shell {
             name: [0; 32],
             name_length: name.len(),
             value,
-            exported: false,
+            exported: self.options.allexport,
             readonly,
+            scope: 0,
         };
         self.variables[self.variable_count].name[..name.len()].copy_from_slice(name);
         self.variable_count += 1;
+        if name == b"OPTIND" {
+            self.sync_optind(value.as_slice());
+        }
         true
     }
 
     fn unset_variable(&mut self, name: &[u8]) -> bool {
         let Some(index) = self.variables[..self.variable_count]
             .iter()
-            .position(|variable| variable.name[..variable.name_length] == *name)
+            .rposition(|variable| variable.name[..variable.name_length] == *name)
         else {
             return false;
         };
@@ -937,19 +3477,57 @@ impl Shell {
 
     fn print_or_set_variables(&mut self, arguments: &[u8], exported: bool, readonly: bool) {
         let tokens = tokenize(arguments);
+        let array_mode = tokens
+            .words(0, tokens.count)
+            .any(|word| word.starts_with(b"-") && word.contains(&b'a'));
         if tokens.count == 0 {
             self.print_variables();
             self.last_status = 0;
             return;
         }
-        for word in tokens.words(0, tokens.count) {
-            let word = if word.starts_with(b"-") {
+        for index in 0..tokens.count {
+            let word = tokens.word(index).unwrap_or(b"");
+            if word.starts_with(b"-") {
                 continue;
-            } else {
-                word
-            };
+            }
+            let mut expanded = [0u8; MAX_LINE_LENGTH];
+            let expanded_value = word.split_once(|&byte| byte == b'=').map(|(_, value)| {
+                let length = expand_token_range(
+                    self,
+                    &tokens,
+                    index,
+                    word.len() - value.len(),
+                    word.len(),
+                    &mut expanded,
+                );
+                &expanded[..length]
+            });
+            if let Some((target, _)) = word.split_once(|&byte| byte == b'=') {
+                if let Some((name, index_text)) = target.rsplit_once(|&byte| byte == b'[') {
+                    let Some(index_text) = index_text.strip_suffix(b"]") else {
+                        self.last_status = 2;
+                        return;
+                    };
+                    let Some(index) = parse_usize(index_text) else {
+                        self.last_status = 2;
+                        return;
+                    };
+                    if !self.set_array_value(name, index, expanded_value.unwrap_or(b"")) {
+                        self.last_status = 2;
+                        return;
+                    }
+                    continue;
+                }
+            }
+            if array_mode && !word.contains(&b'=') {
+                if !self.ensure_array(word) {
+                    self.last_status = 2;
+                    return;
+                }
+                continue;
+            }
             let (name, value) = match word.split_once(|&byte| byte == b'=') {
-                Some((name, value)) => (name, Some(value)),
+                Some((name, _)) => (name, expanded_value),
                 None => (word, None),
             };
             if let Some(existing) = self.variable_mut(name) {
@@ -987,9 +3565,20 @@ impl Shell {
     fn unset_variables(&mut self, arguments: &[u8]) {
         let tokens = tokenize(arguments);
         for name in tokens.words(0, tokens.count) {
-            if !self.unset_variable(name) {
+            if !name.contains(&b'[')
+                && self
+                    .variable(name)
+                    .is_some_and(|variable| variable.readonly)
+            {
+                console::write(b"unset: cannot unset a readonly variable\r\n");
                 self.last_status = 1;
                 return;
+            }
+            if name.contains(&b'[') {
+                let _ = self.unset_array_element(name);
+            } else {
+                let _ = self.unset_array(name);
+                let _ = self.unset_variable(name);
             }
         }
         self.last_status = 0;
@@ -1001,6 +3590,28 @@ impl Shell {
             console::write(b"=");
             console::write(variable.value.as_slice());
             console::write(b"\r\n");
+        }
+        for array in &self.arrays[..self.array_count] {
+            console::write(b"declare -a ");
+            console::write(&array.name[..array.name_length]);
+            console::write(b"=(");
+            let mut emitted = false;
+            for (index, value) in array.values[..array.value_count]
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| array.present[*index])
+            {
+                if emitted {
+                    console::write(b" ");
+                }
+                console::write(b"[");
+                console::write_number(index as u64);
+                console::write(b"]=\"");
+                console::write(value.as_slice());
+                console::write(b"\"");
+                emitted = true;
+            }
+            console::write(b")\r\n");
         }
     }
 
@@ -1190,6 +3801,8 @@ impl Shell {
         console::write(name);
         if self.alias(name).is_some() {
             console::write(b" is aliased\r\n");
+        } else if self.function_index(name).is_some() {
+            console::write(b" is a function\r\n");
         } else if is_builtin(name) {
             console::write(b" is a shell builtin\r\n");
         } else {
@@ -1208,7 +3821,8 @@ impl Shell {
                 self.last_status = 2;
                 return true;
             };
-            if self.alias(name).is_some() || is_builtin(name) {
+            if self.alias(name).is_some() || self.function_index(name).is_some() || is_builtin(name)
+            {
                 console::write(name);
                 console::write(b"\r\n");
                 self.last_status = 0;
@@ -1235,13 +3849,27 @@ impl Shell {
             variable = tokens.word(1);
             index = 2;
         }
-        let Some(format) = tokens.word(index) else {
+        if tokens.word(index).is_none() {
             console::write(b"printf: missing format\r\n");
             self.last_status = 2;
             return;
         };
-        let Some((output, length)) = format_printf(self, &tokens, index + 1, format) else {
+        let mut expanded_format = [0u8; MAX_LINE_LENGTH];
+        let format_length = expand_token(self, &tokens, index, &mut expanded_format);
+        let mut valid_number = true;
+        let Some((output, length)) = format_printf(
+            self,
+            &tokens,
+            index + 1,
+            &expanded_format[..format_length],
+            &mut valid_number,
+        ) else {
             console::write(b"printf: output too long\r\n");
+            self.last_status = 2;
+            return;
+        };
+        if !valid_number {
+            console::write(b"printf: invalid numeric argument\r\n");
             self.last_status = 2;
             return;
         };
@@ -1257,77 +3885,140 @@ impl Shell {
         self.last_status = 0;
     }
 
-    fn source_file(&mut self, arguments: &[u8]) {
+    fn source_file(&mut self, arguments: &[u8]) -> bool {
         let tokens = tokenize(arguments);
-        let Some(path) = tokens.word(0) else {
-            console::write(b"source: missing file\r\n");
+        if tokens.invalid || tokens.count == 0 {
+            console::write(b"source: missing or invalid file\r\n");
             self.last_status = 2;
-            return;
-        };
+            return true;
+        }
         if self.script_depth == 8 {
             console::write(b"source: nesting is too deep\r\n");
             self.last_status = 1;
-            return;
+            return true;
         }
+        let mut expanded_path = [0u8; MAX_LINE_LENGTH];
+        let path_length = expand_token(self, &tokens, 0, &mut expanded_path);
+        let path = &expanded_path[..path_length];
         let Some((resolved, length)) = resolve_path(self, path) else {
             print_path_error(b"source", path, b"No such file or directory");
             self.last_status = 1;
-            return;
+            return true;
         };
         let Some(data) = vfs::lookup(&resolved[..length]) else {
             print_path_error(b"source", path, b"No such file or directory");
             self.last_status = 1;
-            return;
+            return true;
         };
         if is_binary(data) {
             console::write(b"source: binary file\r\n");
             self.last_status = 1;
-            return;
+            return true;
         }
-        self.script_depth += 1;
-        self.last_status = 0;
-        for line in data.split(|&byte| byte == b'\n') {
-            if !self.execute_line(trim_spaces(line)) {
-                self.script_depth -= 1;
-                return;
+        let mut source_arguments = TokenList::new();
+        for index in 1..tokens.count {
+            let mut expanded = [0u8; MAX_LINE_LENGTH];
+            let expanded_length = expand_token(self, &tokens, index, &mut expanded);
+            if !source_arguments.push_word(&expanded[..expanded_length], true) {
+                console::write(b"source: too many arguments\r\n");
+                self.last_status = 2;
+                return true;
             }
         }
-        self.script_depth -= 1;
+        if !self.push_function_frame(path, &source_arguments, 0) {
+            console::write(b"source: too many arguments\r\n");
+            self.last_status = 2;
+            return true;
+        }
+        self.source_depth += 1;
+        self.last_status = 0;
+        self.flow = Flow::Normal;
+        let keep_running = self.execute_line(data);
+        let flow = self.flow;
+        self.flow = if flow == Flow::Return {
+            Flow::Normal
+        } else {
+            flow
+        };
+        self.source_depth -= 1;
+        self.pop_function_frame();
+        keep_running
     }
 
     fn read_variable(&mut self, arguments: &[u8]) {
         let tokens = tokenize(arguments);
         let mut index = 0usize;
+        let mut array_name = None;
+        let mut prompt = b"".as_slice();
         while let Some(word) = tokens.word(index) {
             if word == b"-r" {
                 index += 1;
             } else if word == b"-p" {
-                if let Some(prompt) = tokens.word(index + 1) {
-                    console::write(prompt);
-                }
+                let Some(value) = tokens.word(index + 1) else {
+                    console::write(b"read: -p requires a prompt\r\n");
+                    self.last_status = 2;
+                    return;
+                };
+                prompt = value;
                 index += 2;
+            } else if word == b"-a" {
+                let Some(value) = tokens.word(index + 1) else {
+                    console::write(b"read: -a requires an array name\r\n");
+                    self.last_status = 2;
+                    return;
+                };
+                array_name = Some(value);
+                index += 2;
+            } else if word == b"--" {
+                index += 1;
+                break;
             } else {
                 break;
             }
         }
-        let Some(name) = tokens.word(index) else {
-            console::write(b"read: missing variable\r\n");
-            self.last_status = 2;
+        let mut names = [b"".as_slice(); MAX_WORDS];
+        let mut name_count = 0usize;
+        if array_name.is_none() && tokens.word(index).is_none() {
+            names[0] = b"REPLY";
+            name_count = 1;
+        } else {
+            for name in tokens.words(index, tokens.count) {
+                if name_count == MAX_WORDS {
+                    self.last_status = 2;
+                    return;
+                }
+                names[name_count] = name;
+                name_count += 1;
+            }
+        }
+        let Some((value, length)) = self.read_input_line(prompt) else {
+            if self.last_status != 130 {
+                self.last_status = 1;
+            }
             return;
         };
-        let mut input = keyboard::Keyboard::new();
+        if self.store_read_fields(&value[..length], &names[..name_count], array_name) {
+            self.last_status = 0;
+        } else {
+            self.last_status = 1;
+        }
+    }
+
+    fn read_input_line(&mut self, prompt: &[u8]) -> Option<([u8; MAX_LINE_LENGTH], usize)> {
+        console::write(prompt);
+        let mut keyboard = keyboard::Keyboard::new();
         if self.uefi_input.is_none() {
-            input.init();
+            keyboard.init();
         }
         let mut value = [0u8; MAX_LINE_LENGTH];
         let mut length = 0usize;
         loop {
             let byte = if let Some(protocol) = self.uefi_input {
-                input
+                keyboard
                     .poll_uefi(protocol.as_ptr())
                     .or_else(console::serial_read_byte)
             } else {
-                input.poll().or_else(console::serial_read_byte)
+                keyboard.poll().or_else(console::serial_read_byte)
             };
             let Some(byte) = byte else {
                 unsafe { x86_64::pause() };
@@ -1336,13 +4027,14 @@ impl Shell {
             match byte {
                 b'\r' | b'\n' => {
                     console::write(b"\r\n");
-                    break;
+                    return Some((value, length));
                 }
                 3 => {
                     console::write(b"^C\r\n");
                     self.last_status = 130;
-                    return;
+                    return None;
                 }
+                4 => return None,
                 8 | 127 => {
                     if length != 0 {
                         length -= 1;
@@ -1357,29 +4049,121 @@ impl Shell {
                 _ => {}
             }
         }
-        if self.set_variable(name, &value[..length], false) {
-            self.last_status = 0;
+    }
+
+    fn store_read_fields(
+        &mut self,
+        input: &[u8],
+        names: &[&[u8]],
+        array_name: Option<&[u8]>,
+    ) -> bool {
+        let default_ifs = *b" \t\n";
+        let mut stored_ifs = [0u8; 96];
+        let ifs = if let Some(variable) = self.variable(b"IFS") {
+            let length = variable.value.length;
+            stored_ifs[..length].copy_from_slice(variable.value.as_slice());
+            &stored_ifs[..length]
         } else {
-            self.last_status = 1;
+            default_ifs.as_slice()
+        };
+        let mut ranges = [(0usize, 0usize); MAX_WORDS];
+        let mut field_count = 0usize;
+        let mut position = 0usize;
+        while position < input.len() && field_count < MAX_WORDS {
+            while position < input.len()
+                && ifs.contains(&input[position])
+                && matches!(input[position], b' ' | b'\t' | b'\n')
+            {
+                position += 1;
+            }
+            if position == input.len() {
+                break;
+            }
+            let start = position;
+            while position < input.len() && !ifs.contains(&input[position]) {
+                position += 1;
+            }
+            ranges[field_count] = (start, position);
+            field_count += 1;
+            if position < input.len() {
+                let delimiter = input[position];
+                position += 1;
+                if !matches!(delimiter, b' ' | b'\t' | b'\n')
+                    && position == input.len()
+                    && field_count < MAX_WORDS
+                {
+                    ranges[field_count] = (position, position);
+                    field_count += 1;
+                }
+            }
         }
+        if let Some(name) = array_name {
+            if !self.ensure_array(name) {
+                return false;
+            }
+            let array = self.array_mut(name).unwrap();
+            array.values = [StoredText::EMPTY; MAX_ARRAY_VALUES];
+            array.present = [false; MAX_ARRAY_VALUES];
+            array.value_count = 0;
+            for (index, (start, end)) in ranges[..field_count].iter().enumerate() {
+                let Some(value) = StoredText::from_bytes(&input[*start..*end]) else {
+                    return false;
+                };
+                array.values[index] = value;
+                array.present[index] = true;
+                array.value_count = index + 1;
+            }
+            return true;
+        }
+        if names.is_empty() {
+            return self.set_variable(b"REPLY", input, false);
+        }
+        for (index, name) in names.iter().enumerate() {
+            let mut joined = [0u8; MAX_LINE_LENGTH];
+            let value = if index + 1 == names.len() {
+                let (start, _) = ranges.get(index).copied().unwrap_or((0, 0));
+                let mut end = input.len();
+                while end > start
+                    && ifs.contains(&input[end - 1])
+                    && matches!(input[end - 1], b' ' | b'\t' | b'\n')
+                {
+                    end -= 1;
+                }
+                let length = end - start;
+                joined[..length].copy_from_slice(&input[start..end]);
+                &joined[..length]
+            } else {
+                ranges
+                    .get(index)
+                    .map_or(b"".as_slice(), |(start, end)| &input[*start..*end])
+            };
+            if !self.set_variable(name, value, false) {
+                return false;
+            }
+        }
+        true
     }
 
     fn assign_number(&mut self, arguments: &[u8]) {
         let tokens = tokenize(arguments);
-        let Some(assignment) = tokens.word(0) else {
-            console::write(b"let: missing assignment\r\n");
+        if tokens.count == 0 {
+            console::write(b"let: missing expression\r\n");
             self.last_status = 2;
             return;
-        };
-        let Some((name, value)) = assignment.split_once(|&byte| byte == b'=') else {
-            console::write(b"let: expected name=value\r\n");
-            self.last_status = 2;
-            return;
-        };
-        if parse_i64(value).is_none() || !self.set_variable(name, value, false) {
-            self.last_status = 1;
-        } else {
-            self.last_status = 0;
+        }
+        let mut result = Some(1i64);
+        for expression in tokens.words(0, tokens.count) {
+            result = self.evaluate_arithmetic(expression);
+            if result.is_none() {
+                break;
+            }
+        }
+        match result {
+            Some(value) => self.last_status = i64::from(value == 0),
+            None => {
+                console::write(b"let: invalid arithmetic expression\r\n");
+                self.last_status = 1;
+            }
         }
     }
 
@@ -1408,30 +4192,188 @@ impl Shell {
 fn print_help() {
     console::write(
         b"LibraryOS shell commands:\r\n\
-  help                 Show this help\r\n\
-  echo [-n] [text]     Print text\r\n\
-  printf [-v N] FMT    Format text and optionally assign a variable\r\n\
-  : / true / false     Return success or failure\r\n\
-  test EXPR / [ EXPR ] Test strings, integers, files and directories\r\n\
+  help [-dms] [pattern ...] Show command help and variable topics\r\n\
+  echo / printf / : / true / false\r\n\
+  test / [ ... ] / [[ ... ]] Evaluate expressions\r\n\
   pwd / cd / pushd / popd / dirs\r\n\
-  ls [path]            List the read-only VFS\r\n\
-  cat / head / tail / wc / grep\r\n\
-  uname [-a|-s|-r|-m]  Print system information\r\n\
-  date                 Print the CMOS RTC date and time\r\n\
-  whoami               Print root\r\n\
-  free [-b|-k|-m]      Print physical memory usage\r\n\
-  export / readonly / declare / typeset / unset / set / env / printenv\r\n\
-  alias / unalias / history / type / command\r\n\
-  eval / source / read / let / printf -v\r\n\
-  umask / ulimit / times / hash\r\n\
-  time                 Run a builtin; timing is unavailable\r\n\
-  install              Open the volume/disk installation interface\r\n\
-  run-init             Leave live mode and execute /init in kernel mode\r\n\
-  clear                Clear the console\r\n\
-  exit [status]        Halt the kernel; logout is an alias\r\n\
+  ls / cat / head / tail / wc / grep Read the read-only VFS\r\n\
+  uname / date / whoami / free / clear\r\n\
+  export / readonly / declare / typeset / unset / set\r\n\
+  env / printenv / alias / unalias / history / fc\r\n\
+  enable / builtin / type / command / eval / source / .\r\n\
+  read / let / ((expr)) / printf -v / local / shift\r\n\
+  if / while / until / for / select / case / { ... }\r\n\
+  function / break / continue / return / getopts / caller\r\n\
+  mapfile / readarray / trap / shopt\r\n\
+  complete / compgen / compopt / bind\r\n\
+  umask / ulimit / times / time / hash\r\n\
+  install / run-init / exit / logout\r\n\
+  jobs / fg / bg / wait / disown / suspend / coproc / kill / exec\r\n\
+  mkdir / rmdir / rm / touch / cp / mv / ln / chmod / chown / dd / tee\r\n\
 \r\n\
-No jobs, external processes, pipelines, writable files, or multiline Bash scripts.\r\n",
+Single-process limits: no jobs, external processes, pipelines, redirections, or writable files.\r\n",
     );
+}
+
+fn print_help_command(arguments: &[u8]) -> bool {
+    let tokens = tokenize(arguments);
+    let mut mode = 0u8;
+    let mut index = 0usize;
+    while let Some(word) = tokens.word(index) {
+        if word == b"--" {
+            index += 1;
+            break;
+        }
+        if word.len() < 2 || word[0] != b'-' {
+            break;
+        }
+        for option in &word[1..] {
+            match option {
+                b'd' => mode |= 1,
+                b'm' => mode |= 2,
+                b's' => mode |= 4,
+                _ => {
+                    console::write(b"help: invalid option\r\n");
+                    return false;
+                }
+            }
+        }
+        index += 1;
+    }
+    if index == tokens.count {
+        if mode == 0 {
+            print_help();
+            return true;
+        }
+        for name in BUILTIN_NAMES.iter().chain(HELP_EXTRA_NAMES.iter()) {
+            emit_help_topic(name, mode);
+        }
+        return true;
+    }
+    let mut matched_any = false;
+    for pattern in tokens.words(index, tokens.count) {
+        let mut matched = false;
+        for name in BUILTIN_NAMES.iter().chain(HELP_EXTRA_NAMES.iter()) {
+            if wildcard_match(pattern, name) && help_topic(name).is_some() {
+                emit_help_topic(name, mode);
+                matched = true;
+                matched_any = true;
+            }
+        }
+        if !matched {
+            console::write(b"help: no help topics match `");
+            console::write(pattern);
+            console::write(b"'\r\n");
+            return false;
+        }
+    }
+    matched_any
+}
+
+fn emit_help_topic(name: &[u8], mode: u8) {
+    let Some(topic) = help_topic(name) else {
+        return;
+    };
+    if mode & 1 != 0 {
+        console::write(name);
+        console::write(b"\t");
+    }
+    if mode & 2 != 0 {
+        console::write(b"LibraryOS help: ");
+        console::write(name);
+        console::write(b"\r\n");
+    }
+    console::write(topic);
+}
+
+fn help_topic(name: &[u8]) -> Option<&'static [u8]> {
+    Some(match name {
+        b"help" => b"help [-dms] [pattern ...]: show help; -d descriptions, -m manual format, -s usage\r\n".as_slice(),
+        b"echo" => b"echo [-ne] [text]: print text with optional newline and escapes\r\n".as_slice(),
+        b"printf" => b"printf [-v NAME] FORMAT [ARG ...]: format text\r\n".as_slice(),
+        b":" | b"true" => b": / true: return success\r\n".as_slice(),
+        b"false" => b"false: return failure\r\n".as_slice(),
+        b"test" | b"[" => b"test EXPR or [ EXPR ]: compare strings, integers, files and directories\r\n".as_slice(),
+        b"[[" => b"[[ EXPR ]]: evaluate conditional expressions with && and ||\r\n".as_slice(),
+        b"]]" => b"Shell grammar keyword: close a [[ ... ]] conditional expression.\r\n".as_slice(),
+        b"pwd" => b"pwd: print the current VFS directory\r\n".as_slice(),
+        b"cd" => b"cd [-L|-P] [PATH]: change directory; use - to return to OLDPWD\r\n".as_slice(),
+        b"pushd" => b"pushd [PATH]: push the current directory and change directory\r\n".as_slice(),
+        b"popd" => b"popd: restore the most recently pushed directory\r\n".as_slice(),
+        b"dirs" => b"dirs: print the directory stack\r\n".as_slice(),
+        b"ls" => b"ls [PATH]: list the read-only VFS\r\n".as_slice(),
+        b"cat" | b"head" | b"tail" | b"wc" | b"grep" => {
+            b"Read a VFS text file; grep supports fixed strings with -i, -n and -v\r\n".as_slice()
+        }
+        b"uname" => b"uname [-a|-s|-r|-m]: print system information\r\n".as_slice(),
+        b"date" => b"date: print the CMOS RTC date as YYYY-MM-DD HH:MM:SS\r\n".as_slice(),
+        b"whoami" => b"whoami: print root\r\n".as_slice(),
+        b"free" => b"free [-b|-k|-m]: print physical memory usage\r\n".as_slice(),
+        b"clear" => b"clear: clear the console\r\n".as_slice(),
+        b"export" => b"export [-fn] [NAME=VALUE ...]: export variables to the shell environment\r\n".as_slice(),
+        b"readonly" => b"readonly [-aAf] [NAME=VALUE ...]: make variables readonly\r\n".as_slice(),
+        b"declare" | b"typeset" => b"declare [-aAfgiFIlrntux] [NAME=VALUE ...]: declare variables and arrays\r\n".as_slice(),
+        b"unset" => b"unset [-f] [-v] [NAME ...]: remove variables, arrays or functions\r\n".as_slice(),
+        b"set" => b"set [--abefhkmnptuvxBCHP] [-o OPTION] [ARG ...]: set shell options or positionals\r\n".as_slice(),
+        b"env" => b"env: print exported variables; process execution is unavailable\r\n".as_slice(),
+        b"printenv" => b"printenv [NAME ...]: print exported variables\r\n".as_slice(),
+        b"alias" => b"alias [-p] [NAME=VALUE ...]: list or define aliases\r\n".as_slice(),
+        b"unalias" => b"unalias [-a] [NAME ...]: remove aliases\r\n".as_slice(),
+        b"history" => b"history [-c] [-d OFFSET] [N]: list or clear command history\r\n".as_slice(),
+        b"fc" => b"fc [-e NAME] [-lnr] [FIRST] [LAST] or fc -s [PAT=REP] [COMMAND]\r\n".as_slice(),
+        b"enable" => b"enable [-a] [-dnps] [-f FILENAME] [NAME ...]: list or enable builtins\r\n".as_slice(),
+        b"builtin" => b"builtin SHELL-BUILTIN [ARG ...]: run a shell builtin\r\n".as_slice(),
+        b"type" => b"type [-afptP] NAME ...: describe commands and builtins\r\n".as_slice(),
+        b"command" => b"command [-pvV] COMMAND [ARG ...]: run or describe a builtin\r\n".as_slice(),
+        b"eval" => b"eval [ARG ...]: concatenate arguments and execute shell code\r\n".as_slice(),
+        b"." | b"source" => b"source FILE [ARG ...]: execute a VFS script with positional parameters\r\n".as_slice(),
+        b"read" => b"read [-ers] [-a ARRAY] [-d DELIM] [-i TEXT] [-n N] [-N N] [-p PROMPT] [-t FD] [-u FD] [NAME ...]\r\n".as_slice(),
+        b"let" => b"let EXPR ...: evaluate arithmetic expressions\r\n".as_slice(),
+        b"umask" => b"umask [-p] [-S] [MODE]: print or set the shell file-creation mask\r\n".as_slice(),
+        b"ulimit" => b"ulimit [-a] [-c|-d|-n|-s|-t|-u|-v]: query fixed kernel limits\r\n".as_slice(),
+        b"times" => b"times: print shell and child CPU times; measurements are unavailable\r\n".as_slice(),
+        b"time" => b"time [-p] COMMAND [ARG ...]: run a builtin; timing is unavailable\r\n".as_slice(),
+        b"hash" => b"hash [-lr] [-p PATH] [-dt] [NAME]: external command lookup is unavailable\r\n".as_slice(),
+        b"install" => b"install: open the LibraryOS volume/disk installation interface\r\n".as_slice(),
+        b"run-init" => b"run-init: leave live mode and execute /init in kernel mode\r\n".as_slice(),
+        b"jobs" | b"fg" | b"bg" | b"wait" | b"disown" | b"suspend" | b"coproc" => {
+            b"No jobs are available in the single-process kernel.\r\n".as_slice()
+        }
+        b"kill" => b"kill [-s SIGSPEC | -n SIGNUM | -SIGSPEC] PID | JOBSPEC ... or kill -l [SIGSPEC]\r\n".as_slice(),
+        b"exit" | b"logout" => b"exit [STATUS] / logout: halt the shell\r\n".as_slice(),
+        b"exec" => b"exec [-cl] [-a NAME] [COMMAND [ARG ...]]: process replacement is unavailable\r\n".as_slice(),
+        b"if" => b"if COMMANDS; then COMMANDS; [elif COMMANDS; then COMMANDS;] ... [else COMMANDS;] fi\r\n".as_slice(),
+        b"while" | b"until" => b"while/until COMMANDS; do COMMANDS; done\r\n".as_slice(),
+        b"for" => b"for NAME [in WORDS ...]; do COMMANDS; done; or for ((EXPR; EXPR; EXPR)); do ...; done\r\n".as_slice(),
+        b"select" => b"select NAME [in WORDS ...]; do COMMANDS; done\r\n".as_slice(),
+        b"case" => b"case WORD in PATTERN) COMMANDS ;; esac\r\n".as_slice(),
+        b"function" => b"function NAME { COMMANDS; } or NAME() { COMMANDS; }\r\n".as_slice(),
+        b"{" => b"{ COMMANDS; }: group commands in the current shell\r\n".as_slice(),
+        b"!" => b"! COMMAND: negate a command's status\r\n".as_slice(),
+        b"((" => b"(( EXPR )): evaluate an arithmetic expression; success means nonzero\r\n".as_slice(),
+        b"break" | b"continue" => b"break/continue [N]: leave or continue N enclosing loops\r\n".as_slice(),
+        b"return" => b"return [N]: return from a function or sourced script\r\n".as_slice(),
+        b"shift" => b"shift [N]: shift positional parameters\r\n".as_slice(),
+        b"getopts" => b"getopts OPTSTRING NAME [ARG ...]: parse short options\r\n".as_slice(),
+        b"mapfile" | b"readarray" => b"mapfile [-d DELIM] [-n COUNT] [-O ORIGIN] [-s COUNT] [-t] ARRAY\r\n".as_slice(),
+        b"local" => b"local [OPTION] [NAME=VALUE ...]: create function-local variables\r\n".as_slice(),
+        b"caller" => b"caller [EXPR]: print the active function call frame\r\n".as_slice(),
+        b"trap" => b"trap [-lp] [ACTION SIGNAL ...]: record trap actions; execution is unavailable\r\n".as_slice(),
+        b"shopt" => b"shopt [-pqsu] [-o] [OPTNAME ...]: query or change shell options\r\n".as_slice(),
+        b"complete" => b"complete [-abcdefgjksuv] [ACTION ...] [NAME ...]: register completion specs\r\n".as_slice(),
+        b"compgen" => b"compgen [-abcdefgjksuv] [-A ACTION] [-G GLOBPAT] [-W WORDLIST] [-P PREFIX] [-S SUFFIX] [-I] [-F] [-C] [-X] [WORD]\r\n".as_slice(),
+        b"compopt" => b"compopt [-o|+o OPTION] [-DEI] [NAME ...]: modify completion specs\r\n".as_slice(),
+        b"bind" => b"bind [-lpsvPSVX] [-m KEYMAP] [-q KEYSEQ]: no readline keymap engine is available\r\n".as_slice(),
+        b"mkdir" | b"rmdir" | b"rm" | b"touch" | b"cp" | b"mv" | b"ln" | b"chmod"
+        | b"chown" | b"dd" | b"tee" => {
+            b"This command requires a writable filesystem; the boot VFS is read-only.\r\n".as_slice()
+        }
+        b"then" | b"else" | b"elif" | b"fi" | b"do" | b"done" | b"esac" | b"}" => {
+            b"Shell grammar keyword: use it inside its matching compound command.\r\n".as_slice()
+        }
+        b"variables" => b"Shell variables: PWD, OLDPWD, HOME, IFS, OPTIND, OPTARG, UID, EUID, PPID, RANDOM, SECONDS and user variables\r\n".as_slice(),
+        _ => return None,
+    })
 }
 
 fn print_echo(shell: &Shell, arguments: &[u8]) {
@@ -1462,20 +4404,20 @@ fn print_echo(shell: &Shell, arguments: &[u8]) {
     }
     let mut text = [0u8; MAX_LINE_LENGTH];
     let mut text_length = 0usize;
-    for (offset, word) in tokens.words(start, tokens.count).enumerate() {
-        if offset != 0 && !append_byte(&mut text, &mut text_length, b' ') {
+    for index in start..tokens.count {
+        if index != start && !append_byte(&mut text, &mut text_length, b' ') {
             break;
         }
-        if !append_bytes(&mut text, &mut text_length, word) {
+        let mut expanded = [0u8; MAX_LINE_LENGTH];
+        let length = expand_token(shell, &tokens, index, &mut expanded);
+        if !append_bytes(&mut text, &mut text_length, &expanded[..length]) {
             break;
         }
     }
-    let mut expanded = [0u8; MAX_LINE_LENGTH];
-    let length = expand_variables(shell, &text[..text_length], &mut expanded);
     if escapes {
-        write_escaped(&expanded[..length]);
+        write_escaped(&text[..text_length]);
     } else {
-        console::write(&expanded[..length]);
+        console::write(&text[..text_length]);
     }
     if !no_newline {
         console::write(b"\r\n");
@@ -1874,12 +4816,6 @@ fn print_hash(arguments: &[u8]) -> i64 {
     }
 }
 
-fn print_unsupported(name: &[u8]) {
-    console::write(b"shell: ");
-    console::write(name);
-    console::write(b": not available in the minimal shell\r\n");
-}
-
 fn resolve_path(shell: &Shell, path: &[u8]) -> Option<([u8; MAX_LINE_LENGTH], usize)> {
     if path.starts_with(b"/") {
         return vfs::canonicalize(path);
@@ -1905,14 +4841,45 @@ fn test_expression(shell: &Shell, expression: &[u8]) -> bool {
     test_tokens(shell, &tokens, tokens.count)
 }
 
-fn test_tokens(shell: &Shell, tokens: &TokenList, end: usize) -> bool {
+fn conditional_tokens(shell: &Shell, tokens: &TokenList, end: usize) -> bool {
+    let mut storage = [[0u8; MAX_LINE_LENGTH]; MAX_WORDS];
+    let mut lengths = [0usize; MAX_WORDS];
     let mut words = [b"".as_slice(); MAX_WORDS];
+    let count = end.min(tokens.count);
+    for index in 0..count {
+        lengths[index] = expand_token(shell, tokens, index, &mut storage[index]);
+    }
+    for index in 0..count {
+        words[index] = &storage[index][..lengths[index]];
+    }
+    conditional_words(shell, &words[..count])
+}
+
+fn test_tokens(shell: &Shell, tokens: &TokenList, end: usize) -> bool {
+    let mut storage = [[0u8; MAX_LINE_LENGTH]; MAX_WORDS];
+    let mut lengths = [0usize; MAX_WORDS];
     let mut count = 0usize;
-    for word in tokens.words(0, end) {
-        words[count] = word;
+    for index in 0..end.min(tokens.count) {
+        lengths[count] = expand_token(shell, tokens, index, &mut storage[count]);
         count += 1;
     }
+    let mut words = [b"".as_slice(); MAX_WORDS];
+    for index in 0..count {
+        words[index] = &storage[index][..lengths[index]];
+    }
     test_words(shell, &words[..count])
+}
+
+fn conditional_words(shell: &Shell, words: &[&[u8]]) -> bool {
+    if let Some(index) = words.iter().rposition(|word| *word == b"||") {
+        return conditional_words(shell, &words[..index])
+            || conditional_words(shell, &words[index + 1..]);
+    }
+    if let Some(index) = words.iter().rposition(|word| *word == b"&&") {
+        return conditional_words(shell, &words[..index])
+            && conditional_words(shell, &words[index + 1..]);
+    }
+    test_words(shell, words)
 }
 
 fn test_words(shell: &Shell, words: &[&[u8]]) -> bool {
@@ -1974,68 +4941,192 @@ fn format_printf(
     tokens: &TokenList,
     first_argument: usize,
     format: &[u8],
+    valid_number: &mut bool,
 ) -> Option<([u8; MAX_LINE_LENGTH], usize)> {
     let mut output = [0u8; MAX_LINE_LENGTH];
     let mut length = 0usize;
     let mut argument = first_argument;
-    let mut index = 0usize;
-    while index < format.len() {
-        let byte = format[index];
-        if byte == b'\\' && index + 1 < format.len() {
-            index += 1;
-            let escaped = match format[index] {
-                b'n' => b'\n',
-                b'r' => b'\r',
-                b't' => b'\t',
-                b'\\' => b'\\',
-                other => other,
-            };
-            if !append_byte(&mut output, &mut length, escaped) {
-                return None;
-            }
-        } else if byte == b'%' && index + 1 < format.len() {
-            index += 1;
-            if format[index] == b's' {
-                let mut expanded = [0u8; MAX_LINE_LENGTH];
-                let expanded_length =
-                    expand_variables(shell, tokens.word(argument).unwrap_or(b""), &mut expanded);
-                argument += 1;
-                if !append_bytes(&mut output, &mut length, &expanded[..expanded_length]) {
+    loop {
+        let pass_start = argument;
+        let mut index = 0usize;
+        while index < format.len() {
+            let byte = format[index];
+            if byte == b'\\' && index + 1 < format.len() {
+                index += 1;
+                let escaped = match format[index] {
+                    b'n' => b'\n',
+                    b'r' => b'\r',
+                    b't' => b'\t',
+                    b'\\' => b'\\',
+                    other => other,
+                };
+                if !append_byte(&mut output, &mut length, escaped) {
                     return None;
                 }
+            } else if byte == b'%' && index + 1 < format.len() {
                 index += 1;
-                continue;
-            }
-            let mut number = [0u8; 32];
-            let text = match format[index] {
-                b'%' => b"%".as_slice(),
-                b'd' | b'i' | b'u' | b'x' => {
+                if format[index] == b's' {
                     let mut expanded = [0u8; MAX_LINE_LENGTH];
-                    let expanded_length = expand_variables(
-                        shell,
-                        tokens.word(argument).unwrap_or(b""),
-                        &mut expanded,
-                    );
-                    let value = parse_i64(&expanded[..expanded_length]).unwrap_or(0);
+                    let expanded_length = expand_token(shell, tokens, argument, &mut expanded);
                     argument += 1;
-                    let text_length = match format[index] {
-                        b'x' => format_hex(value as u64, &mut number),
-                        b'u' => format_unsigned(value as u64, &mut number),
-                        _ => format_decimal(value, &mut number),
-                    };
-                    &number[..text_length]
+                    if !append_bytes(&mut output, &mut length, &expanded[..expanded_length]) {
+                        return None;
+                    }
+                    index += 1;
+                    continue;
                 }
-                _ => return None,
-            };
-            if !append_bytes(&mut output, &mut length, text) {
+                let mut number = [0u8; 32];
+                let text = match format[index] {
+                    b'%' => b"%".as_slice(),
+                    b'd' | b'i' | b'u' | b'x' => {
+                        let mut expanded = [0u8; MAX_LINE_LENGTH];
+                        let expanded_length = expand_token(shell, tokens, argument, &mut expanded);
+                        let value = match parse_i64(&expanded[..expanded_length]) {
+                            Some(value) => value,
+                            None => {
+                                *valid_number = false;
+                                0
+                            }
+                        };
+                        argument += 1;
+                        let text_length = match format[index] {
+                            b'x' => format_hex(value as u64, &mut number),
+                            b'u' => format_unsigned(value as u64, &mut number),
+                            _ => format_decimal(value, &mut number),
+                        };
+                        &number[..text_length]
+                    }
+                    _ => return None,
+                };
+                if !append_bytes(&mut output, &mut length, text) {
+                    return None;
+                }
+            } else if !append_byte(&mut output, &mut length, byte) {
                 return None;
             }
-        } else if !append_byte(&mut output, &mut length, byte) {
-            return None;
+            index += 1;
         }
-        index += 1;
+        if argument == pass_start || argument >= tokens.count {
+            break;
+        }
     }
     Some((output, length))
+}
+
+fn token_has_unset_reference(shell: &Shell, tokens: &TokenList) -> bool {
+    for index in 0..tokens.count {
+        let Some(word) = tokens.word(index) else {
+            continue;
+        };
+        let mut position = 0usize;
+        while position < word.len() {
+            if word[position] != b'$' || !tokens.expandable[index][position] {
+                position += 1;
+                continue;
+            }
+            position += 1;
+            if position == word.len() {
+                continue;
+            }
+            if word[position] == b'{' {
+                let Some(close) = word[position + 1..]
+                    .iter()
+                    .position(|byte| *byte == b'}')
+                    .map(|offset| position + 1 + offset)
+                else {
+                    continue;
+                };
+                let reference = &word[position + 1..close];
+                if !reference.contains(&b':')
+                    && !reference.contains(&b'-')
+                    && !reference.contains(&b'+')
+                    && !reference.contains(&b'=')
+                    && !reference.contains(&b'?')
+                {
+                    let name = reference
+                        .split(|byte| *byte == b'[')
+                        .next()
+                        .unwrap_or(reference);
+                    if !name.is_empty()
+                        && !matches!(name[0], b'@' | b'*' | b'#' | b'?' | b'!' | b'$' | b'-')
+                        && !name[0].is_ascii_digit()
+                        && shell.variable(name).is_none()
+                        && shell.array(name).is_none()
+                    {
+                        return true;
+                    }
+                }
+                position = close + 1;
+                continue;
+            }
+            let start = position;
+            if word[position].is_ascii_alphanumeric() || word[position] == b'_' {
+                position += 1;
+                while position < word.len()
+                    && (word[position].is_ascii_alphanumeric() || word[position] == b'_')
+                {
+                    position += 1;
+                }
+                if !word[start].is_ascii_digit() && shell.variable(&word[start..position]).is_none()
+                {
+                    return true;
+                }
+            } else {
+                position += 1;
+            }
+        }
+    }
+    false
+}
+
+fn expand_token(
+    shell: &Shell,
+    tokens: &TokenList,
+    index: usize,
+    output: &mut [u8; MAX_LINE_LENGTH],
+) -> usize {
+    let Some(word) = tokens.word(index) else {
+        return 0;
+    };
+    expand_token_range(shell, tokens, index, 0, word.len(), output)
+}
+
+fn expand_token_range(
+    shell: &Shell,
+    tokens: &TokenList,
+    index: usize,
+    range_start: usize,
+    range_end: usize,
+    output: &mut [u8; MAX_LINE_LENGTH],
+) -> usize {
+    let Some(word) = tokens.word(index) else {
+        return 0;
+    };
+    let mut length = 0usize;
+    let mut start = range_start.min(word.len());
+    let end = range_end.min(word.len());
+    while start < end {
+        if !tokens.expandable[index][start] {
+            if !append_byte(output, &mut length, word[start]) {
+                return length;
+            }
+            start += 1;
+            continue;
+        }
+        let mut piece_end = start + 1;
+        while piece_end < end && tokens.expandable[index][piece_end] {
+            piece_end += 1;
+        }
+        let mut piece = [0u8; MAX_LINE_LENGTH];
+        let piece_length = expand_variables(shell, &word[start..piece_end], &mut piece);
+        if length + piece_length > output.len() {
+            return length;
+        }
+        output[length..length + piece_length].copy_from_slice(&piece[..piece_length]);
+        length += piece_length;
+        start = piece_end;
+    }
+    length
 }
 
 fn expand_variables(shell: &Shell, input: &[u8], output: &mut [u8; MAX_LINE_LENGTH]) -> usize {
@@ -2049,47 +5140,211 @@ fn expand_variables(shell: &Shell, input: &[u8], output: &mut [u8; MAX_LINE_LENG
             index += 1;
             continue;
         }
-        let marker = input[index + 1];
         index += 1;
-        if marker == b'?' {
-            let mut number = [0u8; 32];
-            let number_length = format_decimal(shell.last_status, &mut number);
-            if !append_bytes(output, &mut length, &number[..number_length]) {
-                break;
-            }
-            index += 1;
-            continue;
-        }
-        let braced = input[index] == b'{';
-        if braced {
-            index += 1;
-        }
-        let start = index;
-        while index < input.len() && (input[index].is_ascii_alphanumeric() || input[index] == b'_')
-        {
-            index += 1;
-        }
-        let name = &input[start..index];
-        if braced && input.get(index) == Some(&b'}') {
-            index += 1;
-        }
-        let value = if name.is_empty() {
-            if !braced && marker == b'$' {
+        match input[index] {
+            b'?' => {
+                let mut number = [0u8; 32];
+                let number_length = format_decimal(shell.last_status, &mut number);
+                if !append_bytes(output, &mut length, &number[..number_length]) {
+                    break;
+                }
                 index += 1;
-                b"1".as_slice()
-            } else {
-                b"".as_slice()
             }
-        } else {
-            shell
-                .variable(name)
-                .map_or(b"".as_slice(), |variable| variable.value.as_slice())
-        };
-        if !append_bytes(output, &mut length, value) {
-            break;
+            b'$' => {
+                if !append_byte(output, &mut length, b'1') {
+                    break;
+                }
+                index += 1;
+            }
+            b'#' => {
+                let mut number = [0u8; 32];
+                let number_length =
+                    format_decimal(shell.current_frame().positional_count as i64, &mut number);
+                if !append_bytes(output, &mut length, &number[..number_length]) {
+                    break;
+                }
+                index += 1;
+            }
+            b'@' | b'*' => {
+                for position in 1..=shell.current_frame().positional_count {
+                    if position != 1 && !append_byte(output, &mut length, b' ') {
+                        break;
+                    }
+                    if let Some(value) = shell.positional(position) {
+                        if !append_bytes(output, &mut length, value) {
+                            break;
+                        }
+                    }
+                }
+                index += 1;
+            }
+            b'{' => {
+                index += 1;
+                let start = index;
+                while index < input.len() && input[index] != b'}' {
+                    index += 1;
+                }
+                if index >= input.len() {
+                    if !append_byte(output, &mut length, b'$') {
+                        break;
+                    }
+                    index = start - 1;
+                    continue;
+                }
+                let expression = &input[start..index];
+                index += 1;
+                if let Some((array_name, index_text)) = expression
+                    .strip_suffix(b"]")
+                    .and_then(|expression| expression.rsplit_once(|&byte| byte == b'['))
+                {
+                    if let (Some(element), Some(element_index)) =
+                        (shell.array(array_name), parse_usize(index_text))
+                    {
+                        if let Some(value) = element.values.get(element_index) {
+                            if element.present[element_index] {
+                                if !append_bytes(output, &mut length, value.as_slice()) {
+                                    break;
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if let Some(name) = expression.strip_prefix(b"#") {
+                    let value = if name == b"@" || name == b"*" {
+                        shell.current_frame().positional_count
+                    } else if let Some(digits) = name.first().filter(|digit| digit.is_ascii_digit())
+                    {
+                        shell
+                            .positional(usize::from(digits - b'0'))
+                            .map_or(0, |value| value.len())
+                    } else if let Some(array_name) = name.strip_suffix(b"[@]") {
+                        shell.array(array_name).map_or(0, |array| {
+                            array.present[..array.value_count]
+                                .iter()
+                                .filter(|present| **present)
+                                .count()
+                        })
+                    } else {
+                        shell
+                            .variable(name)
+                            .map_or(0, |variable| variable.value.length)
+                    };
+                    let mut number = [0u8; 32];
+                    let number_length = format_decimal(value as i64, &mut number);
+                    if !append_bytes(output, &mut length, &number[..number_length]) {
+                        break;
+                    }
+                    continue;
+                }
+                let (name, fallback, alternate) =
+                    if let Some((name, fallback)) = split_once_bytes(expression, b":-") {
+                        (name, Some(fallback), None)
+                    } else if let Some((name, fallback)) = split_once_bytes(expression, b"-") {
+                        (name, Some(fallback), None)
+                    } else if let Some((name, alternate)) = split_once_bytes(expression, b":+") {
+                        (name, None, Some(alternate))
+                    } else if let Some((name, alternate)) = split_once_bytes(expression, b"+") {
+                        (name, None, Some(alternate))
+                    } else {
+                        (expression, None, None)
+                    };
+                let array_values = name.strip_suffix(b"[@]");
+                let scalar_name = array_values.unwrap_or(name);
+                let empty = if let Some(array_name) = array_values {
+                    shell
+                        .array(array_name)
+                        .is_none_or(|array| array.value_count == 0)
+                } else if let Some(digits) =
+                    scalar_name.first().filter(|digit| digit.is_ascii_digit())
+                {
+                    shell
+                        .positional(usize::from(digits - b'0'))
+                        .is_none_or(|value| value.is_empty())
+                } else {
+                    shell
+                        .variable(scalar_name)
+                        .is_none_or(|variable| variable.value.length == 0)
+                };
+                let value = if empty && fallback.is_some() {
+                    fallback.unwrap_or(b"")
+                } else if !empty && alternate.is_some() {
+                    alternate.unwrap_or(b"")
+                } else if let Some(array_name) = array_values {
+                    if let Some(array) = shell.array(array_name) {
+                        let mut emitted = false;
+                        for (_, item) in array.values[..array.value_count]
+                            .iter()
+                            .enumerate()
+                            .filter(|(index, _)| array.present[*index])
+                        {
+                            if emitted && !append_byte(output, &mut length, b' ') {
+                                break;
+                            }
+                            if !append_bytes(output, &mut length, item.as_slice()) {
+                                break;
+                            }
+                            emitted = true;
+                        }
+                    }
+                    continue;
+                } else if let Some(digits) =
+                    scalar_name.first().filter(|digit| digit.is_ascii_digit())
+                {
+                    shell.positional(usize::from(digits - b'0')).unwrap_or(b"")
+                } else {
+                    shell
+                        .variable(scalar_name)
+                        .map_or(b"".as_slice(), |variable| variable.value.as_slice())
+                };
+                if !append_bytes(output, &mut length, value) {
+                    break;
+                }
+            }
+            byte if byte.is_ascii_digit() => {
+                if let Some(value) = shell.positional(usize::from(byte - b'0')) {
+                    if !append_bytes(output, &mut length, value) {
+                        break;
+                    }
+                }
+                index += 1;
+            }
+            byte if byte.is_ascii_alphabetic() || byte == b'_' => {
+                let start = index;
+                while index < input.len()
+                    && (input[index].is_ascii_alphanumeric() || input[index] == b'_')
+                {
+                    index += 1;
+                }
+                let name = &input[start..index];
+                if let Some(value) = shell.variable(name) {
+                    if !append_bytes(output, &mut length, value.value.as_slice()) {
+                        break;
+                    }
+                }
+            }
+            _ => {
+                if !append_byte(output, &mut length, b'$') {
+                    break;
+                }
+                if !append_byte(output, &mut length, input[index]) {
+                    break;
+                }
+                index += 1;
+            }
         }
     }
     length
+}
+
+fn split_once_bytes<'a>(input: &'a [u8], separator: &[u8]) -> Option<(&'a [u8], &'a [u8])> {
+    if separator.is_empty() {
+        return None;
+    }
+    let index = input
+        .windows(separator.len())
+        .position(|window| window == separator)?;
+    Some((&input[..index], &input[index + separator.len()..]))
 }
 
 fn append_bytes(output: &mut [u8], length: &mut usize, bytes: &[u8]) -> bool {
@@ -2164,6 +5419,170 @@ fn print_path_error(command: &[u8], path: &[u8], message: &[u8]) {
     console::write(b"\r\n");
 }
 
+fn program_source(program: &parse::Program) -> &[u8] {
+    &program.source[..program.source_length]
+}
+
+fn assignment_parts(word: &[u8]) -> Option<(&[u8], &[u8])> {
+    let (name, value) = word.split_once(|&byte| byte == b'=')?;
+    let valid_target = valid_name(name)
+        || name
+            .strip_suffix(b"]")
+            .and_then(|name| name.rsplit_once(|&byte| byte == b'['))
+            .is_some_and(|(name, index)| valid_name(name) && parse_usize(index).is_some());
+    valid_target.then_some((name, value))
+}
+
+fn has_redirection(line: &[u8]) -> bool {
+    let mut quote = 0u8;
+    let mut escaped = false;
+    for &byte in line {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match byte {
+            b'\\' if quote != b'\'' => escaped = true,
+            b'\'' | b'"' if quote == 0 => quote = byte,
+            byte if byte == quote => quote = 0,
+            b'<' | b'>' if quote == 0 => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn expand_globs(
+    shell: &Shell,
+    word: &[u8],
+    output: &mut [[u8; MAX_WORD_LENGTH]; MAX_WORDS],
+) -> usize {
+    if !word.iter().any(|byte| matches!(byte, b'*' | b'?' | b'[')) {
+        if word.len() <= MAX_WORD_LENGTH {
+            output[0][..word.len()].copy_from_slice(word);
+            return 1;
+        }
+        return 0;
+    }
+    let slash = word.iter().rposition(|byte| *byte == b'/');
+    let (directory, prefix, pattern) = if let Some(index) = slash {
+        let directory = if index == 0 {
+            b"/".as_slice()
+        } else {
+            &word[..index]
+        };
+        (directory, &word[..index + 1], &word[index + 1..])
+    } else {
+        (shell.current_directory(), &[][..], word)
+    };
+    let mut path = [0u8; MAX_LINE_LENGTH];
+    let path_length = if directory == shell.current_directory() && slash.is_none() {
+        path[..directory.len()].copy_from_slice(directory);
+        directory.len()
+    } else {
+        let Some((resolved, length)) = resolve_path(shell, directory) else {
+            return copy_glob_fallback(shell, word, output);
+        };
+        path[..length].copy_from_slice(&resolved[..length]);
+        length
+    };
+    let directory = &path[..path_length];
+    let Some((entries, count)) = vfs::directory_entries(directory) else {
+        return copy_glob_fallback(shell, word, output);
+    };
+    let mut matches = 0usize;
+    for entry in &entries[..count] {
+        let name = &entry.name[..entry.name_length];
+        if wildcard_match(pattern, name) && prefix.len() + name.len() <= MAX_WORD_LENGTH {
+            let candidate = &mut output[matches];
+            candidate[..prefix.len()].copy_from_slice(prefix);
+            candidate[prefix.len()..prefix.len() + name.len()].copy_from_slice(name);
+            matches += 1;
+            if matches == MAX_WORDS {
+                break;
+            }
+        }
+    }
+    if matches == 0 && !shell.options.nullglob {
+        return copy_glob_fallback(shell, word, output);
+    }
+    matches
+}
+
+fn copy_glob_fallback(
+    shell: &Shell,
+    word: &[u8],
+    output: &mut [[u8; MAX_WORD_LENGTH]; MAX_WORDS],
+) -> usize {
+    if shell.options.nullglob || word.len() > MAX_WORD_LENGTH {
+        0
+    } else {
+        output[0][..word.len()].copy_from_slice(word);
+        1
+    }
+}
+
+fn wildcard_match(pattern: &[u8], text: &[u8]) -> bool {
+    let mut pattern_index = 0usize;
+    let mut text_index = 0usize;
+    let mut star = None;
+    let mut retry = 0usize;
+    while text_index < text.len() {
+        if pattern_index < pattern.len() && pattern[pattern_index] == b'*' {
+            star = Some(pattern_index);
+            pattern_index += 1;
+            retry = text_index;
+            continue;
+        }
+        let (matched, consumed) = if pattern_index < pattern.len() {
+            match pattern[pattern_index] {
+                b'?' => (true, 1),
+                b'[' => character_class(&pattern[pattern_index + 1..], text[text_index])
+                    .map(|(matched, used)| (matched, used + 1))
+                    .unwrap_or((false, 1)),
+                byte => (byte == text[text_index], 1),
+            }
+        } else {
+            (false, 0)
+        };
+        if matched {
+            pattern_index += consumed;
+            text_index += 1;
+        } else if let Some(star_index) = star {
+            retry += 1;
+            text_index = retry;
+            pattern_index = star_index + 1;
+        } else {
+            return false;
+        }
+    }
+    while pattern_index < pattern.len() && pattern[pattern_index] == b'*' {
+        pattern_index += 1;
+    }
+    pattern_index == pattern.len()
+}
+
+fn character_class(pattern: &[u8], byte: u8) -> Option<(bool, usize)> {
+    let close = pattern.iter().position(|value| *value == b']')?;
+    let (mut pattern, negate) = if pattern.first() == Some(&b'!') {
+        (&pattern[1..close], true)
+    } else {
+        (&pattern[..close], false)
+    };
+    let mut matched = false;
+    while let Some((&first, rest)) = pattern.split_first() {
+        if rest.len() >= 2 && rest[0] == b'-' {
+            matched |= first <= byte && byte <= rest[1];
+            pattern = &rest[2..];
+        } else {
+            matched |= first == byte;
+            pattern = rest;
+        }
+    }
+    Some((matched != negate, close + 1))
+}
+
+#[cfg(test)]
 fn contains_pipeline(line: &[u8]) -> bool {
     let mut quote = 0u8;
     let mut escaped = false;
@@ -2234,6 +5653,13 @@ fn parse_i64(bytes: &[u8]) -> Option<i64> {
         value = value.checked_mul(10)?.checked_add(i64::from(byte - b'0'))?;
     }
     Some(if negative { -value } else { value })
+}
+
+fn history_number(bytes: &[u8]) -> Option<usize> {
+    if let Some(number) = parse_usize(bytes) {
+        return Some(number);
+    }
+    parse_i64(bytes).and_then(|number| usize::try_from(-number).ok())
 }
 
 fn parse_usize(bytes: &[u8]) -> Option<usize> {
@@ -2328,17 +5754,42 @@ fn format_hex(mut value: u64, output: &mut [u8; 32]) -> usize {
 struct TokenList {
     bytes: [[u8; MAX_WORD_LENGTH]; MAX_WORDS],
     lengths: [usize; MAX_WORDS],
+    quoted: [bool; MAX_WORDS],
+    expandable: [[bool; MAX_WORD_LENGTH]; MAX_WORDS],
     count: usize,
     invalid: bool,
 }
 
 impl TokenList {
+    const fn new() -> Self {
+        Self {
+            bytes: [[0; MAX_WORD_LENGTH]; MAX_WORDS],
+            lengths: [0; MAX_WORDS],
+            quoted: [false; MAX_WORDS],
+            expandable: [[true; MAX_WORD_LENGTH]; MAX_WORDS],
+            count: 0,
+            invalid: false,
+        }
+    }
+
     fn word(&self, index: usize) -> Option<&[u8]> {
         if index < self.count {
             Some(&self.bytes[index][..self.lengths[index]])
         } else {
             None
         }
+    }
+
+    fn push_word(&mut self, word: &[u8], quoted: bool) -> bool {
+        if self.count == MAX_WORDS || word.len() > MAX_WORD_LENGTH {
+            return false;
+        }
+        self.bytes[self.count][..word.len()].copy_from_slice(word);
+        self.lengths[self.count] = word.len();
+        self.quoted[self.count] = quoted;
+        self.expandable[self.count][..word.len()].fill(true);
+        self.count += 1;
+        true
     }
 
     fn words(&self, start: usize, end: usize) -> impl Iterator<Item = &[u8]> + '_ {
@@ -2348,28 +5799,31 @@ impl TokenList {
 }
 
 fn tokenize(line: &[u8]) -> TokenList {
-    let mut tokens = TokenList {
-        bytes: [[0; MAX_WORD_LENGTH]; MAX_WORDS],
-        lengths: [0; MAX_WORDS],
-        count: 0,
-        invalid: false,
-    };
+    let mut tokens = TokenList::new();
     let mut quote = 0u8;
     let mut escaped = false;
     let mut started = false;
     for &byte in line {
         if escaped {
-            if !push_token_byte(&mut tokens, byte) {
-                break;
+            tokens.quoted[tokens.count] = true;
+            if byte != b'\n' {
+                mark_token_expandable(&mut tokens, false);
+                if !push_token_byte(&mut tokens, byte) {
+                    break;
+                }
+                started = true;
             }
-            started = true;
             escaped = false;
             continue;
         }
         match byte {
-            b'\\' if quote != b'\'' => escaped = true,
+            b'\\' if quote != b'\'' => {
+                escaped = true;
+                tokens.quoted[tokens.count] = true;
+            }
             b'\'' | b'"' if quote == 0 => {
                 quote = byte;
+                tokens.quoted[tokens.count] = true;
                 started = true;
             }
             byte if byte == quote => {
@@ -2383,6 +5837,7 @@ fn tokenize(line: &[u8]) -> TokenList {
                 }
             }
             _ => {
+                mark_token_expandable(&mut tokens, quote != b'\'');
                 if !push_token_byte(&mut tokens, byte) {
                     break;
                 }
@@ -2395,6 +5850,12 @@ fn tokenize(line: &[u8]) -> TokenList {
     }
     tokens.invalid |= quote != 0 || escaped;
     tokens
+}
+
+fn mark_token_expandable(tokens: &mut TokenList, expandable: bool) {
+    if tokens.count < MAX_WORDS && tokens.lengths[tokens.count] < MAX_WORD_LENGTH {
+        tokens.expandable[tokens.count][tokens.lengths[tokens.count]] = expandable;
+    }
 }
 
 fn push_token_byte(tokens: &mut TokenList, byte: u8) -> bool {
@@ -2412,110 +5873,120 @@ fn push_token_byte(tokens: &mut TokenList, byte: u8) -> bool {
     true
 }
 
+const BUILTIN_NAMES: &[&[u8]] = &[
+    b"help",
+    b":",
+    b"true",
+    b"false",
+    b"echo",
+    b"printf",
+    b"pwd",
+    b"cd",
+    b"pushd",
+    b"popd",
+    b"dirs",
+    b"ls",
+    b"cat",
+    b"head",
+    b"tail",
+    b"wc",
+    b"grep",
+    b"test",
+    b"[",
+    b"[[",
+    b"]]",
+    b"uname",
+    b"date",
+    b"whoami",
+    b"free",
+    b"clear",
+    b"export",
+    b"readonly",
+    b"declare",
+    b"typeset",
+    b"unset",
+    b"set",
+    b"env",
+    b"printenv",
+    b"alias",
+    b"unalias",
+    b"history",
+    b"fc",
+    b"enable",
+    b"builtin",
+    b"type",
+    b"command",
+    b"eval",
+    b".",
+    b"source",
+    b"read",
+    b"let",
+    b"umask",
+    b"ulimit",
+    b"times",
+    b"time",
+    b"hash",
+    b"install",
+    b"run-init",
+    b"jobs",
+    b"fg",
+    b"bg",
+    b"wait",
+    b"disown",
+    b"suspend",
+    b"coproc",
+    b"kill",
+    b"exit",
+    b"logout",
+    b"exec",
+    b"if",
+    b"then",
+    b"else",
+    b"elif",
+    b"fi",
+    b"for",
+    b"while",
+    b"until",
+    b"do",
+    b"done",
+    b"case",
+    b"esac",
+    b"select",
+    b"function",
+    b"{",
+    b"}",
+    b"break",
+    b"continue",
+    b"return",
+    b"shift",
+    b"getopts",
+    b"mapfile",
+    b"readarray",
+    b"local",
+    b"caller",
+    b"trap",
+    b"shopt",
+    b"complete",
+    b"compgen",
+    b"compopt",
+    b"bind",
+    b"mkdir",
+    b"rmdir",
+    b"rm",
+    b"touch",
+    b"cp",
+    b"mv",
+    b"ln",
+    b"chmod",
+    b"chown",
+    b"dd",
+    b"tee",
+];
+
+const HELP_EXTRA_NAMES: &[&[u8]] = &[b"!", b"((", b"{", b"variables"];
+
 fn is_builtin(name: &[u8]) -> bool {
-    matches!(
-        name,
-        b"help"
-            | b":"
-            | b"true"
-            | b"false"
-            | b"echo"
-            | b"printf"
-            | b"pwd"
-            | b"cd"
-            | b"pushd"
-            | b"popd"
-            | b"dirs"
-            | b"ls"
-            | b"cat"
-            | b"head"
-            | b"tail"
-            | b"wc"
-            | b"grep"
-            | b"test"
-            | b"["
-            | b"uname"
-            | b"date"
-            | b"whoami"
-            | b"free"
-            | b"clear"
-            | b"export"
-            | b"readonly"
-            | b"declare"
-            | b"typeset"
-            | b"unset"
-            | b"set"
-            | b"env"
-            | b"printenv"
-            | b"alias"
-            | b"unalias"
-            | b"history"
-            | b"type"
-            | b"command"
-            | b"eval"
-            | b"."
-            | b"source"
-            | b"read"
-            | b"let"
-            | b"umask"
-            | b"ulimit"
-            | b"times"
-            | b"time"
-            | b"hash"
-            | b"install"
-            | b"run-init"
-            | b"jobs"
-            | b"fg"
-            | b"bg"
-            | b"wait"
-            | b"disown"
-            | b"suspend"
-            | b"kill"
-            | b"exit"
-            | b"logout"
-            | b"exec"
-            | b"if"
-            | b"then"
-            | b"else"
-            | b"elif"
-            | b"fi"
-            | b"for"
-            | b"while"
-            | b"until"
-            | b"do"
-            | b"done"
-            | b"case"
-            | b"esac"
-            | b"select"
-            | b"function"
-            | b"{"
-            | b"}"
-            | b"break"
-            | b"continue"
-            | b"return"
-            | b"shift"
-            | b"getopts"
-            | b"mapfile"
-            | b"readarray"
-            | b"local"
-            | b"caller"
-            | b"trap"
-            | b"shopt"
-            | b"complete"
-            | b"compgen"
-            | b"bind"
-            | b"mkdir"
-            | b"rmdir"
-            | b"rm"
-            | b"touch"
-            | b"cp"
-            | b"mv"
-            | b"ln"
-            | b"chmod"
-            | b"chown"
-            | b"dd"
-            | b"tee"
-    )
+    BUILTIN_NAMES.contains(&name)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2532,12 +6003,24 @@ enum InputAction {
 #[cfg(test)]
 mod tests {
     use super::{
-        contains_ascii_case, contains_pipeline, format_decimal, format_unsigned, is_builtin,
-        memory_unit, parse_i64, redraw_line, resolve_path, split_command, test_expression,
-        tokenize, uname_value, InputAction, SerialInput, Shell, MAX_HISTORY, MAX_LINE_LENGTH,
-        MAX_WORD_LENGTH,
+        contains_ascii_case, contains_pipeline, format_decimal, format_unsigned, help_topic,
+        is_builtin, memory_unit, parse_i64, redraw_line, resolve_path, split_command,
+        test_expression, tokenize, uname_value, InputAction, SerialInput, Shell, BUILTIN_NAMES,
+        HELP_EXTRA_NAMES, MAX_HISTORY, MAX_LINE_LENGTH, MAX_WORD_LENGTH,
     };
     use crate::{console, keyboard::KeyEvent};
+
+    #[test]
+    fn shell_stack_usage_fits_the_kernel_stack() {
+        let required = core::mem::size_of::<Shell>() * 4
+            + core::mem::size_of::<super::parse::Program>() * 8
+            + 16 * 1024;
+        assert!(
+            required <= crate::memory::KERNEL_STACK_SIZE,
+            "shell stack requires {required} bytes, kernel stack has {}",
+            crate::memory::KERNEL_STACK_SIZE
+        );
+    }
 
     #[test]
     fn carriage_return_executes_and_following_line_feed_is_ignored() {
@@ -2692,6 +6175,8 @@ mod tests {
         assert_eq!(tokens.word(3), Some(b"tail".as_slice()));
         assert!(tokenize(b"echo 'unterminated").invalid);
         assert!(tokenize(b"echo trailing\\").invalid);
+        assert!(tokenize(b"echo \"hello world\"").quoted[1]);
+        assert!(!tokenize(b"echo hello").quoted[1]);
         let long_word = vec![b'a'; MAX_WORD_LENGTH + 1];
         assert!(tokenize(&long_word).invalid);
         let mut many_words = Vec::new();
@@ -2716,6 +6201,54 @@ mod tests {
         assert_eq!(shell.alias(b"ll").unwrap().value.as_slice(), b"ls /etc");
         assert!(shell.unset_variable(b"COLOR"));
         assert!(shell.variable(b"COLOR").is_none());
+    }
+
+    #[test]
+    fn read_field_assignment_supports_names_arrays_and_reply() {
+        let mut shell = Shell::new();
+        let names = [b"first".as_slice(), b"rest"];
+        assert!(shell.store_read_fields(b"alpha beta gamma", &names, None));
+        assert_eq!(shell.variable(b"first").unwrap().value.as_slice(), b"alpha");
+        assert_eq!(
+            shell.variable(b"rest").unwrap().value.as_slice(),
+            b"beta gamma"
+        );
+        assert!(shell.store_read_fields(b"one two three", &[], Some(b"items")));
+        let array = shell.array(b"items").unwrap();
+        assert_eq!(array.value_count, 3);
+        assert_eq!(array.values[0].as_slice(), b"one");
+        assert_eq!(array.values[2].as_slice(), b"three");
+        assert!(shell.store_read_fields(b"whole line", &[], None));
+        assert_eq!(
+            shell.variable(b"REPLY").unwrap().value.as_slice(),
+            b"whole line"
+        );
+    }
+
+    #[test]
+    fn read_and_select_consume_scripted_input() {
+        console::take_output();
+        console::clear_input();
+        let mut shell = Shell::new();
+        console::push_input(b"alpha beta gamma\r");
+        assert!(shell.execute_line(b"read first rest"));
+        assert_eq!(console::take_output(), b"alpha beta gamma\r\n");
+        assert_eq!(shell.variable(b"first").unwrap().value.as_slice(), b"alpha");
+        assert_eq!(
+            shell.variable(b"rest").unwrap().value.as_slice(),
+            b"beta gamma"
+        );
+        console::push_input(b"one two three\r");
+        assert!(shell.execute_line(b"read -a items"));
+        assert_eq!(shell.array(b"items").unwrap().value_count, 3);
+        console::take_output();
+        console::push_input(b"2\r");
+        assert!(shell
+            .execute_line(b"select choice in alpha beta; do echo \"$choice:$REPLY\"; break; done"));
+        assert_eq!(
+            console::take_output(),
+            b"1) alpha\r\n2) beta\r\n#? 2\r\nbeta:2\r\n"
+        );
     }
 
     #[test]
@@ -2789,7 +6322,7 @@ mod tests {
         assert_eq!(shell.last_status, 2);
         assert_eq!(
             console::take_output(),
-            b"shell: invalid quoting or input is too long\r\n"
+            b"shell: syntax error or incomplete input\r\n"
         );
         assert!(shell.execute_line(b"command -v echo"));
         assert_eq!(console::take_output(), b"echo\r\n");
@@ -2917,6 +6450,126 @@ mod tests {
     }
 
     #[test]
+    fn conditionals_loops_and_case_execute_from_the_ast() {
+        console::take_output();
+        let mut shell = Shell::new();
+        assert!(shell.execute_line(b"if true; then echo yes; else echo no; fi"));
+        assert_eq!(console::take_output(), b"yes\r\n");
+        assert!(shell.execute_line(b"if false; then echo bad; elif true; then echo elif; fi"));
+        assert_eq!(console::take_output(), b"elif\r\n");
+        assert!(shell.execute_line(b"for item in one two; do echo $item; done"));
+        assert_eq!(console::take_output(), b"one\r\ntwo\r\n");
+        assert!(shell.execute_line(b"n=0; while [ $n -lt 3 ]; do echo $n; let n++; done"));
+        assert_eq!(console::take_output(), b"0\r\n1\r\n2\r\n");
+        assert!(shell.execute_line(
+            b"case two in one) echo bad ;; two|three) echo hit ;; *) echo miss ;; esac"
+        ));
+        assert_eq!(console::take_output(), b"hit\r\n");
+        assert!(shell.execute_line(b"false && echo bad; true || echo bad; ! false"));
+        assert!(console::take_output().is_empty());
+        assert_eq!(shell.last_status, 0);
+    }
+
+    #[test]
+    fn functions_use_positionals_local_scopes_and_return_status() {
+        console::take_output();
+        let mut shell = Shell::new();
+        assert!(shell.execute_line(b"greet() { local value=inner; echo \"$1:$value\"; return 7; }"));
+        assert!(shell.execute_line(b"value=outer; greet argument"));
+        assert_eq!(console::take_output(), b"argument:inner\r\n");
+        assert_eq!(shell.last_status, 7);
+        assert_eq!(shell.variable(b"value").unwrap().value.as_slice(), b"outer");
+        assert!(shell.variable(b"value").unwrap().scope <= 1);
+        assert!(shell.execute_line(b"type greet"));
+        assert_eq!(console::take_output(), b"greet is a function\r\n");
+        assert!(shell.execute_line(b"copyarg() { local x=$1; echo \"$x\"; }; copyarg 42"));
+        assert_eq!(console::take_output(), b"42\r\n");
+    }
+
+    #[test]
+    fn arithmetic_assignments_arrays_and_expansion_work() {
+        console::take_output();
+        let mut shell = Shell::new();
+        assert!(shell.execute_line(b"let a=2+3*4"));
+        assert_eq!(shell.variable(b"a").unwrap().value.as_slice(), b"14");
+        assert!(shell.execute_line(b"((a += 2))"));
+        assert_eq!(shell.variable(b"a").unwrap().value.as_slice(), b"16");
+        assert!(shell.execute_line(b"declare -a items; items[0]=alpha; items[1]=beta"));
+        assert!(shell.execute_line(b"echo ${#items[@]} ${items[1]} ${missing:-fallback}"));
+        assert_eq!(console::take_output(), b"2 beta fallback\r\n");
+        assert!(shell.execute_line(b"for ((i=0; i<3; i++)); do echo $i; done"));
+        assert_eq!(console::take_output(), b"0\r\n1\r\n2\r\n");
+        assert!(shell.execute_line(b"for ((i=0; 2; i++)); do echo $i; ((i==1)) && break; done"));
+        assert_eq!(console::take_output(), b"0\r\n1\r\n");
+        assert!(shell.execute_line(b"for ((i=0;;i++)); do echo $i; ((i==1)) && break; done"));
+        assert_eq!(console::take_output(), b"0\r\n1\r\n");
+    }
+
+    #[test]
+    fn quoted_globs_and_positional_lists_preserve_word_boundaries() {
+        console::take_output();
+        let mut shell = Shell::new();
+        assert!(shell.execute_line(b"cd /etc"));
+        assert!(shell.execute_line(b"for item in \"os-*\"; do echo \"[$item]\"; done"));
+        assert_eq!(console::take_output(), b"[os-*]\r\n");
+        assert!(shell.execute_line(b"for item in os-*; do echo \"[$item]\"; done"));
+        assert_eq!(console::take_output(), b"[os-release]\r\n");
+        assert!(shell.execute_line(
+            b"walk() { for item in \"$@\"; do echo \"[$item]\"; done; }; walk \"a b\" c"
+        ));
+        assert_eq!(console::take_output(), b"[a b]\r\n[c]\r\n");
+        assert!(shell.execute_line(
+            b"join() { for item in \"$*\"; do echo \"[$item]\"; done; }; join \"a b\" c"
+        ));
+        assert_eq!(console::take_output(), b"[a b c]\r\n");
+    }
+
+    #[test]
+    fn incomplete_input_waits_for_continuation_lines() {
+        console::take_output();
+        let mut shell = Shell::new();
+        for &byte in b"if true; then" {
+            shell.input(byte);
+        }
+        shell.input(b'\r');
+        assert!(shell.execute_current());
+        assert_eq!(shell.pending_length, 14);
+        for &byte in b"echo continued" {
+            shell.input(byte);
+        }
+        shell.input(b'\r');
+        assert!(shell.execute_current());
+        assert_eq!(shell.pending_length, 30);
+        for &byte in b"fi" {
+            shell.input(byte);
+        }
+        shell.input(b'\r');
+        assert!(shell.execute_current());
+        assert_eq!(shell.pending_length, 0);
+        assert_eq!(console::take_output(), b"continued\r\n");
+    }
+
+    #[test]
+    fn unsupported_process_syntax_has_explicit_diagnostics() {
+        console::take_output();
+        let mut shell = Shell::new();
+        assert!(shell.execute_line(b"echo hi | cat"));
+        assert_eq!(shell.last_status, 2);
+        assert_eq!(
+            console::take_output(),
+            b"shell: pipelines are not supported by the single-process kernel\r\n"
+        );
+        assert!(shell.execute_line(b"echo hi > file"));
+        assert_eq!(shell.last_status, 1);
+        assert_eq!(
+            console::take_output(),
+            b"shell: redirection is unavailable on the read-only filesystem\r\n"
+        );
+        assert!(shell.execute_line(b"sleep 1 &"));
+        assert_eq!(shell.last_status, 2);
+    }
+
+    #[test]
     fn live_installation_and_kernel_transition_are_builtins() {
         console::take_output();
         let mut shell = Shell::new();
@@ -2935,5 +6588,207 @@ mod tests {
         assert!(shell.start_kernel);
         assert!(is_builtin(b"install"));
         assert!(is_builtin(b"run-init"));
+    }
+
+    #[test]
+    fn quote_and_escape_provenance_controls_expansion() {
+        console::take_output();
+        let mut shell = Shell::new();
+        assert!(shell.execute_line(
+            b"name=world; echo '$name' \\$name \"$name\"; literal='$name'; echo \"$literal\""
+        ));
+        assert_eq!(console::take_output(), b"$name $name world\r\n$name\r\n");
+        assert!(shell.execute_line(b"printf '%s\\n' '$name' \"$name\""));
+        assert_eq!(console::take_output(), b"$name\nworld\n");
+        assert!(shell.execute_line(b"name=world; test '$name' = '$name'"));
+        assert_eq!(shell.last_status, 0);
+        assert!(shell.execute_line(b"test \\$name = '$name'"));
+        assert_eq!(shell.last_status, 0);
+    }
+
+    #[test]
+    fn unquoted_expansion_splits_fields_and_globs_with_prefixes() {
+        console::take_output();
+        let mut shell = Shell::new();
+        assert!(shell.execute_line(
+            b"words='a  b\tc'; for item in $words; do printf '[%s]' \"$item\"; done"
+        ));
+        assert_eq!(console::take_output(), b"[a][b][c]");
+        assert!(shell.execute_line(b"for path in /etc/*; do printf '[%s]' \"$path\"; done"));
+        let output = console::take_output();
+        assert!(output.starts_with(b"[/etc/os-release]"));
+        assert!(!output.starts_with(b"[os-release]"));
+    }
+
+    #[test]
+    fn no_in_loops_and_sparse_arrays_follow_word_boundaries() {
+        console::take_output();
+        let mut shell = Shell::new();
+        assert!(
+            shell.execute_line(b"set -- 'a b' '' c; for item; do printf '[%s]' \"$item\"; done")
+        );
+        assert_eq!(console::take_output(), b"[a b][][c]");
+        assert!(shell.execute_line(
+            b"items[0]=zero; items[2]=two; unset items[0]; echo ${#items[@]}:${items[2]}"
+        ));
+        assert_eq!(console::take_output(), b"1:two\r\n");
+        assert!(shell.execute_line(b"for item in; do echo bad; done; echo $?"));
+        assert_eq!(console::take_output(), b"0\r\n");
+    }
+
+    #[test]
+    fn loop_completion_status_and_nested_break_counts_are_preserved() {
+        console::take_output();
+        let mut shell = Shell::new();
+        assert!(shell.execute_line(b"while false; do :; done; echo $?"));
+        assert_eq!(console::take_output(), b"0\r\n");
+        assert!(shell.execute_line(b"while true; do false; break; done; echo $?"));
+        assert_eq!(console::take_output(), b"0\r\n");
+        assert!(shell.execute_line(b"for ((i=0; 0; i++)); do :; done; echo $?"));
+        assert_eq!(console::take_output(), b"0\r\n");
+        assert!(shell.execute_line(
+            b"for outer in 1 2; do for inner in a b; do break 2; done; echo bad; done; echo ok"
+        ));
+        assert_eq!(console::take_output(), b"ok\r\n");
+    }
+
+    #[test]
+    fn getopts_tracks_clusters_arguments_and_silent_errors() {
+        console::take_output();
+        let mut shell = Shell::new();
+        assert!(shell.execute_line(b"getopts :a:b: opt -a one -b two -- tail"));
+        assert_eq!(shell.variable(b"opt").unwrap().value.as_slice(), b"a");
+        assert_eq!(shell.variable(b"OPTARG").unwrap().value.as_slice(), b"one");
+        assert!(shell.execute_line(b"getopts :a:b: opt -a one -b two -- tail"));
+        assert_eq!(shell.variable(b"opt").unwrap().value.as_slice(), b"b");
+        assert_eq!(shell.variable(b"OPTARG").unwrap().value.as_slice(), b"two");
+        assert!(shell.execute_line(b"getopts :a:b: opt -a one -b two -- tail"));
+        assert_eq!(shell.last_status, 1);
+        assert!(shell.execute_line(b"OPTIND=1; getopts :ab opt -x"));
+        assert_eq!(shell.variable(b"opt").unwrap().value.as_slice(), b"?");
+        assert_eq!(shell.variable(b"OPTARG").unwrap().value.as_slice(), b"x");
+    }
+
+    #[test]
+    fn shell_options_have_observable_behavior() {
+        console::take_output();
+        let mut shell = Shell::new();
+        assert!(shell.execute_line(b"set -- keep; set -e; set -o errexit"));
+        assert_eq!(shell.positional(1), Some(b"keep".as_slice()));
+        assert!(!shell.execute_line(b"false; echo bad"));
+        assert_eq!(shell.last_status, 1);
+        assert!(console::take_output().ends_with(b"errexit\r\n"));
+
+        let mut shell = Shell::new();
+        assert!(shell.execute_line(b"set -e; if false; then :; fi; echo ok"));
+        assert_eq!(console::take_output(), b"ok\r\n");
+        assert!(shell.execute_line(b"set +e; set -u; echo $definitely_missing"));
+        assert_eq!(shell.last_status, 2);
+        assert_eq!(console::take_output(), b"shell: unset variable\r\n");
+        assert!(shell.execute_line(b"set +u; set -a; exported_assignment=yes"));
+        assert!(shell.variable(b"exported_assignment").unwrap().exported);
+    }
+
+    #[test]
+    fn every_builtin_and_grammar_topic_has_help() {
+        for name in BUILTIN_NAMES.iter().chain(HELP_EXTRA_NAMES.iter()) {
+            assert!(help_topic(name).is_some(), "missing help for {:?}", name);
+        }
+    }
+
+    #[test]
+    fn conditional_commands_arithmetic_substitution_and_help_topics_work() {
+        console::take_output();
+        let mut shell = Shell::new();
+        assert!(shell.execute_line(b"[[ 1 -eq 1 && 2 -eq 2 ]]"));
+        assert_eq!(shell.last_status, 0);
+        assert!(shell.execute_line(b"[[ 1 -eq 2 || 2 -eq 2 ]]"));
+        assert_eq!(shell.last_status, 0);
+        assert!(shell.execute_line(b"x=3; echo $((x + 4)) \"$((x * 2))\" '$((x + 9))'"));
+        assert_eq!(console::take_output(), b"7 6 $((x + 9))\r\n");
+        assert!(shell.execute_line(b"echo arith:$((x*7)) suffix:$((x))tail"));
+        assert_eq!(console::take_output(), b"arith:21 suffix:3tail\r\n");
+        assert!(shell.execute_line(b"echo ab\\\ncd"));
+        assert_eq!(console::take_output(), b"abcd\r\n");
+        assert!(shell.execute_line(b"help for"));
+        assert!(console::take_output().starts_with(b"for NAME"));
+        assert!(shell.execute_line(b"help -d 'ec*'"));
+        assert!(console::take_output().starts_with(b"echo\techo "));
+        assert!(shell.execute_line(b"help -m variables"));
+        assert!(
+            console::take_output().starts_with(b"LibraryOS help: variables\r\nShell variables:")
+        );
+        assert!(shell.execute_line(b"help -s jobs"));
+        assert!(console::take_output().starts_with(b"No jobs are available"));
+        assert!(shell.execute_line(b"help does-not-exist"));
+        assert_eq!(shell.last_status, 1);
+        console::take_output();
+        assert!(shell.execute_line(b"time -p echo timed"));
+        assert_eq!(
+            console::take_output(),
+            b"timed\r\nshell: time measurement is not available\r\n"
+        );
+    }
+
+    #[test]
+    fn source_files_receive_positionals_and_propagate_return_and_exit() {
+        console::take_output();
+        let mut shell = Shell::new();
+        assert!(shell.execute_line(b"source /tmp/libraryos-source-return.sh 'two words'"));
+        assert_eq!(console::take_output(), b"two words\r\n");
+        assert_eq!(shell.last_status, 7);
+        assert_eq!(shell.positional(1), None);
+        assert!(shell.execute_line(b"return 3"));
+        assert_eq!(shell.last_status, 1);
+        assert!(!shell.execute_line(b"source /tmp/libraryos-source-exit.sh"));
+        assert_eq!(shell.last_status, 4);
+    }
+
+    #[test]
+    fn aliases_and_arithmetic_recursion_are_bounded() {
+        console::take_output();
+        let mut shell = Shell::new();
+        assert!(shell.execute_line(b"alias loop=loop"));
+        assert!(shell.execute_line(b"loop"));
+        assert_eq!(shell.last_status, 2);
+        assert_eq!(
+            console::take_output(),
+            b"shell: alias expansion is too deep\r\n"
+        );
+        let unary = [b'!'; 128];
+        assert!(super::arithmetic::evaluate(&unary, &mut shell).is_none());
+    }
+
+    #[test]
+    fn nested_execution_cannot_bypass_the_step_budget() {
+        console::take_output();
+        let mut shell = Shell::new();
+        assert!(shell.execute_line(b"spin() { while true; do :; done; }"));
+        assert!(!shell.execute_line(b"spin"));
+        assert_eq!(shell.last_status, 124);
+        assert_eq!(
+            console::take_output(),
+            b"shell: execution limit exceeded\r\n"
+        );
+    }
+
+    #[test]
+    fn option_queries_and_invalid_operands_return_status_two() {
+        console::take_output();
+        let mut shell = Shell::new();
+        assert!(shell.execute_line(b"shopt -q nullglob"));
+        assert_eq!(shell.last_status, 1);
+        assert!(shell.execute_line(b"shopt -s nullglob; shopt -q nullglob"));
+        assert_eq!(shell.last_status, 0);
+        assert!(shell.execute_line(b"enable -a"));
+        assert!(console::take_output().is_empty());
+        assert!(shell.execute_line(b"fc -s =bad"));
+        assert_eq!(shell.last_status, 2);
+        assert!(shell.execute_line(b"exit nope"));
+        assert_eq!(shell.last_status, 2);
+        assert!(shell.execute_line(b"set -- one; shift nope"));
+        assert_eq!(shell.last_status, 2);
+        assert!(shell.execute_line(b"printf '%d' nope"));
+        assert_eq!(shell.last_status, 2);
     }
 }

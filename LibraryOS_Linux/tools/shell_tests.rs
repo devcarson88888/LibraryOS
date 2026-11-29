@@ -2,9 +2,11 @@
 
 mod console {
     use std::cell::RefCell;
+    use std::collections::VecDeque;
 
     thread_local! {
         static OUTPUT: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+        static INPUT: RefCell<VecDeque<u8>> = const { RefCell::new(VecDeque::new()) };
     }
 
     pub fn write(bytes: &[u8]) {
@@ -23,12 +25,22 @@ mod console {
         OUTPUT.with(|output| std::mem::take(&mut *output.borrow_mut()))
     }
 
+    pub fn push_input(bytes: &[u8]) {
+        INPUT.with(|input| input.borrow_mut().extend(bytes));
+    }
+
+    pub fn clear_input() {
+        INPUT.with(|input| input.borrow_mut().clear());
+    }
+
     pub fn serial_read_byte() -> Option<u8> {
-        None
+        INPUT.with(|input| input.borrow_mut().pop_front())
     }
 }
 
 mod memory {
+    pub const KERNEL_STACK_SIZE: usize = 128 * 4096;
+
     pub fn total_bytes() -> usize {
         256 * 1024 * 1024
     }
@@ -118,6 +130,8 @@ mod vfs {
     pub fn lookup(path: &[u8]) -> Option<&'static [u8]> {
         match path {
             b"/etc/os-release" => Some(b"NAME=LibraryOS\n"),
+            b"/tmp/libraryos-source-return.sh" => Some(b"echo \"$1\"; return 7"),
+            b"/tmp/libraryos-source-exit.sh" => Some(b"exit 4"),
             b"/init" => Some(&[0x7f, b'E', b'L', b'F']),
             _ => None,
         }

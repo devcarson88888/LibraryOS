@@ -10,7 +10,7 @@ const BITMAP_WORDS: usize = FRAME_COUNT / 64;
 
 pub const HEAP_PAGES: usize = 256;
 pub const HEAP_SIZE: usize = HEAP_PAGES * PAGE_SIZE;
-pub const KERNEL_STACK_PAGES: usize = 16;
+pub const KERNEL_STACK_PAGES: usize = 128;
 pub const KERNEL_STACK_SIZE: usize = KERNEL_STACK_PAGES * PAGE_SIZE;
 
 pub const PRESENT: u64 = 1;

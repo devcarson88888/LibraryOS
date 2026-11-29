@@ -81,7 +81,9 @@ LibraryOS/
     │   ├── syscall.rs        # Linux x86_64 syscall 表與程序狀態
     │   ├── vfs.rs            # ESP 預載、唯讀 VFS、目錄列舉
     │   ├── installer.rs      # live UEFI Block I/O 磁碟區／磁碟安裝器
-    │   ├── shell.rs          # live / 核心互動 shell 與命令列解析
+    │   ├── shell.rs          # live / 核心互動 shell、AST 執行與內建命令
+    │   ├── shell/parse.rs    # Bash 風格 tokenizer、多行 parser 與 AST
+    │   ├── shell/arithmetic.rs # 無配置的整數算術求值器
     │   ├── keyboard.rs       # i8042 / PS/2 scancode set 1 解碼
     │   ├── console.rs        # UEFI console、GOP 文字輸出、COM1
     │   ├── font.rs           # 抗鋸齒 ASCII font atlas
@@ -92,7 +94,7 @@ LibraryOS/
     │   └── linker.ld
     ├── tools/mkimage.rs      # 無外部依賴的 FAT32 / FAT16 + ISO9660 打包器
     ├── tools/install.rs      # 主機端安裝映像與實體磁碟寫入工具
-    ├── tools/shell_tests.rs  # shell 命令列解析 host 測試入口
+    ├── tools/shell_tests.rs  # shell、parser、算術與編輯 host 測試入口
     ├── tools/installer_tests.rs # UEFI 磁碟安裝器 host 測試入口
     ├── tools/keyboard_tests.rs # PS/2 scancode 解碼 host 測試入口
     └── assets/boot/          # 建置後產生，已由 .gitignore 排除
@@ -291,7 +293,7 @@ bash -n build.sh
 bash -n install.sh
 ```
 
-packager 測試檢查 FAT32 BPB、FSInfo、備份 sectors、32-bit FAT 鏈結、8.3 名稱、ISO9660 描述項、路徑表、目錄、El Torito catalog 與完整 ESP 內容，並單獨驗證 ISO 的 FAT16 live stub；shell 測試檢查輸入、quoted token、目錄 / 變數 / alias 狀態、文字命令、printf 與錯誤狀態；UEFI installer 測試檢查 FAT 名稱、動態 FAT 配置、MBR primary partition 邊界、空白 FAT32 磁碟區、volume 確認、cluster 配置、FAT / directory 鏈結、數字輸入與 VFS 安裝計畫；keyboard 測試檢查 scancode 解碼；主機端 installer 測試檢查映像複製、實體磁碟路徑與確認比對。
+packager 測試檢查 FAT32 BPB、FSInfo、備份 sectors、32-bit FAT 鏈結、8.3 名稱、ISO9660 描述項、路徑表、目錄、El Torito catalog 與完整 ESP 內容，並單獨驗證 ISO 的 FAT16 live stub；shell 測試檢查輸入與游標編輯、quoted token、目錄／變數／alias 狀態、函數與區域變數、位置參數、控制流、算術、陣列、glob、參數擴張、多行續輸、錯誤狀態與單程序限制診斷；UEFI installer 測試檢查 FAT 名稱、動態 FAT 配置、MBR primary partition 邊界、空白 FAT32 磁碟區、volume 確認、cluster 配置、FAT／directory 鏈結、數字輸入與 VFS 安裝計畫；keyboard 測試檢查 scancode 解碼；主機端 installer 測試檢查映像複製、實體磁碟路徑與確認比對。
 
 ## 專案內可攜 QEMU 與 OVMF
 
@@ -334,16 +336,20 @@ bash build.sh test
 
 shell 是有狀態的內核元件，不是使用者程序。它維護自己的工作目錄、目錄堆疊、變數、alias、history、最後狀態與 umask；這些 shell 變數不會傳入先前執行的 Linux init。
 
-目前實作的命令：
+目前實作的命令與語法：
 
-- 基礎：`help`、`:`、`true`、`false`、`echo`、`printf`、`clear`、`exit`、`logout`。
+- 基礎：`help [-dms] [pattern ...]`、`:`、`true`、`false`、`echo`、`printf`、`clear`、`exit`、`logout`；`help variables` 說明內建 shell 變數。
 - 目錄：`pwd`、`cd`、`pushd`、`popd`、`dirs`；支援相對路徑、絕對路徑、`cd -` 與 `OLDPWD` / `PWD`。
 - 唯讀 VFS 文字工具：`ls`、`cat`、`head`、`tail`、`wc`、`grep`。`grep` 是固定字串比對，支援 `-i`、`-n`、`-v`，沒有 regex。
-- 測試：`test` 與 `[ ... ]`，支援字串、整數比較、`-z`、`-n`、`-e`、`-f`、`-d`、`-s` 與 `!`。
+- 測試：`test`、`[ ... ]` 與 `[[ ... ]]`，支援字串、整數比較、`-z`、`-n`、`-e`、`-f`、`-d`、`-s`、`!`；`[[ ... ]]` 另支援 `&&` 與 `||`。
 - 系統資訊：`uname`、`date`、`whoami`、`free`、`ulimit`、`umask`、`times`、`hash`。
-- 變數：`export`、`readonly`、`declare`、`typeset`、`unset`、`set`、`env`、`printenv`、`printf -v`、`let`。
-- Alias / 歷史：`alias`、`unalias`、`history`、`history -c`、`type`、`command`。
-- 執行 / 輸入：`eval`、`.`、`source`、`read`、`time`。
+- 變數與陣列：`export`、`readonly`、`declare`、`typeset`、`unset`、`set`、`env`、`printenv`、`printf -v`、`let`、`local`、`shift`；支援索引陣列、陣列指定與 `read -a`／`mapfile`／`readarray`。
+- Alias／歷史／補全：`alias`、`unalias`、`history`、`fc`、`type`、`command`、`builtin`、`enable`、`complete`、`compgen`、`compopt`、`bind`。
+- 執行／輸入：`eval`、`.`、`source`、`read`、`getopts`、`caller`、`time`；`source` 可執行唯讀 VFS 檔案中的完整多行 script，並提供位置參數、sourced `return` 與 `exit` 傳播。
+- 控制流：`if`／`elif`／`else`／`fi`、`while`、`until`、`for`、C-style `for`、`select`、`case`／`esac`、`{ ...; }` 群組、`function`／`name()` 函數、`break`、`continue`、`return`，以及 `&&`、`||`、`!`。
+- 算術：`let`、`(( ... ))`、`$(( ... ))` 與 `for ((...;...;...))`；支援整數常值、指定、遞增遞減、比較、邏輯、位元、移位、三元與逗號運算。
+- 擴張：`$NAME`、`$?`、`$$`、位置參數、`${#NAME}`、`${NAME:-...}`、`${NAME:+...}`、`${array[index]}`、`${array[@]}` 與檔案名稱 glob；單引號與反斜線轉義的字元不會再次擴張，未加引號的展開會依 `IFS` 分欄。
+- Shell 選項：`set -e`、`set -u`、allexport、xtrace、noclobber 與 nullglob 有可觀察行為；`set -o` 可查詢或切換支援的選項。
 - Live UEFI：`install` 開啟磁碟區／磁碟安裝介面；`run-init` 離開 live mode 並在核心模式執行 `/init`。
 
 例如：
@@ -364,18 +370,31 @@ libraryos> grep -n 'NAME="LibraryOS"' /etc/os-release
 libraryos> [ 2 -gt 1 ]
 libraryos> echo $?
 0
+libraryos> [[ $NUMBER -eq 42 && $NUMBER -gt 1 ]]
+libraryos> echo $((NUMBER + 1))
+43
+libraryos> help -d 'ec*'
+echo  echo [-ne] [text]: print text with optional newline and escapes
+libraryos> greet() { local n=$1; echo "value=$n"; }
+libraryos> greet 42
+value=42
+libraryos> for ((i=0; i<3; i++)); do echo $i; done
+0
+1
+2
 ```
 
-輸入支援 ASCII、Enter、Backspace / Delete、Ctrl-C，以及 `Up` / `Down` / `Left` / `Right` / `Home` / `End`。`Up` 與 `Down` 依時間順序瀏覽最近 8 筆歷史指令，回到最新一筆後會恢復原本未完成的草稿；`Left` / `Right` 移動游標，輸入與 Backspace 會在游標位置編輯。單行上限 256 bytes，最多 16 個字、每字 128 bytes；支援單引號、雙引號、空引號字與反斜線轉義。live shell 透過 UEFI `ConIn` 讀取 firmware 鍵盤輸入，並保留 COM1 fallback；核心 shell 則直接輪詢 PS/2 與 COM1，不是 `read` syscall 的 tty 實作。
+輸入支援 ASCII、Enter、Backspace / Delete、Ctrl-C，以及 `Up` / `Down` / `Left` / `Right` / `Home` / `End`。`Up` 與 `Down` 依時間順序瀏覽最近 8 筆歷史指令，回到最新一筆後會恢復原本未完成的草稿；`Left` / `Right` 移動游標，輸入與 Backspace 會在游標位置編輯。單行上限 256 bytes；每條簡單命令最多 16 個字、每字 128 bytes，完整 script 可包含更多簡單命令。支援單引號、雙引號、空引號字與反斜線轉義。未完成的引號或複合命令會顯示 `...> ` 並等待續行；Ctrl-C 可取消整段待輸入 script。live shell 透過 UEFI `ConIn` 讀取 firmware 鍵盤輸入，並保留 COM1 fallback；核心 shell 則直接輪詢 PS/2 與 COM1，不是 `read` syscall 的 tty 實作。
 
 Bash 風格的程序與語言功能仍有限制：
 
-- `jobs`、`fg`、`bg`、`wait`、`disown`、`suspend`、`kill` 會明確回報單程序內核沒有 jobs；`exec` 與外部程序執行不可用。
-- `if`、`for`、`while`、`until`、`case`、`select`、`function` 等多行語法，以及 `break`、`continue`、`return`、`shift`、`getopts`、`local`、`trap`、`shopt`、`compgen`、`bind` 等目前不可用。
-- 沒有 pipeline、重定向、命令分隔、算術運算式或完整 Bash 擴張；`let` 只接受整數常值指定，`time` 可執行內建命令但不提供時間量測。
-- `ulimit` 只能查詢，不能修改限制；`set` 不帶參數時列出 shell 變數；`hash -r` 可接受但沒有外部命令快取。
-- `source` 只讀取唯讀 VFS 文字檔，每行執行一個命令，不支援多行區塊。
-- VFS 唯讀，因此 `mkdir`、`rmdir`、`rm`、`touch`、`cp`、`mv`、`chmod` 等會回報檔案系統唯讀。
+- 單程序內核沒有 jobs、外部程序或排程：`jobs`、`fg`、`bg`、`wait`、`disown`、`suspend`、`coproc`、`kill`、`exec` 與外部命令會明確回報不可用。
+- Parser 會辨認 pipeline 與重定向，但執行時明確拒絕；VFS 唯讀，沒有可寫檔案、pipe 或一般 tty。
+- `time` 可執行內建命令但不提供時間量測，`times` 目前回報固定零值；`ulimit` 只能查詢，不能修改限制；`hash` 沒有外部命令快取，`env` 只列印環境而無法啟動程序，`fc -e` 與 `bind` 沒有外部編輯器／readline keymap。
+- `set -e`、基本 `set -u`、allexport、xtrace、noclobber 與 nullglob 已有可觀察行為，但不是完整 Bash 語意；`trap` 可記錄與查詢 action，尚未在訊號或 shell 事件實際執行；補全的互動 Tab 觸發仍未實作，`compgen` 可列出目前可用的補全候選。
+- `[[ ... ]]` 目前支援基本比較與 `&&`／`||`，尚不包含完整 regex、括號與所有 Bash operator；參數擴張、陣列與 `nounset` 也只覆蓋常用子集。
+- Shell script 上限為 4096 bytes、256 個 AST 節點與 64 層 parser 深度；單次執行最多 10,000 個節點，避免無窮迴圈。
+- `mkdir`、`rmdir`、`rm`、`touch`、`cp`、`mv`、`ln`、`chmod`、`chown`、`dd`、`tee` 等會回報檔案系統唯讀，不會假裝成功。
 - `exit` 停止 CPU；需手動關閉 QEMU 視窗。
 
 ## 目前限制
