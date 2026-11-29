@@ -81,6 +81,7 @@ pub unsafe fn locate_framebuffer(boot_services: &mut BootServices) -> Option<Fra
 
 static mut ACTIVE_CONSOLE: Option<FramebufferConsole> = None;
 static mut UEFI_OUTPUT: *mut SimpleTextOutputProtocol = core::ptr::null_mut();
+static mut INSTALLER_ACTIVE: bool = false;
 
 pub unsafe fn install(console: FramebufferConsole) {
     ACTIVE_CONSOLE = Some(console);
@@ -97,7 +98,11 @@ pub unsafe fn clear_uefi_output() {
 pub fn write(bytes: &[u8]) {
     serial_write(bytes);
     unsafe {
-        if let Some(console) = (&mut *&raw mut ACTIVE_CONSOLE).as_mut() {
+        if INSTALLER_ACTIVE {
+            if core::ptr::addr_of_mut!(ACTIVE_CONSOLE).as_mut().is_none() {
+                write_uefi_output(UEFI_OUTPUT, bytes);
+            }
+        } else if let Some(console) = (&mut *&raw mut ACTIVE_CONSOLE).as_mut() {
             console.write(bytes);
         } else {
             write_uefi_output(UEFI_OUTPUT, bytes);
@@ -130,6 +135,180 @@ pub fn write_number(mut value: u64) {
     write(&buffer[index..]);
 }
 
+#[derive(Clone, Copy)]
+pub struct InstallerLayout {
+    pub left: usize,
+    pub top: usize,
+    pub columns: usize,
+    pub rows: usize,
+    pub cell_width: usize,
+    pub cell_height: usize,
+    pub visible: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum InstallerStyle {
+    Normal,
+    Dim,
+    Selected,
+    Warning,
+    Error,
+    Success,
+}
+
+pub struct InstallerWriter {
+    layout: InstallerLayout,
+    row: usize,
+    column: usize,
+    style: InstallerStyle,
+}
+
+impl InstallerWriter {
+    pub fn new(layout: InstallerLayout, row: usize, column: usize, style: InstallerStyle) -> Self {
+        Self {
+            layout,
+            row,
+            column,
+            style,
+        }
+    }
+
+    pub fn style(&mut self, style: InstallerStyle) {
+        self.style = style;
+    }
+
+    pub fn text(&mut self, bytes: &[u8]) {
+        for &byte in bytes {
+            match byte {
+                b'\n' => {
+                    self.row += 1;
+                    self.column = 0;
+                }
+                b'\r' => self.column = 0,
+                b'\t' => self.column = (self.column + 4) & !3,
+                _ => {
+                    installer_text(self.layout, self.row, self.column, &[byte], self.style);
+                    self.column += 1;
+                }
+            }
+        }
+    }
+
+    pub fn number(&mut self, mut value: u64) {
+        let mut buffer = [0u8; 20];
+        let mut index = buffer.len();
+        loop {
+            index -= 1;
+            buffer[index] = b'0' + (value % 10) as u8;
+            value /= 10;
+            if value == 0 {
+                break;
+            }
+        }
+        self.text(&buffer[index..]);
+    }
+}
+
+pub fn installer_begin(title: &[u8]) -> InstallerLayout {
+    unsafe {
+        INSTALLER_ACTIVE = true;
+        if let Some(console) = (&mut *&raw mut ACTIVE_CONSOLE).as_mut() {
+            console.begin_installer(title)
+        } else {
+            if !UEFI_OUTPUT.is_null() {
+                let _ = ((*UEFI_OUTPUT).clear_screen)(UEFI_OUTPUT);
+            }
+            write_uefi_output(UEFI_OUTPUT, title);
+            write_uefi_output(UEFI_OUTPUT, b"\r\n");
+            InstallerLayout {
+                left: 0,
+                top: 0,
+                columns: 80,
+                rows: 25,
+                cell_width: 0,
+                cell_height: 0,
+                visible: false,
+            }
+        }
+    }
+}
+
+pub fn installer_clear(layout: InstallerLayout) {
+    if !layout.visible {
+        return;
+    }
+    unsafe {
+        if let Some(console) = (&mut *&raw mut ACTIVE_CONSOLE).as_mut() {
+            console.clear_installer(layout);
+        }
+    }
+}
+
+pub fn installer_highlight(layout: InstallerLayout, row: usize, columns: usize) {
+    if !layout.visible {
+        return;
+    }
+    unsafe {
+        if let Some(console) = (&mut *&raw mut ACTIVE_CONSOLE).as_mut() {
+            console.installer_highlight(layout, row, columns);
+        }
+    }
+}
+
+pub fn installer_text(
+    layout: InstallerLayout,
+    row: usize,
+    column: usize,
+    bytes: &[u8],
+    style: InstallerStyle,
+) {
+    if !layout.visible {
+        return;
+    }
+    unsafe {
+        if let Some(console) = (&mut *&raw mut ACTIVE_CONSOLE).as_mut() {
+            console.installer_text(layout, row, column, bytes, style);
+        }
+    }
+}
+
+pub fn installer_input(
+    layout: InstallerLayout,
+    row: usize,
+    column: usize,
+    bytes: &[u8],
+    columns: usize,
+) {
+    if !layout.visible {
+        return;
+    }
+    unsafe {
+        if let Some(console) = (&mut *&raw mut ACTIVE_CONSOLE).as_mut() {
+            console.installer_input(layout, row, column, bytes, columns);
+        }
+    }
+}
+
+pub fn installer_footer(layout: InstallerLayout, left: &[u8], right: &[u8]) {
+    if !layout.visible {
+        return;
+    }
+    unsafe {
+        if let Some(console) = (&mut *&raw mut ACTIVE_CONSOLE).as_mut() {
+            console.installer_footer(layout, left, right);
+        }
+    }
+}
+
+pub fn installer_end() {
+    unsafe {
+        if let Some(console) = (&mut *&raw mut ACTIVE_CONSOLE).as_mut() {
+            console.end_installer();
+        }
+        INSTALLER_ACTIVE = false;
+    }
+}
+
 pub fn panic_write(bytes: &[u8]) {
     serial_write(bytes);
 }
@@ -139,8 +318,11 @@ pub struct FramebufferConsole {
     width: usize,
     height: usize,
     stride: usize,
+    pixel_format: u32,
     background_color: u32,
     color_shades: [u32; 256],
+    shell_background_color: u32,
+    shell_color_shades: [u32; 256],
     cursor_x: usize,
     cursor_y: usize,
     columns: usize,
@@ -149,9 +331,9 @@ pub struct FramebufferConsole {
 
 fn encode_color(pixel_format: u32, red: u8, green: u8, blue: u8) -> u32 {
     if pixel_format == 0 {
-        (blue as u32) | ((green as u32) << 8) | ((red as u32) << 16)
-    } else {
         (red as u32) | ((green as u32) << 8) | ((blue as u32) << 16)
+    } else {
+        (blue as u32) | ((green as u32) << 8) | ((red as u32) << 16)
     }
 }
 
@@ -196,8 +378,11 @@ impl FramebufferConsole {
             width,
             height,
             stride,
+            pixel_format: info.pixel_format,
             background_color,
             color_shades,
+            shell_background_color: background_color,
+            shell_color_shades: color_shades,
             cursor_x: 0,
             cursor_y: 0,
             columns: width / Self::CHAR_WIDTH,
@@ -237,6 +422,213 @@ impl FramebufferConsole {
             }
             if self.cursor_y >= self.rows {
                 self.scroll();
+            }
+        }
+    }
+
+    fn begin_installer(&mut self, title: &[u8]) -> InstallerLayout {
+        let black = encode_color(self.pixel_format, 0, 0, 0);
+        let white = encode_color(self.pixel_format, 0xee, 0xee, 0xee);
+        self.background_color = black;
+        for (alpha, shade) in self.color_shades.iter_mut().enumerate() {
+            *shade = blend_color(black, white, alpha as u8);
+        }
+        self.fill_rectangle(0, 0, self.width, self.height, black);
+
+        let bar_height = (Self::CHAR_HEIGHT * 2).min(self.height);
+        let orange = encode_color(self.pixel_format, 0xe9, 0x54, 0x20);
+        self.fill_rectangle(0, 0, self.width, bar_height, orange);
+        let margin = (self.width / 48).clamp(16, 64);
+        let title_y = (bar_height.saturating_sub(GLYPH_HEIGHT)) / 2;
+        self.draw_installer_bytes(
+            title,
+            margin,
+            title_y,
+            orange,
+            encode_color(self.pixel_format, 0, 0, 0),
+        );
+        let help = b"[ Help ]";
+        let help_x = self
+            .width
+            .saturating_sub(margin + help.len() * Self::CHAR_WIDTH);
+        self.draw_installer_bytes(
+            help,
+            help_x,
+            title_y,
+            orange,
+            encode_color(self.pixel_format, 0, 0, 0),
+        );
+
+        let top = bar_height
+            .saturating_add(Self::CHAR_HEIGHT)
+            .min(self.height);
+        let bottom = (Self::CHAR_HEIGHT * 2).min(self.height.saturating_sub(top));
+        let columns = self.width.saturating_sub(margin * 2) / Self::CHAR_WIDTH;
+        let rows = self.height.saturating_sub(top + bottom) / Self::CHAR_HEIGHT;
+        self.cursor_x = 0;
+        self.cursor_y = 0;
+        InstallerLayout {
+            left: margin,
+            top,
+            columns: columns.max(1),
+            rows: rows.max(1),
+            cell_width: Self::CHAR_WIDTH,
+            cell_height: Self::CHAR_HEIGHT,
+            visible: true,
+        }
+    }
+
+    fn end_installer(&mut self) {
+        self.background_color = self.shell_background_color;
+        self.color_shades = self.shell_color_shades;
+        self.clear();
+    }
+
+    fn clear_installer(&mut self, layout: InstallerLayout) {
+        self.fill_rectangle(
+            0,
+            layout.top,
+            self.width,
+            self.height - layout.top,
+            self.background_color,
+        );
+    }
+
+    fn installer_highlight(&self, layout: InstallerLayout, row: usize, columns: usize) {
+        if row >= layout.rows || columns == 0 {
+            return;
+        }
+        let x = layout.left;
+        let y = layout.top + row * layout.cell_height;
+        let width = columns.min(layout.columns) * layout.cell_width;
+        let background = encode_color(self.pixel_format, 0x24, 0x2a, 0x30);
+        self.fill_rectangle(x, y, width, layout.cell_height, background);
+        self.fill_rectangle(
+            x,
+            y,
+            4.min(layout.cell_width),
+            layout.cell_height,
+            encode_color(self.pixel_format, 0xe9, 0x54, 0x20),
+        );
+    }
+
+    fn installer_text(
+        &self,
+        layout: InstallerLayout,
+        row: usize,
+        column: usize,
+        bytes: &[u8],
+        style: InstallerStyle,
+    ) {
+        if row >= layout.rows || column >= layout.columns {
+            return;
+        }
+        let x = layout.left + column * layout.cell_width;
+        let y = layout.top + row * layout.cell_height;
+        self.draw_installer_bytes(
+            bytes,
+            x,
+            y,
+            self.background_color,
+            self.installer_foreground(style),
+        );
+    }
+
+    fn installer_input(
+        &self,
+        layout: InstallerLayout,
+        row: usize,
+        column: usize,
+        bytes: &[u8],
+        columns: usize,
+    ) {
+        if row >= layout.rows || column >= layout.columns || columns == 0 {
+            return;
+        }
+        let width = columns.min(layout.columns - column) * layout.cell_width;
+        let x = layout.left + column * layout.cell_width;
+        let y = layout.top + row * layout.cell_height;
+        let background = encode_color(self.pixel_format, 0x10, 0x10, 0x10);
+        self.fill_rectangle(x, y, width, layout.cell_height, background);
+        let foreground = self.installer_foreground(InstallerStyle::Normal);
+        self.draw_installer_bytes(bytes, x, y, background, foreground);
+        if bytes.len() < width / layout.cell_width {
+            self.draw_installer_bytes(
+                b"_",
+                x + bytes.len() * layout.cell_width,
+                y,
+                background,
+                foreground,
+            );
+        }
+    }
+
+    fn installer_footer(&self, layout: InstallerLayout, left: &[u8], right: &[u8]) {
+        if layout.rows == 0 {
+            return;
+        }
+        let row = layout.rows - 1;
+        let y = layout.top + row * layout.cell_height;
+        self.fill_rectangle(
+            layout.left,
+            y,
+            layout.columns * layout.cell_width,
+            1,
+            encode_color(self.pixel_format, 0x44, 0x44, 0x44),
+        );
+        self.installer_text(layout, row, 1, left, InstallerStyle::Dim);
+        let right_column = layout.columns.saturating_sub(right.len() + 1);
+        self.installer_text(layout, row, right_column, right, InstallerStyle::Normal);
+    }
+
+    fn installer_foreground(&self, style: InstallerStyle) -> u32 {
+        let (red, green, blue) = match style {
+            InstallerStyle::Normal => (0xee, 0xee, 0xee),
+            InstallerStyle::Dim => (0xa8, 0xa8, 0xa8),
+            InstallerStyle::Selected => (0xff, 0xff, 0xff),
+            InstallerStyle::Warning => (0xf5, 0xb0, 0x66),
+            InstallerStyle::Error => (0xff, 0x70, 0x70),
+            InstallerStyle::Success => (0x69, 0xdb, 0x94),
+        };
+        encode_color(self.pixel_format, red, green, blue)
+    }
+
+    fn draw_installer_bytes(
+        &self,
+        bytes: &[u8],
+        start_x: usize,
+        start_y: usize,
+        background: u32,
+        foreground: u32,
+    ) {
+        for (index, &byte) in bytes.iter().enumerate() {
+            if !(32..=126).contains(&byte) {
+                continue;
+            }
+            let x = start_x + index * Self::CHAR_WIDTH + Self::HORIZONTAL_PADDING;
+            let y = start_y + Self::VERTICAL_PADDING;
+            if x >= self.width || y >= self.height {
+                continue;
+            }
+            let glyph = &FONT_ATLAS[(byte - 32) as usize];
+            unsafe {
+                for font_y in 0..GLYPH_HEIGHT {
+                    if y + font_y >= self.height {
+                        break;
+                    }
+                    let mut pixel = self
+                        .base
+                        .add(((y + font_y) * self.stride + x) * 4)
+                        .cast::<u32>();
+                    for font_x in 0..GLYPH_WIDTH {
+                        if x + font_x >= self.width {
+                            break;
+                        }
+                        let alpha = glyph[font_y * GLYPH_WIDTH + font_x];
+                        pixel.write_volatile(blend_color(background, foreground, alpha));
+                        pixel = pixel.add(1);
+                    }
+                }
             }
         }
     }

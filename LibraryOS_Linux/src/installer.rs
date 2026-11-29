@@ -43,6 +43,151 @@ static mut IO_BUFFER: AlignedBuffer = AlignedBuffer([0; IO_BUFFER_SIZE]);
 static mut COMPARE_BUFFER: AlignedBuffer = AlignedBuffer([0; IO_BUFFER_SIZE]);
 static mut INPUT_BUFFER: [u8; INPUT_LENGTH] = [0; INPUT_LENGTH];
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SerialEscape {
+    None,
+    Escape,
+    Csi,
+}
+
+struct InstallerInput {
+    con_in: *mut SimpleTextInputProtocol,
+    keyboard: keyboard::Keyboard,
+    serial_escape: SerialEscape,
+    serial_idle: usize,
+}
+
+impl InstallerInput {
+    fn new(con_in: *mut SimpleTextInputProtocol) -> Self {
+        let mut keyboard = keyboard::Keyboard::new();
+        if con_in.is_null() {
+            keyboard.init();
+        }
+        Self {
+            con_in,
+            keyboard,
+            serial_escape: SerialEscape::None,
+            serial_idle: 0,
+        }
+    }
+
+    fn poll(&mut self) -> Option<keyboard::KeyEvent> {
+        let event = if self.con_in.is_null() {
+            self.keyboard.poll_event()
+        } else {
+            self.keyboard.poll_event_uefi(self.con_in)
+        };
+        if event.is_some() {
+            return event;
+        }
+        self.poll_serial()
+    }
+
+    fn poll_serial(&mut self) -> Option<keyboard::KeyEvent> {
+        loop {
+            if let Some(byte) = console::serial_read_byte() {
+                return self.decode_serial(byte);
+            }
+            if self.serial_escape == SerialEscape::None {
+                return None;
+            }
+            self.serial_idle += 1;
+            if self.serial_idle >= 512 {
+                self.serial_escape = SerialEscape::None;
+                self.serial_idle = 0;
+                return Some(keyboard::KeyEvent::Escape);
+            }
+            unsafe { crate::arch::x86_64::pause() };
+        }
+    }
+
+    fn decode_serial(&mut self, byte: u8) -> Option<keyboard::KeyEvent> {
+        self.serial_idle = 0;
+        match self.serial_escape {
+            SerialEscape::None => {
+                if byte == 0x1b {
+                    self.serial_escape = SerialEscape::Escape;
+                    None
+                } else {
+                    Some(keyboard::KeyEvent::Byte(byte))
+                }
+            }
+            SerialEscape::Escape => {
+                self.serial_escape = if byte == b'[' {
+                    SerialEscape::Csi
+                } else {
+                    SerialEscape::None
+                };
+                (byte != b'[').then_some(keyboard::KeyEvent::Byte(byte))
+            }
+            SerialEscape::Csi => {
+                self.serial_escape = SerialEscape::None;
+                match byte {
+                    b'A' => Some(keyboard::KeyEvent::Up),
+                    b'B' => Some(keyboard::KeyEvent::Down),
+                    b'C' => Some(keyboard::KeyEvent::Right),
+                    b'D' => Some(keyboard::KeyEvent::Left),
+                    b'H' => Some(keyboard::KeyEvent::Home),
+                    b'F' => Some(keyboard::KeyEvent::End),
+                    _ => None,
+                }
+            }
+        }
+    }
+
+    fn read_line(
+        &mut self,
+        layout: console::InstallerLayout,
+        row: usize,
+        column: usize,
+        columns: usize,
+    ) -> Option<usize> {
+        let buffer = unsafe { &mut *(&raw mut INPUT_BUFFER) };
+        buffer.fill(0);
+        let mut length = 0usize;
+        console::installer_input(layout, row, column, &buffer[..length], columns);
+        loop {
+            let Some(event) = self.poll() else {
+                continue;
+            };
+            match event {
+                keyboard::KeyEvent::Byte(b'\r' | b'\n') => {
+                    console::write(b"\r\n");
+                    return Some(length);
+                }
+                keyboard::KeyEvent::Byte(3) | keyboard::KeyEvent::Escape => {
+                    console::write(b"^C\r\n");
+                    return None;
+                }
+                keyboard::KeyEvent::Byte(8 | 127) => {
+                    if length != 0 {
+                        length -= 1;
+                        console::write(b"\x08 \x08");
+                    }
+                }
+                keyboard::KeyEvent::Byte(byte @ 32..=126) if length < INPUT_LENGTH => {
+                    buffer[length] = byte;
+                    length += 1;
+                    console::write(&[byte]);
+                }
+                _ => {}
+            }
+            console::installer_input(layout, row, column, &buffer[..length], columns);
+        }
+    }
+
+    fn wait_for_enter(&mut self) {
+        loop {
+            match self.poll() {
+                Some(keyboard::KeyEvent::Byte(b'\r' | b'\n'))
+                | Some(keyboard::KeyEvent::Byte(3))
+                | Some(keyboard::KeyEvent::Escape) => return,
+                _ => {}
+            }
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct LiveContext {
     boot_services: *mut BootServices,
@@ -276,7 +421,11 @@ pub fn run(con_in: *mut SimpleTextInputProtocol) -> i64 {
         console::write(b"install: available only in the live UEFI shell\r\n");
         return 1;
     };
-    match install(context, con_in) {
+    let mut input = InstallerInput::new(con_in);
+    let layout = console::installer_begin(b"LibraryOS installer");
+    let result = install(context, &mut input, layout);
+    console::installer_end();
+    match result {
         Ok(()) => 0,
         Err(message) => {
             console::write(b"install: ");
@@ -291,40 +440,59 @@ fn context() -> Option<LiveContext> {
     unsafe { (&raw const CONTEXT).read() }
 }
 
-fn install(context: LiveContext, con_in: *mut SimpleTextInputProtocol) -> Result<(), &'static str> {
-    console::write(b"\r\nLibraryOS installer\r\n");
-    let selected_disk = select_disk(context, con_in)?;
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InstallerStep {
+    Complete,
+    Back,
+}
 
-    console::write(b"[2/3] Choose installation type\r\n");
-    console::write(b"[1] EFI partition    Keep other partitions (recommended)\r\n");
-    console::write(b"[2] Entire disk      Erase all partitions (advanced)\r\n");
-    console::write(b"Select installation type [1]: ");
-    let Some(selection_length) = read_line(con_in) else {
-        return Err("cancelled");
-    };
-    let selection = &input_buffer()[..selection_length];
-    if selection.eq_ignore_ascii_case(b"cancel") {
-        return Err("cancelled");
-    }
-    if selection.is_empty()
-        || selection.eq_ignore_ascii_case(b"partition")
-        || selection.eq_ignore_ascii_case(b"p")
-        || selection == b"1"
-    {
-        install_volume(selected_disk, con_in)
-    } else if selection.eq_ignore_ascii_case(b"disk")
-        || selection.eq_ignore_ascii_case(b"d")
-        || selection == b"2"
-    {
-        install_disk(selected_disk, con_in)
-    } else {
-        Err("invalid installation mode")
+fn install(
+    context: LiveContext,
+    input: &mut InstallerInput,
+    layout: console::InstallerLayout,
+) -> Result<(), &'static str> {
+    console::write(b"\r\nLibraryOS installer\r\n");
+    let mut selected_disk = select_disk(context, input, layout)?;
+    loop {
+        console::write(b"[2/3] Choose installation type\r\n");
+        console::write(b"[1] EFI partition    Keep other partitions (recommended)\r\n");
+        console::write(b"[2] Entire disk      Erase all partitions (advanced)\r\n");
+        console::write(b"Select installation type [1]: ");
+        let mode = match choose_index(
+            input,
+            layout,
+            2,
+            |index| index == 0 || (!selected_disk.protected && !selected_disk.system_esp),
+            parse_installation_mode,
+            |selected, line| draw_mode_page(layout, selected_disk, selected, line),
+            true,
+        )
+        .ok_or("cancelled")?
+        {
+            MenuChoice::Back => {
+                selected_disk = select_disk(context, input, layout)?;
+                continue;
+            }
+            MenuChoice::Cancel => return Err("cancelled"),
+            MenuChoice::Selected(index) => index,
+        };
+
+        let result = if mode == 0 {
+            install_volume(selected_disk, input, layout)
+        } else {
+            install_disk(selected_disk, input, layout)
+        };
+        match result? {
+            InstallerStep::Complete => return Ok(()),
+            InstallerStep::Back => {}
+        }
     }
 }
 
 fn select_disk(
     context: LiveContext,
-    con_in: *mut SimpleTextInputProtocol,
+    input: &mut InstallerInput,
+    layout: console::InstallerLayout,
 ) -> Result<DiskEntry, &'static str> {
     let (entries, count) = enumerate_disks(context)?;
     print_disk_report(&entries[..count]);
@@ -334,31 +502,39 @@ fn select_disk(
     {
         console::write(b"No safe writable installation disk is available.\r\n");
         console::write(b"Attach a separate non-system disk and retry.\r\n");
+        draw_disk_page(layout, &entries[..count], 0, &[]);
         return Err("no installation target");
     }
 
     console::write(b"Select disk number, or type cancel: ");
-    let Some(selection_length) = read_line(con_in) else {
-        return Err("cancelled");
+    let selected = match choose_index(
+        input,
+        layout,
+        count,
+        |index| entries[index].rejection.is_none(),
+        |bytes| {
+            parse_number(bytes).and_then(|number| {
+                entries[..count]
+                    .iter()
+                    .position(|entry| entry.disk.number == number && entry.rejection.is_none())
+            })
+        },
+        |selected, line| draw_disk_page(layout, &entries[..count], selected, line),
+        false,
+    )
+    .ok_or("cancelled")?
+    {
+        MenuChoice::Selected(index) => index,
+        MenuChoice::Back | MenuChoice::Cancel => return Err("cancelled"),
     };
-    let selection = &input_buffer()[..selection_length];
-    if selection.eq_ignore_ascii_case(b"cancel") {
-        return Err("cancelled");
-    }
-    parse_number(selection)
-        .and_then(|number| {
-            entries[..count]
-                .iter()
-                .find(|entry| entry.disk.number == number && entry.rejection.is_none())
-                .copied()
-        })
-        .ok_or("invalid disk selection")
+    Ok(entries[selected])
 }
 
 fn install_disk(
     selected: DiskEntry,
-    con_in: *mut SimpleTextInputProtocol,
-) -> Result<(), &'static str> {
+    input: &mut InstallerInput,
+    layout: console::InstallerLayout,
+) -> Result<InstallerStep, &'static str> {
     if selected.protected || selected.system_esp {
         return Err("system EFI disk is protected; choose EFI partition mode");
     }
@@ -374,7 +550,7 @@ fn install_disk(
         sectors: PARTITION_SECTORS as u64,
         whole_disk: true,
     };
-    let (plan, layout) = Plan::from_vfs(target.sectors)?;
+    let (plan, fat_layout) = Plan::from_vfs(target.sectors)?;
 
     console::write(b"[3/3] Review and confirm\r\n");
     console::write(b"  disk ");
@@ -396,7 +572,13 @@ fn install_disk(
     console::write(b"Type ERASE DISK ");
     console::write_number(selected.disk.number as u64);
     console::write(b" exactly to confirm: ");
-    let Some(confirmation_length) = read_line(con_in) else {
+    draw_disk_review(layout, selected, &[]);
+    let Some(confirmation_length) = input.read_line(
+        layout,
+        layout.rows.saturating_sub(4),
+        2,
+        layout.columns.saturating_sub(4),
+    ) else {
         return Err("cancelled");
     };
     if !confirmation_matches(
@@ -408,16 +590,22 @@ fn install_disk(
     }
 
     console::write(b"Installing LibraryOS...\r\n");
-    write_installation(target, layout, &plan, selected.gpt_cleanup)?;
+    draw_progress(layout, b"Preparing FAT32 filesystem");
+    write_installation(target, fat_layout, &plan, selected.gpt_cleanup, |stage| {
+        draw_progress(layout, stage)
+    })?;
     console::write(b"LibraryOS: installation complete\r\n");
     console::write(b"Remove the installation media and boot from the target disk.\r\n");
-    Ok(())
+    draw_completion(layout, selected.disk.number, None);
+    input.wait_for_enter();
+    Ok(InstallerStep::Complete)
 }
 
 fn install_volume(
     selected_disk: DiskEntry,
-    con_in: *mut SimpleTextInputProtocol,
-) -> Result<(), &'static str> {
+    input: &mut InstallerInput,
+    layout: console::InstallerLayout,
+) -> Result<InstallerStep, &'static str> {
     console::write(b"Partition mode keeps the partition table and other partitions unchanged.\r\n");
     let mut entries = [EMPTY_VOLUME_ENTRY; MAX_VOLUMES];
     let mut count = 0usize;
@@ -437,25 +625,33 @@ fn install_volume(
         console::write(b"No installable EFI partition is available on this disk.\r\n");
         console::write(b"Windows ESPs and unreadable or invalid volumes are protected.\r\n");
         console::write(b"Use entire-disk mode only for a dedicated non-system disk.\r\n");
+        draw_volume_page(layout, report, &entries[..count], 0, &[]);
         return Err("no installation target");
     }
 
     console::write(b"Select EFI partition number, or type cancel: ");
-    let Some(selection_length) = read_line(con_in) else {
-        return Err("cancelled");
+    let selected_index = match choose_index(
+        input,
+        layout,
+        count,
+        |index| entries[index].rejection.is_none(),
+        |bytes| {
+            parse_number(bytes).and_then(|number| {
+                entries[..count]
+                    .iter()
+                    .position(|entry| entry.volume.partition == number && entry.rejection.is_none())
+            })
+        },
+        |selected, line| draw_volume_page(layout, report, &entries[..count], selected, line),
+        false,
+    )
+    .ok_or("cancelled")?
+    {
+        MenuChoice::Selected(index) => index,
+        MenuChoice::Back => return Ok(InstallerStep::Back),
+        MenuChoice::Cancel => return Err("cancelled"),
     };
-    let selection = &input_buffer()[..selection_length];
-    if selection.eq_ignore_ascii_case(b"cancel") {
-        return Err("cancelled");
-    }
-    let selected = parse_number(selection)
-        .and_then(|number| {
-            entries[..count]
-                .iter()
-                .find(|entry| entry.volume.partition == number && entry.rejection.is_none())
-                .copied()
-        })
-        .ok_or("invalid volume selection")?;
+    let selected = entries[selected_index];
 
     let target = Target {
         disk: selected.volume.disk,
@@ -463,7 +659,7 @@ fn install_volume(
         sectors: selected.volume.sectors,
         whole_disk: false,
     };
-    let (plan, layout) = Plan::from_vfs(target.sectors)?;
+    let (plan, fat_layout) = Plan::from_vfs(target.sectors)?;
 
     console::write(b"Review and confirm\r\n");
     print_volume_summary(selected.volume);
@@ -476,7 +672,13 @@ fn install_volume(
     console::write(b" PARTITION ");
     console::write_number(selected.volume.partition as u64);
     console::write(b" exactly to confirm: ");
-    let Some(confirmation_length) = read_line(con_in) else {
+    draw_volume_review(layout, selected, &[]);
+    let Some(confirmation_length) = input.read_line(
+        layout,
+        layout.rows.saturating_sub(4),
+        2,
+        layout.columns.saturating_sub(4),
+    ) else {
         return Err("cancelled");
     };
     if !volume_confirmation_matches(
@@ -488,10 +690,479 @@ fn install_volume(
     }
 
     console::write(b"Installing LibraryOS...\r\n");
-    write_installation(target, layout, &plan, None)?;
+    draw_progress(layout, b"Preparing FAT32 filesystem");
+    write_installation(target, fat_layout, &plan, None, |stage| {
+        draw_progress(layout, stage)
+    })?;
     console::write(b"LibraryOS: installation complete\r\n");
     console::write(b"Remove the installation media and boot from the target EFI volume.\r\n");
-    Ok(())
+    draw_completion(
+        layout,
+        selected.volume.disk.number,
+        Some(selected.volume.partition),
+    );
+    input.wait_for_enter();
+    Ok(InstallerStep::Complete)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MenuChoice {
+    Selected(usize),
+    Back,
+    Cancel,
+}
+
+fn choose_index<Available, Parse, Redraw>(
+    input: &mut InstallerInput,
+    layout: console::InstallerLayout,
+    count: usize,
+    mut available: Available,
+    mut parse: Parse,
+    mut redraw: Redraw,
+    toggle_on_space: bool,
+) -> Option<MenuChoice>
+where
+    Available: FnMut(usize) -> bool,
+    Parse: FnMut(&[u8]) -> Option<usize>,
+    Redraw: FnMut(usize, &[u8]),
+{
+    if count == 0 {
+        return None;
+    }
+    let mut selected = (0..count).find(|&index| available(index)).unwrap_or(0);
+    let mut line = [0u8; INPUT_LENGTH];
+    let mut length = 0usize;
+    redraw(selected, &line[..length]);
+    console::installer_input(
+        layout,
+        layout.rows.saturating_sub(4),
+        2,
+        &line[..length],
+        layout.columns.saturating_sub(4),
+    );
+    loop {
+        let Some(event) = input.poll() else {
+            continue;
+        };
+        match event {
+            keyboard::KeyEvent::Up => selected = move_focus(selected, count, false, &mut available),
+            keyboard::KeyEvent::Down => {
+                selected = move_focus(selected, count, true, &mut available)
+            }
+            keyboard::KeyEvent::Byte(b' ') if toggle_on_space => {
+                selected = move_focus(selected, count, true, &mut available);
+                length = 0;
+            }
+            keyboard::KeyEvent::Byte(3) => return Some(MenuChoice::Cancel),
+            keyboard::KeyEvent::Escape => return Some(MenuChoice::Back),
+            keyboard::KeyEvent::Byte(b'\r' | b'\n') => {
+                if line[..length].eq_ignore_ascii_case(b"cancel") {
+                    return Some(MenuChoice::Cancel);
+                }
+                if length == 0 {
+                    if available(selected) {
+                        return Some(MenuChoice::Selected(selected));
+                    }
+                } else if let Some(index) = parse(&line[..length]) {
+                    if index < count && available(index) {
+                        return Some(MenuChoice::Selected(index));
+                    }
+                }
+                console::write(b"Invalid selection; choose an available option.\r\n");
+                length = 0;
+            }
+            keyboard::KeyEvent::Byte(8 | 127) => {
+                length = length.saturating_sub(1);
+            }
+            keyboard::KeyEvent::Byte(byte @ 32..=126) if length < INPUT_LENGTH => {
+                line[length] = byte;
+                length += 1;
+                console::write(&[byte]);
+            }
+            _ => {}
+        }
+        redraw(selected, &line[..length]);
+        console::installer_input(
+            layout,
+            layout.rows.saturating_sub(4),
+            2,
+            &line[..length],
+            layout.columns.saturating_sub(4),
+        );
+    }
+}
+
+fn move_focus<Available>(
+    mut selected: usize,
+    count: usize,
+    forward: bool,
+    available: &mut Available,
+) -> usize
+where
+    Available: FnMut(usize) -> bool,
+{
+    for _ in 0..count {
+        selected = if forward {
+            (selected + 1) % count
+        } else {
+            (selected + count - 1) % count
+        };
+        if available(selected) {
+            break;
+        }
+    }
+    selected
+}
+
+fn parse_installation_mode(bytes: &[u8]) -> Option<usize> {
+    if bytes.eq_ignore_ascii_case(b"partition") || bytes.eq_ignore_ascii_case(b"p") || bytes == b"1"
+    {
+        Some(0)
+    } else if bytes.eq_ignore_ascii_case(b"disk")
+        || bytes.eq_ignore_ascii_case(b"d")
+        || bytes == b"2"
+    {
+        Some(1)
+    } else {
+        None
+    }
+}
+
+fn ui_heading(layout: console::InstallerLayout, title: &[u8], subtitle: &[u8]) {
+    console::installer_clear(layout);
+    let mut writer = console::InstallerWriter::new(layout, 0, 2, console::InstallerStyle::Selected);
+    writer.text(title);
+    writer = console::InstallerWriter::new(layout, 2, 2, console::InstallerStyle::Dim);
+    writer.text(subtitle);
+}
+
+fn ui_capacity(writer: &mut console::InstallerWriter, sectors: u64) {
+    const MIB: u64 = 1024 * 1024;
+    const GIB: u64 = 1024 * MIB;
+    let bytes = sectors.saturating_mul(SECTOR_SIZE as u64);
+    if bytes >= GIB {
+        writer.number(bytes / GIB);
+        writer.text(b".");
+        writer.number((bytes % GIB) * 10 / GIB);
+        writer.text(b" GiB");
+    } else {
+        writer.number(bytes.div_ceil(MIB).max(1));
+        writer.text(b" MiB");
+    }
+}
+
+fn visible_window(selected: usize, count: usize, visible: usize) -> usize {
+    if visible == 0 || count <= visible {
+        0
+    } else {
+        selected.min(count - visible)
+    }
+}
+
+fn draw_disk_page(
+    layout: console::InstallerLayout,
+    entries: &[DiskEntry],
+    selected: usize,
+    _line: &[u8],
+) {
+    ui_heading(
+        layout,
+        b"Select target disk",
+        b"Choose a separate non-system disk. Protected disks cannot be selected.",
+    );
+    let mut header = console::InstallerWriter::new(layout, 4, 4, console::InstallerStyle::Dim);
+    header.text(b"DISK   CAPACITY    TABLE     STATUS");
+    let visible = layout.rows.saturating_sub(11).max(1);
+    let start = visible_window(selected, entries.len(), visible);
+    for (row, entry) in entries.iter().enumerate().skip(start).take(visible) {
+        let screen_row = 6 + row;
+        if row == selected {
+            console::installer_highlight(layout, screen_row, layout.columns.saturating_sub(4));
+        }
+        let mut writer =
+            console::InstallerWriter::new(layout, screen_row, 6, console::InstallerStyle::Normal);
+        writer.number(entry.disk.number as u64);
+        writer.text(b"     ");
+        ui_capacity(&mut writer, entry.disk.media.last_block.saturating_add(1));
+        writer.text(b"      ");
+        writer.text(match entry.table {
+            PartitionTableState::Empty => b"empty",
+            PartitionTableState::Mbr => b"MBR",
+            PartitionTableState::Gpt => b"GPT",
+            PartitionTableState::Invalid | PartitionTableState::Unreadable => b"unknown",
+        });
+        writer.text(b"      ");
+        if let Some(reason) = entry.rejection {
+            writer.style(console::InstallerStyle::Error);
+            writer.text(reason.as_bytes());
+        } else if entry.system_esp {
+            writer.style(console::InstallerStyle::Warning);
+            writer.text(b"EFI partition mode only");
+        } else {
+            writer.style(console::InstallerStyle::Success);
+            writer.text(b"available");
+        }
+    }
+    console::installer_footer(
+        layout,
+        b"[ Esc ] Cancel",
+        b"[ Up/Down ] Select  [ Enter ] Continue",
+    );
+}
+
+fn draw_mode_page(
+    layout: console::InstallerLayout,
+    disk: DiskEntry,
+    selected: usize,
+    _line: &[u8],
+) {
+    ui_heading(
+        layout,
+        b"Storage configuration",
+        b"Choose how LibraryOS should use the selected disk.",
+    );
+    let mut summary = console::InstallerWriter::new(layout, 4, 4, console::InstallerStyle::Normal);
+    summary.text(b"Disk ");
+    summary.number(disk.disk.number as u64);
+    summary.text(b"  ");
+    ui_capacity(&mut summary, disk.disk.media.last_block.saturating_add(1));
+    summary.text(b"  ");
+    summary.text(match disk.table {
+        PartitionTableState::Empty => b"empty",
+        PartitionTableState::Mbr => b"MBR",
+        PartitionTableState::Gpt => b"GPT",
+        PartitionTableState::Invalid | PartitionTableState::Unreadable => b"unknown",
+    });
+
+    for (index, row) in [7usize, 11].into_iter().enumerate() {
+        if index == selected {
+            console::installer_highlight(layout, row, layout.columns.saturating_sub(4));
+        }
+        let mut writer =
+            console::InstallerWriter::new(layout, row, 6, console::InstallerStyle::Selected);
+        writer.text(if index == selected { b"[X] " } else { b"[ ] " });
+        writer.text(if index == 0 {
+            b"EFI partition"
+        } else {
+            b"Entire disk"
+        });
+        let mut description =
+            console::InstallerWriter::new(layout, row + 1, 10, console::InstallerStyle::Dim);
+        if index == 0 {
+            description.text(b"Keep the partition table and all other partitions (recommended)");
+        } else if disk.protected || disk.system_esp {
+            description.style(console::InstallerStyle::Warning);
+            description.text(b"Unavailable: this is the current boot or system EFI disk");
+        } else {
+            description.text(b"Erase all partitions and data; create a new 64 MiB FAT32 ESP");
+        }
+    }
+    console::installer_footer(
+        layout,
+        b"[ Esc ] Back",
+        b"[ Up/Down ] Choose  [ Space ] Toggle  [ Enter ] Continue",
+    );
+}
+
+fn draw_volume_page(
+    layout: console::InstallerLayout,
+    report: VolumeDiskReport,
+    entries: &[VolumeEntry],
+    selected: usize,
+    _line: &[u8],
+) {
+    ui_heading(
+        layout,
+        b"Select EFI partition",
+        b"Only the selected EFI partition will be formatted. Other partitions stay unchanged.",
+    );
+    let mut summary = console::InstallerWriter::new(layout, 4, 4, console::InstallerStyle::Normal);
+    summary.text(b"Disk ");
+    summary.number(report.disk.number as u64);
+    summary.text(b"  ");
+    if let Some(table) = report.table {
+        summary.text(match table {
+            PartitionTable::Gpt => b"GPT",
+            PartitionTable::Mbr => b"MBR",
+        });
+        summary.text(b"  ");
+    }
+    summary.number(report.eligible as u64);
+    summary.text(b" installable EFI partition(s)");
+    if let Some(reason) = report.rejection {
+        summary.style(console::InstallerStyle::Warning);
+        summary.text(b"  ");
+        summary.text(reason.as_bytes());
+    }
+
+    let mut header = console::InstallerWriter::new(layout, 6, 4, console::InstallerStyle::Dim);
+    header.text(b"PARTITION   TABLE   CAPACITY    STATUS");
+    let visible = layout.rows.saturating_sub(13).max(1);
+    let start = visible_window(selected, entries.len(), visible);
+    for (row, entry) in entries.iter().enumerate().skip(start).take(visible) {
+        let screen_row = 8 + row;
+        if row == selected {
+            console::installer_highlight(layout, screen_row, layout.columns.saturating_sub(4));
+        }
+        let mut writer =
+            console::InstallerWriter::new(layout, screen_row, 6, console::InstallerStyle::Normal);
+        writer.number(entry.volume.partition as u64);
+        writer.text(b"          ");
+        writer.text(match entry.volume.table {
+            PartitionTable::Gpt => b"GPT",
+            PartitionTable::Mbr => b"MBR",
+        });
+        writer.text(b"      ");
+        ui_capacity(&mut writer, entry.volume.sectors);
+        writer.text(b"      ");
+        if let Some(reason) = entry.rejection {
+            writer.style(console::InstallerStyle::Warning);
+            writer.text(reason.as_bytes());
+        } else {
+            writer.style(console::InstallerStyle::Success);
+            writer.text(match entry.state {
+                Fat32State::Empty => b"empty - selectable",
+                Fat32State::Unformatted => b"unformatted - will be formatted",
+                Fat32State::NonEmpty => b"contains data - will be formatted",
+                Fat32State::LibraryOS => b"LibraryOS - will be reinstalled",
+                Fat32State::Windows => b"protected",
+                Fat32State::Invalid => b"protected",
+                Fat32State::Unreadable => b"protected",
+            });
+        }
+    }
+    console::installer_footer(
+        layout,
+        b"[ Esc ] Back",
+        b"[ Up/Down ] Select  [ Enter ] Continue",
+    );
+}
+
+fn draw_disk_review(layout: console::InstallerLayout, selected: DiskEntry, _line: &[u8]) {
+    ui_heading(
+        layout,
+        b"Review and confirm",
+        b"Check the target carefully. Nothing is written until confirmation matches exactly.",
+    );
+    let mut writer = console::InstallerWriter::new(layout, 4, 4, console::InstallerStyle::Normal);
+    writer.text(b"Target disk: ");
+    writer.number(selected.disk.number as u64);
+    writer.text(b"  ");
+    ui_capacity(
+        &mut writer,
+        selected.disk.media.last_block.saturating_add(1),
+    );
+    writer.text(b"  ");
+    writer.text(match selected.table {
+        PartitionTableState::Empty => b"empty",
+        PartitionTableState::Mbr => b"MBR",
+        PartitionTableState::Gpt => b"GPT",
+        PartitionTableState::Invalid | PartitionTableState::Unreadable => b"unknown",
+    });
+    let mut layout_writer =
+        console::InstallerWriter::new(layout, 6, 4, console::InstallerStyle::Normal);
+    layout_writer.text(b"New layout: MBR + 64 MiB FAT32 EFI System Partition");
+    let mut warning = console::InstallerWriter::new(layout, 8, 4, console::InstallerStyle::Warning);
+    warning.text(b"All existing partitions and data on this disk will be destroyed.");
+    if selected.table == PartitionTableState::Gpt {
+        console::InstallerWriter::new(layout, 9, 4, console::InstallerStyle::Warning)
+            .text(b"Existing GPT metadata will be removed.");
+    }
+    let mut prompt = console::InstallerWriter::new(
+        layout,
+        layout.rows.saturating_sub(6),
+        2,
+        console::InstallerStyle::Selected,
+    );
+    prompt.text(b"Type ERASE DISK ");
+    prompt.number(selected.disk.number as u64);
+    prompt.text(b" exactly to confirm:");
+    console::installer_footer(layout, b"[ Esc ] Cancel", b"[ Enter ] Confirm");
+}
+
+fn draw_volume_review(layout: console::InstallerLayout, selected: VolumeEntry, _line: &[u8]) {
+    ui_heading(
+        layout,
+        b"Review and confirm",
+        b"Only this EFI partition will be formatted. Nothing is written before confirmation.",
+    );
+    let mut writer = console::InstallerWriter::new(layout, 4, 4, console::InstallerStyle::Normal);
+    writer.text(b"Target: disk ");
+    writer.number(selected.volume.disk.number as u64);
+    writer.text(b", partition ");
+    writer.number(selected.volume.partition as u64);
+    writer.text(b"  ");
+    writer.text(match selected.volume.table {
+        PartitionTable::Gpt => b"GPT",
+        PartitionTable::Mbr => b"MBR",
+    });
+    writer.text(b"  ");
+    ui_capacity(&mut writer, selected.volume.sectors);
+    let mut status = console::InstallerWriter::new(layout, 6, 4, console::InstallerStyle::Normal);
+    status.text(b"Filesystem: ");
+    status.text(match selected.state {
+        Fat32State::Empty => b"empty",
+        Fat32State::Unformatted => b"unformatted",
+        Fat32State::NonEmpty => b"contains data",
+        Fat32State::LibraryOS => b"existing LibraryOS",
+        Fat32State::Windows => b"protected Windows EFI",
+        Fat32State::Invalid => b"invalid",
+        Fat32State::Unreadable => b"unreadable",
+    });
+    if selected.state != Fat32State::Empty {
+        let mut warning =
+            console::InstallerWriter::new(layout, 8, 4, console::InstallerStyle::Warning);
+        warning.text(b"All files on this partition will be lost.");
+    }
+    let mut prompt = console::InstallerWriter::new(
+        layout,
+        layout.rows.saturating_sub(6),
+        2,
+        console::InstallerStyle::Selected,
+    );
+    prompt.text(b"Type ERASE DISK ");
+    prompt.number(selected.volume.disk.number as u64);
+    prompt.text(b" PARTITION ");
+    prompt.number(selected.volume.partition as u64);
+    prompt.text(b" exactly to confirm:");
+    console::installer_footer(layout, b"[ Esc ] Cancel", b"[ Enter ] Confirm");
+}
+
+fn draw_progress(layout: console::InstallerLayout, stage: &[u8]) {
+    ui_heading(
+        layout,
+        b"Installing LibraryOS",
+        b"Please keep the system powered on until installation finishes.",
+    );
+    let mut writer = console::InstallerWriter::new(layout, 6, 4, console::InstallerStyle::Success);
+    writer.text(b"> ");
+    writer.text(stage);
+    console::installer_footer(
+        layout,
+        b"Do not remove the target disk",
+        b"Installation in progress",
+    );
+}
+
+fn draw_completion(layout: console::InstallerLayout, disk: usize, partition: Option<usize>) {
+    ui_heading(
+        layout,
+        b"Installation complete",
+        b"LibraryOS was installed successfully.",
+    );
+    let mut writer = console::InstallerWriter::new(layout, 5, 4, console::InstallerStyle::Success);
+    writer.text(b"Target: disk ");
+    writer.number(disk as u64);
+    if let Some(partition) = partition {
+        writer.text(b", partition ");
+        writer.number(partition as u64);
+    }
+    let mut instructions =
+        console::InstallerWriter::new(layout, 8, 4, console::InstallerStyle::Normal);
+    instructions.text(b"Remove the installation media and boot from the target disk.");
+    console::InstallerWriter::new(layout, 10, 4, console::InstallerStyle::Normal)
+        .text(b"The target starts in the live UEFI shell; run-init enters kernel mode.");
+    console::installer_footer(layout, b"[ Enter ] Return to shell", b"Done");
 }
 
 fn enumerate_disks(context: LiveContext) -> Result<([DiskEntry; MAX_DISKS], usize), &'static str> {
@@ -1819,50 +2490,6 @@ fn input_buffer() -> &'static [u8; INPUT_LENGTH] {
     unsafe { &*(&raw const INPUT_BUFFER) }
 }
 
-fn read_line(con_in: *mut SimpleTextInputProtocol) -> Option<usize> {
-    let mut keyboard = keyboard::Keyboard::new();
-    if con_in.is_null() {
-        keyboard.init();
-    }
-    let buffer = unsafe { &mut *(&raw mut INPUT_BUFFER) };
-    buffer.fill(0);
-    let mut length = 0usize;
-    loop {
-        let byte = if con_in.is_null() {
-            keyboard.poll().or_else(console::serial_read_byte)
-        } else {
-            keyboard
-                .poll_uefi(con_in)
-                .or_else(console::serial_read_byte)
-        };
-        let Some(byte) = byte else {
-            continue;
-        };
-        match byte {
-            b'\r' | b'\n' => {
-                console::write(b"\r\n");
-                return Some(length);
-            }
-            3 => {
-                console::write(b"^C\r\n");
-                return None;
-            }
-            8 | 127 => {
-                if length != 0 {
-                    length -= 1;
-                    console::write(b"\x08 \x08");
-                }
-            }
-            32..=126 if length < INPUT_LENGTH => {
-                buffer[length] = byte;
-                length += 1;
-                console::write(&[byte]);
-            }
-            _ => {}
-        }
-    }
-}
-
 fn parse_number(bytes: &[u8]) -> Option<usize> {
     if bytes.is_empty() {
         return None;
@@ -2019,7 +2646,9 @@ fn write_installation(
     layout: FatLayout,
     plan: &Plan,
     gpt_cleanup: Option<GptCleanup>,
+    mut progress: impl FnMut(&'static [u8]),
 ) -> Result<(), &'static str> {
+    progress(b"Writing FAT32 boot sector");
     let mut sector = [0u8; SECTOR_SIZE];
     build_bpb(&mut sector, target.start_lba, target.sectors, layout);
     write_sector(target.disk, target.start_lba, &sector)?;
@@ -2027,6 +2656,7 @@ fn write_installation(
         return Err("target volume did not retain the EFI filesystem");
     }
 
+    progress(b"Writing FAT32 metadata");
     let mut fsinfo = [0u8; SECTOR_SIZE];
     build_fsinfo(plan, layout, &mut fsinfo);
     write_sector(
@@ -2045,7 +2675,9 @@ fn write_installation(
         &fsinfo,
     )?;
 
+    progress(b"Writing FAT tables");
     write_fat(target, layout, plan)?;
+    progress(b"Writing EFI directories");
     for cluster in FAT_ROOT_CLUSTER..=FAT_LIBOS_CLUSTER + FAT_LIBOS_DIRECTORY_CLUSTERS - 1 {
         for index in 0..FAT_SECTORS_PER_CLUSTER {
             build_directory_sector(plan, cluster, index, &mut sector);
@@ -2056,15 +2688,19 @@ fn write_installation(
             )?;
         }
     }
+    progress(b"Copying LibraryOS boot files");
     for file in &plan.files[..plan.count] {
         write_file(target, layout, *file)?;
     }
+    progress(b"Flushing target disk");
     flush(target.disk)?;
 
     if target.whole_disk {
         if let Some(cleanup) = gpt_cleanup {
+            progress(b"Removing old GPT metadata");
             clear_gpt_metadata(target.disk, cleanup)?;
         }
+        progress(b"Writing MBR partition table");
         build_mbr(&mut sector);
         write_sector(target.disk, 0, &sector)?;
         flush(target.disk)?;
@@ -2072,6 +2708,7 @@ fn write_installation(
             return Err("target disk did not retain the partition table");
         }
     }
+    progress(b"Verifying installation");
     Ok(())
 }
 
@@ -2513,13 +3150,13 @@ mod tests {
         build_bpb, build_directory_sector, build_fat_sector, build_fsinfo, build_mbr,
         classify_partition_table, clear_gpt_metadata, confirmation_matches, crc32,
         fat32_volume_state, fat_layout, fat_name, is_libraryos_volume, mbr_partition,
-        mbr_partition_overlaps, media_rejection, parse_fat32_geometry, parse_gpt_disk,
-        parse_number, partition_bounds_valid, partition_table_is_empty, protective_mbr_valid,
-        put_fat_entry, put_u16, put_u32, volume_confirmation_matches, Disk, Fat32State,
-        PartitionTableState, Plan, DISK_SECTORS, EMPTY_DISK, FAT_BACKUP_SECTOR,
-        FAT_DIRECTORY_CLUSTERS, FAT_FSINFO_SECTOR, FAT_LIBOS_CLUSTER, FAT_RESERVED_SECTORS,
-        FAT_ROOT_CLUSTER, GPT_EFI_SYSTEM_TYPE, MAX_GPT_PARTITIONS, PARTITION_LBA,
-        PARTITION_SECTORS, SECTOR_SIZE,
+        mbr_partition_overlaps, media_rejection, move_focus, parse_fat32_geometry, parse_gpt_disk,
+        parse_installation_mode, parse_number, partition_bounds_valid, partition_table_is_empty,
+        protective_mbr_valid, put_fat_entry, put_u16, put_u32, volume_confirmation_matches, Disk,
+        Fat32State, InstallerInput, PartitionTableState, Plan, DISK_SECTORS, EMPTY_DISK,
+        FAT_BACKUP_SECTOR, FAT_DIRECTORY_CLUSTERS, FAT_FSINFO_SECTOR, FAT_LIBOS_CLUSTER,
+        FAT_RESERVED_SECTORS, FAT_ROOT_CLUSTER, GPT_EFI_SYSTEM_TYPE, MAX_GPT_PARTITIONS,
+        PARTITION_LBA, PARTITION_SECTORS, SECTOR_SIZE,
     };
     use crate::uefi::{BlockIoMedia, BlockIoProtocol, EFI_ERROR, EFI_SUCCESS};
     use std::collections::HashMap;
@@ -3245,6 +3882,50 @@ mod tests {
             PARTITION_LBA as u64 + PARTITION_SECTORS as u64
         );
         assert!(test_layout().data_start_sector < PARTITION_SECTORS);
+    }
+
+    #[test]
+    fn serial_menu_keeps_numeric_and_text_choices() {
+        for (text, expected) in [
+            (&b"1"[..], Some(0)),
+            (&b"partition"[..], Some(0)),
+            (&b"P"[..], Some(0)),
+            (&b"2"[..], Some(1)),
+            (&b"disk"[..], Some(1)),
+            (&b"D"[..], Some(1)),
+            (&b"other"[..], None),
+        ] {
+            assert_eq!(parse_installation_mode(text), expected);
+        }
+    }
+
+    #[test]
+    fn focus_movement_skips_unavailable_options() {
+        let mut available = |index| index != 1;
+        assert_eq!(move_focus(0, 3, true, &mut available), 2);
+        assert_eq!(move_focus(0, 3, false, &mut available), 2);
+        assert_eq!(move_focus(1, 3, true, &mut available), 2);
+    }
+
+    #[test]
+    fn serial_arrow_sequences_do_not_cancel_the_installer() {
+        let mut input = InstallerInput::new(core::ptr::null_mut());
+        assert_eq!(input.decode_serial(0x1b), None);
+        assert_eq!(input.decode_serial(b'['), None);
+        assert_eq!(
+            input.decode_serial(b'A'),
+            Some(crate::keyboard::KeyEvent::Up)
+        );
+        assert_eq!(input.decode_serial(0x1b), None);
+        assert_eq!(input.decode_serial(b'['), None);
+        assert_eq!(
+            input.decode_serial(b'B'),
+            Some(crate::keyboard::KeyEvent::Down)
+        );
+        assert_eq!(
+            input.decode_serial(b'7'),
+            Some(crate::keyboard::KeyEvent::Byte(b'7'))
+        );
     }
 
     #[test]

@@ -1,6 +1,52 @@
 #![allow(dead_code)]
 
+mod arch {
+    pub mod x86_64 {
+        pub unsafe fn pause() {}
+    }
+}
+
 mod console {
+    #[derive(Clone, Copy)]
+    pub struct InstallerLayout {
+        pub left: usize,
+        pub top: usize,
+        pub columns: usize,
+        pub rows: usize,
+        pub cell_width: usize,
+        pub cell_height: usize,
+        pub visible: bool,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum InstallerStyle {
+        Normal,
+        Dim,
+        Selected,
+        Warning,
+        Error,
+        Success,
+    }
+
+    pub struct InstallerWriter;
+
+    impl InstallerWriter {
+        pub fn new(
+            _layout: InstallerLayout,
+            _row: usize,
+            _column: usize,
+            _style: InstallerStyle,
+        ) -> Self {
+            Self
+        }
+
+        pub fn style(&mut self, _style: InstallerStyle) {}
+
+        pub fn text(&mut self, _bytes: &[u8]) {}
+
+        pub fn number(&mut self, _value: u64) {}
+    }
+
     pub fn write(_bytes: &[u8]) {}
 
     pub fn write_number(_value: u64) {}
@@ -8,9 +54,59 @@ mod console {
     pub fn serial_read_byte() -> Option<u8> {
         None
     }
+
+    pub fn installer_begin(_title: &[u8]) -> InstallerLayout {
+        InstallerLayout {
+            left: 0,
+            top: 0,
+            columns: 80,
+            rows: 25,
+            cell_width: 14,
+            cell_height: 20,
+            visible: false,
+        }
+    }
+
+    pub fn installer_end() {}
+
+    pub fn installer_clear(_layout: InstallerLayout) {}
+
+    pub fn installer_highlight(_layout: InstallerLayout, _row: usize, _columns: usize) {}
+
+    pub fn installer_text(
+        _layout: InstallerLayout,
+        _row: usize,
+        _column: usize,
+        _bytes: &[u8],
+        _style: InstallerStyle,
+    ) {
+    }
+
+    pub fn installer_input(
+        _layout: InstallerLayout,
+        _row: usize,
+        _column: usize,
+        _bytes: &[u8],
+        _columns: usize,
+    ) {
+    }
+
+    pub fn installer_footer(_layout: InstallerLayout, _left: &[u8], _right: &[u8]) {}
 }
 
 mod keyboard {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum KeyEvent {
+        Byte(u8),
+        Up,
+        Down,
+        Left,
+        Right,
+        Home,
+        End,
+        Escape,
+    }
+
     pub struct Keyboard;
 
     impl Keyboard {
@@ -25,6 +121,17 @@ mod keyboard {
         }
 
         pub fn poll(&mut self) -> Option<u8> {
+            None
+        }
+
+        pub fn poll_event_uefi(
+            &mut self,
+            _protocol: *mut crate::uefi::SimpleTextInputProtocol,
+        ) -> Option<KeyEvent> {
+            None
+        }
+
+        pub fn poll_event(&mut self) -> Option<KeyEvent> {
             None
         }
     }

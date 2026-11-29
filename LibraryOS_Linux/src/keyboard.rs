@@ -1,5 +1,5 @@
 use crate::arch::x86_64;
-use crate::uefi::{InputKey, SimpleTextInputProtocol, EFI_NOT_READY, EFI_SUCCESS};
+use crate::uefi::{InputKey, SimpleTextInputProtocol, EFI_SUCCESS};
 
 const STATUS_PORT: u16 = 0x64;
 const DATA_PORT: u16 = 0x60;
@@ -21,6 +21,18 @@ const POLL_LIMIT: usize = 100_000;
 
 const DIGITS: &[u8; 10] = b"1234567890";
 const SHIFTED_DIGITS: &[u8; 10] = b"!@#$%^&*()";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyEvent {
+    Byte(u8),
+    Up,
+    Down,
+    Left,
+    Right,
+    Home,
+    End,
+    Escape,
+}
 
 pub struct Keyboard {
     shift: bool,
@@ -59,6 +71,13 @@ impl Keyboard {
     }
 
     pub fn poll_uefi(&mut self, protocol: *mut SimpleTextInputProtocol) -> Option<u8> {
+        match self.poll_event_uefi(protocol) {
+            Some(KeyEvent::Byte(byte)) => Some(byte),
+            _ => None,
+        }
+    }
+
+    pub fn poll_event_uefi(&mut self, protocol: *mut SimpleTextInputProtocol) -> Option<KeyEvent> {
         if protocol.is_null() {
             return None;
         }
@@ -67,9 +86,24 @@ impl Keyboard {
             unicode_char: 0,
         };
         let status = unsafe { ((*protocol).read_key_stroke)(protocol, &mut key) };
-        match status {
-            EFI_SUCCESS => Self::decode_uefi_key(key),
-            EFI_NOT_READY => None,
+        if status != EFI_SUCCESS {
+            return None;
+        }
+        Self::decode_uefi_event(key)
+    }
+
+    fn decode_uefi_event(key: InputKey) -> Option<KeyEvent> {
+        if key.unicode_char != 0 {
+            return Self::decode_uefi_key(key).map(KeyEvent::Byte);
+        }
+        match key.scan_code {
+            1 => Some(KeyEvent::Up),
+            2 => Some(KeyEvent::Down),
+            3 => Some(KeyEvent::Right),
+            4 => Some(KeyEvent::Left),
+            5 => Some(KeyEvent::Home),
+            6 => Some(KeyEvent::End),
+            22 => Some(KeyEvent::Escape),
             _ => None,
         }
     }
@@ -85,13 +119,20 @@ impl Keyboard {
             _ => return None,
         };
         match byte {
-            0x03 | 0x08 | 0x09 | 0x0d => Some(byte),
+            0x03 | 0x08 | 0x09 | 0x0d | 0x1b => Some(byte),
             0x20..=0x7e => Some(byte),
             _ => None,
         }
     }
 
     pub fn poll(&mut self) -> Option<u8> {
+        match self.poll_event() {
+            Some(KeyEvent::Byte(byte)) => Some(byte),
+            _ => None,
+        }
+    }
+
+    pub fn poll_event(&mut self) -> Option<KeyEvent> {
         for _ in 0..32 {
             let status = unsafe { x86_64::inb(STATUS_PORT) };
             if status & OUTPUT_FULL == 0 {
@@ -101,14 +142,26 @@ impl Keyboard {
                 unsafe { x86_64::inb(DATA_PORT) };
                 continue;
             }
-            if let Some(byte) = self.decode(unsafe { x86_64::inb(DATA_PORT) }) {
-                return Some(byte);
+            if let Some(event) = self.decode_event(unsafe { x86_64::inb(DATA_PORT) }) {
+                return Some(event);
             }
         }
         None
     }
 
+    fn decode_event(&mut self, code: u8) -> Option<KeyEvent> {
+        self.decode_key(code)
+    }
+
+    #[cfg(test)]
     fn decode(&mut self, code: u8) -> Option<u8> {
+        match self.decode_key(code) {
+            Some(KeyEvent::Byte(byte)) => Some(byte),
+            _ => None,
+        }
+    }
+
+    fn decode_key(&mut self, code: u8) -> Option<KeyEvent> {
         if code == 0xe0 || code == 0xe1 {
             self.extended = true;
             return None;
@@ -123,7 +176,17 @@ impl Keyboard {
             return None;
         }
         if extended {
-            return (code == 0x1c).then_some(b'\r');
+            return match code {
+                0x48 => Some(KeyEvent::Up),
+                0x50 => Some(KeyEvent::Down),
+                0x4b => Some(KeyEvent::Left),
+                0x4d => Some(KeyEvent::Right),
+                0x47 => Some(KeyEvent::Home),
+                0x4f => Some(KeyEvent::End),
+                0x1c => Some(KeyEvent::Byte(b'\r')),
+                0x01 => Some(KeyEvent::Escape),
+                _ => None,
+            };
         }
 
         match code {
@@ -139,11 +202,12 @@ impl Keyboard {
                 self.caps_lock = !self.caps_lock;
                 None
             }
-            0x1c => Some(b'\r'),
-            0x0e => Some(8),
-            0x0f => Some(b'\t'),
-            _ if self.control => (code == 0x2e).then_some(3),
-            _ => map_code(code, self.shift, self.caps_lock),
+            0x1c => Some(KeyEvent::Byte(b'\r')),
+            0x0e => Some(KeyEvent::Byte(8)),
+            0x0f => Some(KeyEvent::Byte(b'\t')),
+            0x01 => Some(KeyEvent::Escape),
+            _ if self.control => (code == 0x2e).then_some(KeyEvent::Byte(3)),
+            _ => map_code(code, self.shift, self.caps_lock).map(KeyEvent::Byte),
         }
     }
 }
@@ -271,7 +335,7 @@ fn wait_for_input() -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{InputKey, Keyboard};
+    use super::{InputKey, KeyEvent, Keyboard};
 
     #[test]
     fn uefi_printable_ascii_is_preserved() {
@@ -369,11 +433,31 @@ mod tests {
     }
 
     #[test]
-    fn extended_sequences_are_ignored() {
+    fn extended_navigation_keys_are_decoded() {
         let mut keyboard = Keyboard::new();
-        assert_eq!(keyboard.decode(0xe0), None);
-        assert_eq!(keyboard.decode(0x48), None);
-        assert_eq!(keyboard.decode(0xe0), None);
-        assert_eq!(keyboard.decode(0x1c), Some(b'\r'));
+        assert_eq!(keyboard.decode_event(0xe0), None);
+        assert_eq!(keyboard.decode_event(0x48), Some(KeyEvent::Up));
+        assert_eq!(keyboard.decode_event(0xe0), None);
+        assert_eq!(keyboard.decode_event(0x50), Some(KeyEvent::Down));
+        assert_eq!(keyboard.decode_event(0xe0), None);
+        assert_eq!(keyboard.decode_event(0x1c), Some(KeyEvent::Byte(b'\r')));
+    }
+
+    #[test]
+    fn uefi_scan_codes_navigate_the_installer() {
+        assert_eq!(
+            Keyboard::decode_uefi_event(InputKey {
+                scan_code: 1,
+                unicode_char: 0,
+            }),
+            Some(KeyEvent::Up)
+        );
+        assert_eq!(
+            Keyboard::decode_uefi_event(InputKey {
+                scan_code: 2,
+                unicode_char: 0,
+            }),
+            Some(KeyEvent::Down)
+        );
     }
 }

@@ -129,7 +129,9 @@ bash build.sh
 
 ## 從 live 系統安裝到磁碟區或磁碟
 
-`build/LibraryOS.img` 與 `build/LibraryOS.iso` 首次開機都會進入 **live UEFI shell**，不會自動執行 `/init`。在 `libraryos>` 提示字元輸入 `install`。精靈仿照 Ubuntu Server，先選磁碟，再選安裝方式；確認前不會寫入目標：
+`build/LibraryOS.img` 與 `build/LibraryOS.iso` 首次開機都會進入 **live UEFI shell**，不會自動執行 `/init`。在 `libraryos>` 提示字元輸入 `install`，會開啟 Ubuntu Server 風格的全螢幕安裝介面：橘色標題列、黑色背景、抗鋸齒 ASCII 文字、狀態色彩、選項列、input box 與底部快捷鍵提示。介面依 GOP 解析度調整欄位，不使用 cell buffer，也不會改變正常 shell 的字型與配色。
+
+安裝流程分成獨立的磁碟、儲存方式、EFI 分割區、review、進度與完成頁面。確認前不會寫入目標：
 
 ```text
 libraryos> install
@@ -143,6 +145,15 @@ Select disk number, or type cancel: 1
 [2] Entire disk      Erase all partitions (advanced)
 Select installation type [1]: 1
 ```
+
+鍵盤操作：
+
+- `Up` / `Down`：移動選項；不可用的項目會跳過。
+- `Enter`：確認目前選項；輸入方塊則用來提交確認文字。
+- `Space`：在 EFI partition 與 Entire disk 之間切換。
+- `Esc`：在儲存方式或分割區頁返回上一頁；在磁碟選擇或 review 頁取消。
+- `Ctrl-C` 或輸入 `cancel`：取消整個 `install`。
+- serial 自動化仍可用數字、`partition` / `p`、`disk` / `d`、`cancel`，以及 ANSI `ESC [ A/B/C/D/H/F` 方向鍵序列；UEFI 鍵盤優先，serial 作為 fallback。
 
 ### 安裝到既有 EFI 分割區
 
@@ -200,6 +211,8 @@ LibraryOS: installation complete
 - `install` 會列出偵測結果與拒絕原因；LibraryOS 開機媒體及裝有 LibraryOS 的來源磁碟會受到保護。**永遠不要選擇 Windows 系統碟或開機碟。**
 - EFI partition 模式必須輸入完全相符的 `ERASE DISK <磁碟編號> PARTITION <分割區編號>`；Disk mode 必須輸入 `ERASE DISK <磁碟編號>`。輸入 `cancel` 或不符的確認文字會取消，尚未寫入任何資料。
 - 安裝後會讀回檢查 ESP boot sector；Disk mode 另外讀回檢查新建的 MBR，並在清除 GPT metadata 後逐 sector 驗證。firmware 回報 `EFI_UNSUPPORTED` 的 flush 仍視為完成，其他寫入錯誤會停止安裝。
+
+進度頁只顯示實際執行中的階段，包含 FAT32 boot sector／metadata、FAT tables、EFI directories、boot files 複製、flush、GPT metadata 清除、MBR 寫入與讀回驗證。完成後會顯示 Installation complete，並等待 `Enter`、`Esc` 或 `Ctrl-C` 才返回 shell；serial 仍保留 `LibraryOS: installation complete` 標記供自動化使用。
 
 完成後移除安裝媒體，從 UEFI 開機選單選擇目標 EFI 磁碟區；目標同樣會先進入 live shell，輸入 `run-init` 才離開 UEFI、執行 `/init` 並進入核心 shell。安裝器寫入標準 fallback path `\EFI\BOOT\BOOTX64.EFI`，但不建立 UEFI `Boot####` variable；若主機韌體沒有自動列出 target，請在 firmware setup 中手動選擇該 EFI 檔案。兩種模式都會複製 `/EFI/BOOT/BOOTX64.EFI`、`/LIBOS/INIT` 及 `/LIBOS` 中的 shared libraries。
 
