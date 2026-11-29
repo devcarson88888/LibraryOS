@@ -183,7 +183,7 @@ fn confirmation_matches(target: &str, provided: &str) -> bool {
 fn write_image(source: &Path, target: &mut File) -> Result<(), String> {
     let mut source =
         File::open(source).map_err(|error| format!("cannot open {}: {error}", source.display()))?;
-    let mut buffer = [0u8; 1024 * 1024];
+    let mut buffer = [0u8; 64 * 1024];
     let mut written = 0u64;
     loop {
         let count = source
@@ -559,6 +559,22 @@ mod tests {
         fs::create_dir(directory.join("sub")).unwrap();
         assert!(copy_image(&source, &alias).is_err());
         assert_eq!(fs::read(&source).unwrap(), b"LibraryOS image");
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn write_image_copies_multiple_buffers() {
+        let directory = env::temp_dir().join(format!("libraryos-write-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        let source = directory.join("source.img");
+        let destination = directory.join("target.img");
+        let data: Vec<u8> = (0..200_000).map(|index| (index % 251) as u8).collect();
+        fs::write(&source, &data).unwrap();
+        let mut target = File::create(&destination).unwrap();
+        write_image(&source, &mut target).unwrap();
+        drop(target);
+        assert_eq!(fs::read(destination).unwrap(), data);
         fs::remove_dir_all(directory).unwrap();
     }
 
