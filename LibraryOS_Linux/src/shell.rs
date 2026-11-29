@@ -458,7 +458,9 @@ impl Shell {
             b"hash" => self.last_status = print_hash(arguments),
             b"install" => {
                 if trim_spaces(arguments) == b"--help" {
-                    console::write(b"install: open the LibraryOS disk installation interface\r\n");
+                    console::write(
+                        b"install: open the LibraryOS volume/disk installation interface\r\n",
+                    );
                     self.last_status = 0;
                 } else if !trim_spaces(arguments).is_empty() {
                     console::write(b"install: this command takes no arguments\r\n");
@@ -1196,7 +1198,7 @@ fn print_help() {
   eval / source / read / let / printf -v\r\n\
   umask / ulimit / times / hash\r\n\
   time                 Run a builtin; timing is unavailable\r\n\
-  install              Open the disk installation interface\r\n\
+  install              Open the volume/disk installation interface\r\n\
   run-init             Leave live mode and execute /init in kernel mode\r\n\
   clear                Clear the console\r\n\
   exit [status]        Halt the kernel; logout is an alias\r\n\
@@ -2598,7 +2600,10 @@ mod tests {
         let mut shell = Shell::new();
         assert!(shell.execute_line(b"install --help"));
         assert_eq!(shell.last_status, 0);
-        assert!(console::take_output().ends_with(b"installation interface\r\n"));
+        assert_eq!(
+            console::take_output(),
+            b"install: open the LibraryOS volume/disk installation interface\r\n"
+        );
         assert!(shell.execute_line(b"install"));
         assert_eq!(shell.last_status, 0);
         assert!(shell.execute_line(b"run-init unexpected"));

@@ -13,7 +13,6 @@ const FAT_RESERVED_SECTORS: u32 = 32;
 const FAT_COPIES: u32 = 2;
 const FAT_SECTORS_PER_CLUSTER: u32 = 1;
 const FAT_CLUSTER_BYTES: usize = SECTOR_SIZE * FAT_SECTORS_PER_CLUSTER as usize;
-const FAT_FAT_SECTORS: u32 = 1009;
 const FAT_FSINFO_SECTOR: u32 = 1;
 const FAT_BACKUP_SECTOR: u32 = 6;
 const FAT_BACKUP_FSINFO_SECTOR: u32 = 7;
@@ -23,11 +22,9 @@ const FAT_BOOT_CLUSTER: u32 = 4;
 const FAT_LIBOS_CLUSTER: u32 = 5;
 const FAT_LIBOS_DIRECTORY_CLUSTERS: u32 = 5;
 const FAT_DIRECTORY_CLUSTERS: u32 = 3 + FAT_LIBOS_DIRECTORY_CLUSTERS;
-const FAT_DATA_START_SECTOR: u32 = FAT_RESERVED_SECTORS + FAT_COPIES * FAT_FAT_SECTORS;
-const FAT_DATA_CLUSTERS: u32 =
-    (PARTITION_SECTORS - FAT_DATA_START_SECTOR) / FAT_SECTORS_PER_CLUSTER;
 const FAT_FIRST_FILE_CLUSTER: u32 = FAT_ROOT_CLUSTER + FAT_DIRECTORY_CLUSTERS;
 const MAX_DISKS: usize = 32;
+const MAX_VOLUMES: usize = MAX_DISKS * 4;
 const MAX_FILES: usize = 64;
 const INPUT_LENGTH: usize = 64;
 const IO_BUFFER_SIZE: usize = 64 * 1024;
@@ -36,6 +33,7 @@ const IO_BUFFER_SIZE: usize = 64 * 1024;
 struct AlignedBuffer([u8; IO_BUFFER_SIZE]);
 
 static mut IO_BUFFER: AlignedBuffer = AlignedBuffer([0; IO_BUFFER_SIZE]);
+static mut COMPARE_BUFFER: AlignedBuffer = AlignedBuffer([0; IO_BUFFER_SIZE]);
 static mut INPUT_BUFFER: [u8; INPUT_LENGTH] = [0; INPUT_LENGTH];
 
 #[derive(Clone, Copy)]
@@ -93,14 +91,59 @@ const EMPTY_DISK: Disk = Disk {
 };
 
 #[derive(Clone, Copy)]
+struct Target {
+    disk: Disk,
+    start_lba: u64,
+    sectors: u64,
+    whole_disk: bool,
+}
+
+#[derive(Clone, Copy)]
+struct Volume {
+    number: usize,
+    disk: Disk,
+    partition: usize,
+    start_lba: u64,
+    sectors: u64,
+}
+
+const EMPTY_VOLUME: Volume = Volume {
+    number: 0,
+    disk: EMPTY_DISK,
+    partition: 0,
+    start_lba: 0,
+    sectors: 0,
+};
+
+#[derive(Clone, Copy)]
+struct VolumeEntry {
+    volume: Volume,
+    rejection: Option<&'static str>,
+}
+
+const EMPTY_VOLUME_ENTRY: VolumeEntry = VolumeEntry {
+    volume: EMPTY_VOLUME,
+    rejection: Some("unavailable"),
+};
+
+#[derive(Clone, Copy)]
+struct FatLayout {
+    fat_sectors: u32,
+    data_start_sector: u32,
+    data_clusters: u32,
+}
+
+#[derive(Clone, Copy)]
 struct DiskEntry {
     disk: Disk,
     rejection: Option<&'static str>,
+    protected: bool,
 }
 
 const EMPTY_DISK_ENTRY: DiskEntry = DiskEntry {
     disk: EMPTY_DISK,
     rejection: Some("unavailable"),
+    protected: false,
 };
 
 pub fn run(con_in: *mut SimpleTextInputProtocol) -> i64 {
@@ -125,7 +168,36 @@ fn context() -> Option<LiveContext> {
 
 fn install(context: LiveContext, con_in: *mut SimpleTextInputProtocol) -> Result<(), &'static str> {
     console::write(b"\r\nLibraryOS installation interface\r\n");
-    console::write(b"Installs a 64 MiB FAT32 EFI System Partition on an empty disk.\r\n");
+    console::write(b"1. volume  Install to an empty EFI volume; preserve other partitions\r\n");
+    console::write(b"2. disk    Install to an empty whole disk; erase its partition table\r\n");
+    console::write(b"Select volume, disk, or cancel: ");
+    let Some(selection_length) = read_line(con_in) else {
+        return Err("cancelled");
+    };
+    let selection = &input_buffer()[..selection_length];
+    if selection.eq_ignore_ascii_case(b"cancel") {
+        return Err("cancelled");
+    }
+    if selection.eq_ignore_ascii_case(b"volume")
+        || selection.eq_ignore_ascii_case(b"v")
+        || selection == b"1"
+    {
+        install_volume(context, con_in)
+    } else if selection.eq_ignore_ascii_case(b"disk")
+        || selection.eq_ignore_ascii_case(b"d")
+        || selection == b"2"
+    {
+        install_disk(context, con_in)
+    } else {
+        Err("invalid installation mode")
+    }
+}
+
+fn install_disk(
+    context: LiveContext,
+    con_in: *mut SimpleTextInputProtocol,
+) -> Result<(), &'static str> {
+    console::write(b"Whole-disk mode creates a 64 MiB FAT32 EFI System Partition.\r\n");
     let (entries, count) = enumerate_disks(context)?;
     print_disk_report(&entries[..count]);
     let target_count = entries[..count]
@@ -136,7 +208,7 @@ fn install(context: LiveContext, con_in: *mut SimpleTextInputProtocol) -> Result
         console::write(
             b"No empty writable whole disk was found.\r\n\
              Existing system disks and the LibraryOS boot disk are never overwritten.\r\n\
-             Attach a separate blank target disk and run install again.\r\n",
+             Attach a separate blank target disk or select volume mode.\r\n",
         );
         return Err("no installation target");
     }
@@ -178,22 +250,99 @@ fn install(context: LiveContext, con_in: *mut SimpleTextInputProtocol) -> Result
     let Some(confirmation_length) = read_line(con_in) else {
         return Err("cancelled");
     };
-    let mut expected = [0u8; INPUT_LENGTH];
-    let mut expected_length = 0;
-    for &byte in b"ERASE " {
-        expected[expected_length] = byte;
-        expected_length += 1;
-    }
-    append_decimal(&mut expected, &mut expected_length, selected.number as u64);
-    if input_buffer()[..confirmation_length] != expected[..expected_length] {
+    if !confirmation_matches(
+        &input_buffer()[..confirmation_length],
+        b"ERASE ",
+        selected.number,
+    ) {
         return Err("confirmation did not match; nothing was written");
     }
 
-    let plan = Plan::from_vfs()?;
+    let target = Target {
+        disk: selected,
+        start_lba: PARTITION_LBA as u64,
+        sectors: PARTITION_SECTORS as u64,
+        whole_disk: true,
+    };
+    let (plan, layout) = Plan::from_vfs(target.sectors)?;
     console::write(b"Installing LibraryOS...\r\n");
-    write_installation(selected, &plan)?;
+    write_installation(target, layout, &plan)?;
     console::write(b"LibraryOS: installation complete\r\n");
     console::write(b"Remove the installation media and boot from the target disk.\r\n");
+    Ok(())
+}
+
+fn install_volume(
+    context: LiveContext,
+    con_in: *mut SimpleTextInputProtocol,
+) -> Result<(), &'static str> {
+    console::write(b"Volume mode preserves the MBR and all unrelated partitions.\r\n");
+    let (disks, disk_count) = enumerate_disks(context)?;
+    let (entries, count) = enumerate_volumes(&disks[..disk_count]);
+    print_volume_report(&entries[..count]);
+    let target_count = entries[..count]
+        .iter()
+        .filter(|entry| entry.rejection.is_none())
+        .count();
+    if target_count == 0 {
+        console::write(
+            b"No empty writable EFI System volume was found.\r\n\
+             Select an existing empty FAT32 EFI partition; volumes with data are never overwritten.\r\n",
+        );
+        return Err("no installation target");
+    }
+
+    console::write(b"Available target volumes:\r\n");
+    for entry in &entries[..count] {
+        if entry.rejection.is_some() {
+            continue;
+        }
+        print_volume_summary(entry.volume);
+        console::write(b" - eligible\r\n");
+    }
+    console::write(b"Only the selected volume will be erased.\r\n");
+    console::write(b"Select a volume number, or type cancel: ");
+    let Some(selection_length) = read_line(con_in) else {
+        return Err("cancelled");
+    };
+    let selection = &input_buffer()[..selection_length];
+    if selection.eq_ignore_ascii_case(b"cancel") {
+        return Err("cancelled");
+    }
+    let selected = parse_number(selection)
+        .and_then(|number| {
+            entries[..count]
+                .iter()
+                .find(|entry| entry.rejection.is_none() && entry.volume.number == number)
+                .map(|entry| entry.volume)
+        })
+        .ok_or("invalid volume selection")?;
+
+    console::write(b"Type ERASE VOLUME ");
+    console::write_number(selected.number as u64);
+    console::write(b" exactly to confirm: ");
+    let Some(confirmation_length) = read_line(con_in) else {
+        return Err("cancelled");
+    };
+    if !confirmation_matches(
+        &input_buffer()[..confirmation_length],
+        b"ERASE VOLUME ",
+        selected.number,
+    ) {
+        return Err("confirmation did not match; nothing was written");
+    }
+
+    let target = Target {
+        disk: selected.disk,
+        start_lba: selected.start_lba,
+        sectors: selected.sectors,
+        whole_disk: false,
+    };
+    let (plan, layout) = Plan::from_vfs(target.sectors)?;
+    console::write(b"Installing LibraryOS...\r\n");
+    write_installation(target, layout, &plan)?;
+    console::write(b"LibraryOS: installation complete\r\n");
+    console::write(b"Remove the installation media and boot from the target EFI volume.\r\n");
     Ok(())
 }
 
@@ -259,7 +408,8 @@ fn enumerate_disks(context: LiveContext) -> Result<([DiskEntry; MAX_DISKS], usiz
             protocol,
             media,
         };
-        let rejection = if handle == context.source_handle || is_libraryos_boot_disk(disk) {
+        let protected = handle == context.source_handle || is_libraryos_boot_disk(disk);
+        let rejection = if protected {
             Some("LibraryOS boot media; protected")
         } else {
             media_rejection(media).or_else(|| match partition_table_state(disk) {
@@ -270,7 +420,11 @@ fn enumerate_disks(context: LiveContext) -> Result<([DiskEntry; MAX_DISKS], usiz
                 PartitionTableState::Unreadable => Some("cannot read the partition table"),
             })
         };
-        entries[count] = DiskEntry { disk, rejection };
+        entries[count] = DiskEntry {
+            disk,
+            rejection,
+            protected,
+        };
         count += 1;
     }
     unsafe {
@@ -301,6 +455,150 @@ fn print_disk_report(entries: &[DiskEntry]) {
         }
         console::write(b"\r\n");
     }
+}
+
+fn enumerate_volumes(disks: &[DiskEntry]) -> ([VolumeEntry; MAX_VOLUMES], usize) {
+    let mut entries = [EMPTY_VOLUME_ENTRY; MAX_VOLUMES];
+    let mut count = 0usize;
+    for disk_entry in disks {
+        if media_rejection(disk_entry.disk.media).is_some() || !read_disk_sector(disk_entry.disk, 0)
+        {
+            continue;
+        }
+        let mbr = io_buffer_sector();
+        if mbr[510..512] != [0x55, 0xAA] {
+            continue;
+        }
+        let partitions = core::array::from_fn(|index| mbr_partition(&mbr, index));
+        let gpt = partitions
+            .iter()
+            .flatten()
+            .any(|(partition_type, _, _)| *partition_type == 0xEE)
+            || (read_disk_sector(disk_entry.disk, 1) && io_buffer_sector()[..8] == *b"EFI PART");
+        for index in 0..4 {
+            let Some((partition_type, start_lba, sectors)) = partitions[index] else {
+                continue;
+            };
+            if count == MAX_VOLUMES {
+                return (entries, count);
+            }
+            let volume = Volume {
+                number: count + 1,
+                disk: disk_entry.disk,
+                partition: index + 1,
+                start_lba: u64::from(start_lba),
+                sectors: u64::from(sectors),
+            };
+            let rejection = if disk_entry.protected {
+                Some("LibraryOS boot media; protected")
+            } else if let Some(reason) = media_rejection(disk_entry.disk.media) {
+                Some(reason)
+            } else if gpt {
+                Some("GPT disk detected; volume installer supports MBR only")
+            } else if partition_type != 0xEF {
+                Some("not an EFI System partition")
+            } else if !partition_bounds_valid(
+                disk_byte_count(disk_entry.disk) / SECTOR_SIZE as u64,
+                volume.start_lba,
+                volume.sectors,
+            ) {
+                Some("invalid partition bounds")
+            } else if mbr_partition_overlaps(&partitions, index) {
+                Some("partition overlaps another MBR partition")
+            } else if fat_layout(volume.sectors).is_none() {
+                Some("installation volume is too large or unsupported")
+            } else {
+                match fat32_volume_state(volume.disk, volume.start_lba, volume.sectors) {
+                    Fat32State::Empty => None,
+                    Fat32State::NonEmpty => Some("volume contains data"),
+                    Fat32State::Unformatted => Some("not a FAT32 volume"),
+                    Fat32State::Invalid => Some("invalid FAT32 filesystem"),
+                    Fat32State::Unreadable => Some("cannot read the volume"),
+                }
+            };
+            entries[count] = VolumeEntry { volume, rejection };
+            count += 1;
+        }
+    }
+    (entries, count)
+}
+
+fn print_volume_report(entries: &[VolumeEntry]) {
+    if entries.is_empty() {
+        console::write(b"No MBR partitions were found on the detected disks.\r\n");
+        return;
+    }
+    console::write(b"Detected MBR volumes:\r\n");
+    for entry in entries {
+        print_volume_summary(entry.volume);
+        console::write(b" - ");
+        if let Some(reason) = entry.rejection {
+            console::write(reason.as_bytes());
+        } else {
+            console::write(b"eligible empty FAT32 EFI volume");
+        }
+        console::write(b"\r\n");
+    }
+}
+
+fn print_volume_summary(volume: Volume) {
+    console::write(b"  ");
+    console::write_number(volume.number as u64);
+    console::write(b": disk ");
+    console::write_number(volume.disk.number as u64);
+    console::write(b", partition ");
+    console::write_number(volume.partition as u64);
+    console::write(b", ");
+    console::write_number(volume.sectors.saturating_mul(SECTOR_SIZE as u64) / (1024 * 1024));
+    console::write(b" MiB");
+}
+
+fn mbr_partition(sector: &[u8; SECTOR_SIZE], index: usize) -> Option<(u8, u32, u32)> {
+    if index >= 4 {
+        return None;
+    }
+    let entry = &sector[446 + index * 16..462 + index * 16];
+    if entry[4] == 0 {
+        return None;
+    }
+    Some((
+        entry[4],
+        read_le_u32(&entry[8..12]),
+        read_le_u32(&entry[12..16]),
+    ))
+}
+
+fn partition_bounds_valid(disk_sectors: u64, start_lba: u64, sectors: u64) -> bool {
+    start_lba != 0
+        && sectors != 0
+        && start_lba
+            .checked_add(sectors)
+            .is_some_and(|end| end <= disk_sectors)
+}
+
+fn mbr_partition_overlaps(partitions: &[Option<(u8, u32, u32)>; 4], index: usize) -> bool {
+    let Some((_, start_lba, sectors)) = partitions.get(index).copied().flatten() else {
+        return false;
+    };
+    let start_lba = u64::from(start_lba);
+    let end_lba = start_lba + u64::from(sectors);
+    for (other_index, partition) in partitions.iter().enumerate() {
+        if other_index == index {
+            continue;
+        }
+        let Some((_, other_start, other_sectors)) = *partition else {
+            continue;
+        };
+        if other_start == 0 || other_sectors == 0 {
+            continue;
+        }
+        let other_start = u64::from(other_start);
+        let other_end = other_start + u64::from(other_sectors);
+        if start_lba < other_end && other_start < end_lba {
+            return true;
+        }
+    }
+    false
 }
 
 fn media_rejection(media: BlockIoMedia) -> Option<&'static str> {
@@ -362,13 +660,24 @@ fn is_libraryos_boot_disk(disk: Disk) -> bool {
 }
 
 fn read_disk_sector(disk: Disk, lba: u64) -> bool {
+    let buffer = unsafe { core::ptr::addr_of_mut!(IO_BUFFER.0).cast() };
+    read_disk_blocks(disk, lba, 1, buffer)
+}
+
+fn read_disk_blocks(disk: Disk, lba: u64, sectors: usize, buffer: *mut u8) -> bool {
+    let Some(buffer_size) = sectors.checked_mul(SECTOR_SIZE) else {
+        return false;
+    };
+    if buffer.is_null() || buffer_size == 0 {
+        return false;
+    }
     let status = unsafe {
         ((*disk.protocol).read_blocks)(
             disk.protocol,
             disk.media.media_id,
             lba,
-            SECTOR_SIZE,
-            core::ptr::addr_of_mut!(IO_BUFFER.0).cast(),
+            buffer_size,
+            buffer.cast(),
         )
     };
     status == EFI_SUCCESS
@@ -392,6 +701,206 @@ fn partition_table_is_empty(sector: &[u8]) -> bool {
 
 fn is_libraryos_volume(sector: &[u8]) -> bool {
     sector[3..11] == *b"LIBRARY " && sector[82..90] == *b"FAT32   "
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Fat32State {
+    Empty,
+    NonEmpty,
+    Unformatted,
+    Invalid,
+    Unreadable,
+}
+
+#[derive(Clone, Copy)]
+struct Fat32Geometry {
+    sectors_per_cluster: u32,
+    reserved_sectors: u32,
+    fat_count: u32,
+    fat_sectors: u32,
+    data_start_sector: u32,
+    data_clusters: u32,
+    root_cluster: u32,
+}
+
+fn fat_layout(total_sectors: u64) -> Option<FatLayout> {
+    if total_sectors < PARTITION_SECTORS as u64 || total_sectors > u32::MAX as u64 {
+        return None;
+    }
+    let total_sectors = total_sectors as u32;
+    let mut fat_sectors = 1u32;
+    for _ in 0..64 {
+        let data_start_sector = FAT_RESERVED_SECTORS + FAT_COPIES.checked_mul(fat_sectors)?;
+        if data_start_sector >= total_sectors {
+            return None;
+        }
+        let data_clusters = (total_sectors - data_start_sector) / FAT_SECTORS_PER_CLUSTER;
+        if data_clusters < 65_525 {
+            return None;
+        }
+        let entries = u64::from(data_clusters) + 2;
+        let needed = entries.checked_mul(4)?.div_ceil(SECTOR_SIZE as u64);
+        if needed <= u64::from(fat_sectors) && data_clusters < 0x0FFF_FFF5 {
+            return Some(FatLayout {
+                fat_sectors,
+                data_start_sector,
+                data_clusters,
+            });
+        }
+        fat_sectors = u32::try_from(needed).ok()?;
+    }
+    None
+}
+
+fn fat32_volume_state(disk: Disk, start_lba: u64, partition_sectors: u64) -> Fat32State {
+    if !read_disk_sector(disk, start_lba) {
+        return Fat32State::Unreadable;
+    }
+    let boot_sector = io_buffer_sector();
+    if boot_sector.iter().all(|byte| *byte == 0) {
+        return Fat32State::Unformatted;
+    }
+    let Some(geometry) = parse_fat32_geometry(&boot_sector, partition_sectors) else {
+        return Fat32State::Invalid;
+    };
+
+    let mut root_allocated = false;
+    let fat_bytes = geometry.fat_sectors as usize * SECTOR_SIZE;
+    let mut written = 0usize;
+    while written < fat_bytes {
+        let count = (fat_bytes - written).min(IO_BUFFER_SIZE);
+        let sectors = count / SECTOR_SIZE;
+        let sector_index = (written / SECTOR_SIZE) as u32;
+        let fat_lba = start_lba + geometry.reserved_sectors as u64 + u64::from(sector_index);
+        let first = unsafe { &mut *(&raw mut IO_BUFFER.0) };
+        if !read_disk_blocks(disk, fat_lba, sectors, first.as_mut_ptr()) {
+            return Fat32State::Unreadable;
+        }
+        if geometry.fat_count == 2 {
+            let second_lba = fat_lba + geometry.fat_sectors as u64;
+            let second = unsafe { &mut *(&raw mut COMPARE_BUFFER.0) };
+            if !read_disk_blocks(disk, second_lba, sectors, second.as_mut_ptr())
+                || first[..count] != second[..count]
+            {
+                return Fat32State::Invalid;
+            }
+        }
+
+        let first_cluster = sector_index * (SECTOR_SIZE as u32 / 4);
+        for slot in 0..count / 4 {
+            let cluster = first_cluster + slot as u32;
+            if cluster < 2 {
+                continue;
+            }
+            if cluster >= geometry.data_clusters + 2 {
+                break;
+            }
+            let entry = read_le_u32(&first[slot * 4..slot * 4 + 4]) & 0x0FFF_FFFF;
+            if entry == 0 {
+                continue;
+            }
+            if cluster == geometry.root_cluster && entry == 0x0FFF_FFFF {
+                root_allocated = true;
+                continue;
+            }
+            return Fat32State::NonEmpty;
+        }
+        written += count;
+    }
+    if !root_allocated {
+        return Fat32State::Invalid;
+    }
+
+    for index in 0..geometry.sectors_per_cluster {
+        let root_lba = start_lba
+            + geometry.data_start_sector as u64
+            + (geometry.root_cluster - 2) as u64 * geometry.sectors_per_cluster as u64
+            + index as u64;
+        if !read_disk_sector(disk, root_lba) {
+            return Fat32State::Unreadable;
+        }
+        if !fat32_directory_sector_is_empty(&io_buffer_sector()) {
+            return Fat32State::NonEmpty;
+        }
+    }
+    Fat32State::Empty
+}
+
+fn parse_fat32_geometry(
+    sector: &[u8; SECTOR_SIZE],
+    partition_sectors: u64,
+) -> Option<Fat32Geometry> {
+    if sector[510..512] != [0x55, 0xAA]
+        || read_le_u16(&sector[11..13]) != SECTOR_SIZE as u16
+        || read_le_u16(&sector[17..19]) != 0
+        || read_le_u16(&sector[22..24]) != 0
+    {
+        return None;
+    }
+    let sectors_per_cluster = u32::from(sector[13]);
+    let reserved_sectors = u32::from(read_le_u16(&sector[14..16]));
+    let fat_count = u32::from(sector[16]);
+    let extended_flags = read_le_u16(&sector[40..42]);
+    let total_sectors = if read_le_u16(&sector[19..21]) == 0 {
+        read_le_u32(&sector[32..36])
+    } else {
+        u32::from(read_le_u16(&sector[19..21]))
+    };
+    let fat_sectors = read_le_u32(&sector[36..40]);
+    let root_cluster = read_le_u32(&sector[44..48]);
+    if sectors_per_cluster == 0
+        || !sectors_per_cluster.is_power_of_two()
+        || reserved_sectors == 0
+        || fat_count == 0
+        || fat_count > 2
+        || extended_flags != 0
+        || total_sectors == 0
+        || u64::from(total_sectors) > partition_sectors
+        || fat_sectors == 0
+        || root_cluster < 2
+    {
+        return None;
+    }
+    let data_start_sector = reserved_sectors + fat_count.checked_mul(fat_sectors)?;
+    if data_start_sector >= total_sectors {
+        return None;
+    }
+    let data_clusters = (total_sectors - data_start_sector) / sectors_per_cluster;
+    let fat_entries = u64::from(fat_sectors) * (SECTOR_SIZE as u64 / 4);
+    if !(65_525..0x0FFF_FFF5).contains(&data_clusters)
+        || root_cluster >= data_clusters + 2
+        || fat_entries < u64::from(data_clusters + 2)
+    {
+        return None;
+    }
+    Some(Fat32Geometry {
+        sectors_per_cluster,
+        reserved_sectors,
+        fat_count,
+        fat_sectors,
+        data_start_sector,
+        data_clusters,
+        root_cluster,
+    })
+}
+
+fn fat32_directory_sector_is_empty(sector: &[u8; SECTOR_SIZE]) -> bool {
+    for entry in sector.as_chunks::<32>().0 {
+        if entry[0] == 0 {
+            return true;
+        }
+        if entry[0] == 0xE5 {
+            continue;
+        }
+        if entry[..11] == *b".          " || entry[..11] == *b"..         " {
+            continue;
+        }
+        if entry[11] & 0x08 != 0 {
+            continue;
+        }
+        return false;
+    }
+    true
 }
 
 fn disk_byte_count(disk: Disk) -> u64 {
@@ -480,6 +989,15 @@ fn append_decimal(buffer: &mut [u8], length: &mut usize, mut value: u64) {
     }
 }
 
+fn confirmation_matches(input: &[u8], prefix: &[u8], number: usize) -> bool {
+    let mut expected = [0u8; INPUT_LENGTH];
+    let mut length = 0usize;
+    expected[..prefix.len()].copy_from_slice(prefix);
+    length += prefix.len();
+    append_decimal(&mut expected, &mut length, number as u64);
+    input == &expected[..length]
+}
+
 #[derive(Clone, Copy)]
 struct PlannedFile {
     name: [u8; 11],
@@ -499,19 +1017,23 @@ struct Plan {
     files: [PlannedFile; MAX_FILES],
     count: usize,
     next_cluster: u32,
+    data_clusters: u32,
 }
 
 impl Plan {
-    fn empty() -> Self {
+    fn empty(data_clusters: u32) -> Self {
         Self {
             files: [EMPTY_FILE; MAX_FILES],
             count: 0,
             next_cluster: FAT_FIRST_FILE_CLUSTER,
+            data_clusters,
         }
     }
 
-    fn from_vfs() -> Result<Self, &'static str> {
-        let mut plan = Self::empty();
+    fn from_vfs(total_sectors: u64) -> Result<(Self, FatLayout), &'static str> {
+        let layout =
+            fat_layout(total_sectors).ok_or("installation volume is too small or unsupported")?;
+        let mut plan = Self::empty(layout.data_clusters);
         let boot = vfs::lookup(b"/EFI/BOOT/BOOTX64.EFI").ok_or("boot EFI file is missing")?;
         plan.add_file(b"BOOTX64.EFI", boot)?;
         let init = vfs::lookup(b"/LIBOS/INIT").ok_or("init ELF is missing")?;
@@ -530,7 +1052,7 @@ impl Plan {
             let data = vfs::lookup(&path[..end]).ok_or("cannot read a LIBOS file")?;
             plan.add_file(&entry.name[..entry.name_length], data)?;
         }
-        Ok(plan)
+        Ok((plan, layout))
     }
 
     fn add_file(&mut self, name: &[u8], data: &'static [u8]) -> Result<(), &'static str> {
@@ -549,7 +1071,7 @@ impl Plan {
             .next_cluster
             .checked_add(clusters)
             .ok_or("installation file layout overflow")?;
-        if end > FAT_DATA_CLUSTERS + 2 {
+        if end > self.data_clusters + 2 {
             return Err("installation files do not fit in the ESP");
         }
         self.files[self.count] = PlannedFile {
@@ -587,60 +1109,66 @@ fn fat_name(name: &[u8]) -> Result<[u8; 11], &'static str> {
     Ok(output)
 }
 
-fn write_installation(disk: Disk, plan: &Plan) -> Result<(), &'static str> {
+fn write_installation(target: Target, layout: FatLayout, plan: &Plan) -> Result<(), &'static str> {
     let mut sector = [0u8; SECTOR_SIZE];
-    build_bpb(&mut sector);
-    write_sector(disk, PARTITION_LBA as u64, &sector)?;
-    if !sector_matches(disk, PARTITION_LBA as u64, &sector) {
-        return Err("target disk did not retain the EFI filesystem");
+    build_bpb(&mut sector, target.start_lba, target.sectors, layout);
+    write_sector(target.disk, target.start_lba, &sector)?;
+    if !sector_matches(target.disk, target.start_lba, &sector) {
+        return Err("target volume did not retain the EFI filesystem");
     }
 
     let mut fsinfo = [0u8; SECTOR_SIZE];
-    build_fsinfo(plan, &mut fsinfo);
+    build_fsinfo(plan, layout, &mut fsinfo);
     write_sector(
-        disk,
-        PARTITION_LBA as u64 + FAT_FSINFO_SECTOR as u64,
+        target.disk,
+        target.start_lba + FAT_FSINFO_SECTOR as u64,
         &fsinfo,
     )?;
     write_sector(
-        disk,
-        PARTITION_LBA as u64 + FAT_BACKUP_SECTOR as u64,
+        target.disk,
+        target.start_lba + FAT_BACKUP_SECTOR as u64,
         &sector,
     )?;
     write_sector(
-        disk,
-        PARTITION_LBA as u64 + FAT_BACKUP_FSINFO_SECTOR as u64,
+        target.disk,
+        target.start_lba + FAT_BACKUP_FSINFO_SECTOR as u64,
         &fsinfo,
     )?;
 
-    write_fat(disk, plan)?;
+    write_fat(target, layout, plan)?;
     for cluster in FAT_ROOT_CLUSTER..=FAT_LIBOS_CLUSTER + FAT_LIBOS_DIRECTORY_CLUSTERS - 1 {
         for index in 0..FAT_SECTORS_PER_CLUSTER {
             build_directory_sector(plan, cluster, index, &mut sector);
-            write_sector(disk, data_lba(cluster) + index as u64, &sector)?;
+            write_sector(
+                target.disk,
+                data_lba(target, layout, cluster) + index as u64,
+                &sector,
+            )?;
         }
     }
     for file in &plan.files[..plan.count] {
-        write_file(disk, *file)?;
+        write_file(target, layout, *file)?;
     }
-    flush(disk)?;
+    flush(target.disk)?;
 
-    build_mbr(&mut sector);
-    write_sector(disk, 0, &sector)?;
-    flush(disk)?;
-    if !sector_matches(disk, 0, &sector) {
-        return Err("target disk did not retain the partition table");
+    if target.whole_disk {
+        build_mbr(&mut sector);
+        write_sector(target.disk, 0, &sector)?;
+        flush(target.disk)?;
+        if !sector_matches(target.disk, 0, &sector) {
+            return Err("target disk did not retain the partition table");
+        }
     }
     Ok(())
 }
 
-fn write_fat(disk: Disk, plan: &Plan) -> Result<(), &'static str> {
+fn write_fat(target: Target, layout: FatLayout, plan: &Plan) -> Result<(), &'static str> {
     let buffer = unsafe { &mut *(&raw mut IO_BUFFER.0) };
-    let total_bytes = FAT_FAT_SECTORS as usize * SECTOR_SIZE;
+    let total_bytes = layout.fat_sectors as usize * SECTOR_SIZE;
     for copy in 0..FAT_COPIES {
-        let fat_lba = PARTITION_LBA as u64
+        let fat_lba = target.start_lba
             + FAT_RESERVED_SECTORS as u64
-            + copy as u64 * FAT_FAT_SECTORS as u64;
+            + copy as u64 * layout.fat_sectors as u64;
         let mut written = 0usize;
         while written < total_bytes {
             let count = (total_bytes - written).min(IO_BUFFER_SIZE);
@@ -653,7 +1181,7 @@ fn write_fat(disk: Disk, plan: &Plan) -> Result<(), &'static str> {
                 );
             }
             write_sectors(
-                disk,
+                target.disk,
                 fat_lba + (written / SECTOR_SIZE) as u64,
                 count / SECTOR_SIZE,
                 &buffer[..count],
@@ -685,7 +1213,7 @@ fn sector_matches(disk: Disk, lba: u64, expected: &[u8; SECTOR_SIZE]) -> bool {
         }
 }
 
-fn write_file(disk: Disk, file: PlannedFile) -> Result<(), &'static str> {
+fn write_file(target: Target, layout: FatLayout, file: PlannedFile) -> Result<(), &'static str> {
     let total_bytes = file.clusters as usize * FAT_CLUSTER_BYTES;
     let mut written = 0usize;
     while written < total_bytes {
@@ -697,9 +1225,9 @@ fn write_file(disk: Disk, file: PlannedFile) -> Result<(), &'static str> {
             buffer[..source_end - written].copy_from_slice(&file.data[written..source_end]);
         }
         let sectors = count / SECTOR_SIZE;
-        let lba = data_lba(file.first_cluster)
+        let lba = data_lba(target, layout, file.first_cluster)
             + (written / FAT_CLUSTER_BYTES) as u64 * FAT_SECTORS_PER_CLUSTER as u64;
-        write_sectors(disk, lba, sectors, &buffer[..count])?;
+        write_sectors(target.disk, lba, sectors, &buffer[..count])?;
         written += count;
     }
     Ok(())
@@ -745,9 +1273,9 @@ fn flush(disk: Disk) -> Result<(), &'static str> {
     }
 }
 
-fn data_lba(cluster: u32) -> u64 {
-    PARTITION_LBA as u64
-        + FAT_DATA_START_SECTOR as u64
+fn data_lba(target: Target, layout: FatLayout, cluster: u32) -> u64 {
+    target.start_lba
+        + layout.data_start_sector as u64
         + (cluster - 2) as u64 * FAT_SECTORS_PER_CLUSTER as u64
 }
 
@@ -764,7 +1292,12 @@ fn build_mbr(sector: &mut [u8; SECTOR_SIZE]) {
     sector[511] = 0xAA;
 }
 
-fn build_bpb(sector: &mut [u8; SECTOR_SIZE]) {
+fn build_bpb(
+    sector: &mut [u8; SECTOR_SIZE],
+    start_lba: u64,
+    total_sectors: u64,
+    layout: FatLayout,
+) {
     sector.fill(0);
     sector[0..3].copy_from_slice(&[0xEB, 0x3C, 0x90]);
     sector[3..11].copy_from_slice(b"LIBRARY ");
@@ -775,9 +1308,9 @@ fn build_bpb(sector: &mut [u8; SECTOR_SIZE]) {
     sector[21] = 0xF8;
     put_u16(&mut sector[24..26], 63);
     put_u16(&mut sector[26..28], 255);
-    put_u32(&mut sector[28..32], PARTITION_LBA);
-    put_u32(&mut sector[32..36], PARTITION_SECTORS);
-    put_u32(&mut sector[36..40], FAT_FAT_SECTORS);
+    put_u32(&mut sector[28..32], start_lba as u32);
+    put_u32(&mut sector[32..36], total_sectors as u32);
+    put_u32(&mut sector[36..40], layout.fat_sectors);
     put_u32(&mut sector[44..48], FAT_ROOT_CLUSTER);
     put_u16(&mut sector[48..50], FAT_FSINFO_SECTOR as u16);
     put_u16(&mut sector[50..52], FAT_BACKUP_SECTOR as u16);
@@ -790,12 +1323,12 @@ fn build_bpb(sector: &mut [u8; SECTOR_SIZE]) {
     sector[511] = 0xAA;
 }
 
-fn build_fsinfo(plan: &Plan, sector: &mut [u8; SECTOR_SIZE]) {
+fn build_fsinfo(plan: &Plan, layout: FatLayout, sector: &mut [u8; SECTOR_SIZE]) {
     sector.fill(0);
     put_u32(&mut sector[0..4], 0x4161_5252);
     put_u32(&mut sector[484..488], 0x6141_7272);
     let allocated = FAT_DIRECTORY_CLUSTERS + plan.next_cluster - FAT_FIRST_FILE_CLUSTER;
-    put_u32(&mut sector[488..492], FAT_DATA_CLUSTERS - allocated);
+    put_u32(&mut sector[488..492], layout.data_clusters - allocated);
     put_u32(&mut sector[492..496], plan.next_cluster);
     put_u32(&mut sector[508..512], 0xAA55_0000);
 }
@@ -1005,16 +1538,31 @@ fn put_u32(output: &mut [u8], value: u32) {
     output[..4].copy_from_slice(&value.to_le_bytes());
 }
 
+fn read_le_u16(bytes: &[u8]) -> u16 {
+    u16::from_le_bytes(bytes[..2].try_into().unwrap())
+}
+
+fn read_le_u32(bytes: &[u8]) -> u32 {
+    u32::from_le_bytes(bytes[..4].try_into().unwrap())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
-        build_bpb, build_directory_sector, build_fat_sector, build_fsinfo, build_mbr, fat_name,
-        is_libraryos_volume, media_rejection, parse_number, partition_table_is_empty,
-        put_fat_entry, Plan, DISK_SECTORS, EMPTY_DISK, FAT_BACKUP_SECTOR, FAT_DATA_CLUSTERS,
-        FAT_DATA_START_SECTOR, FAT_DIRECTORY_CLUSTERS, FAT_FAT_SECTORS, FAT_FSINFO_SECTOR,
-        FAT_LIBOS_CLUSTER, FAT_RESERVED_SECTORS, FAT_ROOT_CLUSTER, PARTITION_LBA,
-        PARTITION_SECTORS, SECTOR_SIZE,
+        build_bpb, build_directory_sector, build_fat_sector, build_fsinfo, build_mbr,
+        confirmation_matches, fat32_directory_sector_is_empty, fat32_volume_state, fat_layout,
+        fat_name, is_libraryos_volume, mbr_partition, mbr_partition_overlaps, media_rejection,
+        parse_fat32_geometry, parse_number, partition_bounds_valid, partition_table_is_empty,
+        put_fat_entry, put_u32, Disk, Fat32State, Plan, DISK_SECTORS, EMPTY_DISK,
+        FAT_BACKUP_SECTOR, FAT_DIRECTORY_CLUSTERS, FAT_FSINFO_SECTOR, FAT_LIBOS_CLUSTER,
+        FAT_RESERVED_SECTORS, FAT_ROOT_CLUSTER, PARTITION_LBA, PARTITION_SECTORS, SECTOR_SIZE,
     };
+    use crate::uefi::{BlockIoMedia, BlockIoProtocol, EFI_ERROR, EFI_SUCCESS};
+    use std::collections::HashMap;
+
+    fn test_layout() -> super::FatLayout {
+        fat_layout(PARTITION_SECTORS as u64).unwrap()
+    }
 
     #[test]
     fn fat_names_are_uppercase_8_3() {
@@ -1034,7 +1582,12 @@ mod tests {
         assert_eq!(&sector[458..462], &PARTITION_SECTORS.to_le_bytes());
         assert_eq!(&sector[510..512], &[0x55, 0xAA]);
 
-        build_bpb(&mut sector);
+        build_bpb(
+            &mut sector,
+            PARTITION_LBA as u64,
+            PARTITION_SECTORS as u64,
+            test_layout(),
+        );
         assert_eq!(&sector[11..13], &(SECTOR_SIZE as u16).to_le_bytes());
         assert_eq!(sector[13], 1);
         assert_eq!(
@@ -1046,7 +1599,7 @@ mod tests {
         assert_eq!(&sector[22..24], &[0, 0]);
         assert_eq!(&sector[28..32], &PARTITION_LBA.to_le_bytes());
         assert_eq!(&sector[32..36], &PARTITION_SECTORS.to_le_bytes());
-        assert_eq!(&sector[36..40], &FAT_FAT_SECTORS.to_le_bytes());
+        assert_eq!(&sector[36..40], &test_layout().fat_sectors.to_le_bytes());
         assert_eq!(&sector[44..48], &FAT_ROOT_CLUSTER.to_le_bytes());
         assert_eq!(&sector[48..50], &(FAT_FSINFO_SECTOR as u16).to_le_bytes());
         assert_eq!(&sector[50..52], &(FAT_BACKUP_SECTOR as u16).to_le_bytes());
@@ -1060,7 +1613,12 @@ mod tests {
         sector[450] = 0xEE;
         assert!(!partition_table_is_empty(&sector));
 
-        build_bpb(&mut sector);
+        build_bpb(
+            &mut sector,
+            PARTITION_LBA as u64,
+            PARTITION_SECTORS as u64,
+            test_layout(),
+        );
         assert!(is_libraryos_volume(&sector));
         sector[82] = b'X';
         assert!(!is_libraryos_volume(&sector));
@@ -1094,21 +1652,21 @@ mod tests {
 
     #[test]
     fn plan_allocates_contiguous_clusters_and_rejects_overflow() {
-        let mut plan = Plan::empty();
+        let mut plan = Plan::empty(test_layout().data_clusters);
         plan.add_file(b"BOOTX64.EFI", &[0; 5000]).unwrap();
         plan.add_file(b"INIT", &[0; 2048]).unwrap();
         assert_eq!(plan.files[0].first_cluster, 10);
         assert_eq!(plan.files[0].clusters, 10);
         assert_eq!(plan.files[1].first_cluster, 20);
         assert_eq!(plan.next_cluster, 24);
-        let mut full = Plan::empty();
-        full.next_cluster = FAT_DATA_CLUSTERS + 2;
+        let mut full = Plan::empty(test_layout().data_clusters);
+        full.next_cluster = full.data_clusters + 2;
         assert!(full.add_file(b"INIT", &[0; 2048]).is_err());
     }
 
     #[test]
     fn fat_directory_and_file_chains_are_consistent() {
-        let mut plan = Plan::empty();
+        let mut plan = Plan::empty(test_layout().data_clusters);
         plan.add_file(b"BOOTX64.EFI", &[0; 5000]).unwrap();
         plan.add_file(b"INIT", &[0; 2048]).unwrap();
         plan.add_file(b"LD.SO", &[0; 2048]).unwrap();
@@ -1139,12 +1697,12 @@ mod tests {
         assert_eq!(&sector[64..75], b"INIT       ");
         assert_eq!(&sector[96..107], b"LD      SO ");
 
-        build_fsinfo(&plan, &mut sector);
+        build_fsinfo(&plan, test_layout(), &mut sector);
         assert_eq!(&sector[0..4], &0x4161_5252_u32.to_le_bytes());
         assert_eq!(&sector[484..488], &0x6141_7272_u32.to_le_bytes());
         assert_eq!(
             u32::from_le_bytes(sector[488..492].try_into().unwrap()),
-            FAT_DATA_CLUSTERS - FAT_DIRECTORY_CLUSTERS - 18
+            test_layout().data_clusters - FAT_DIRECTORY_CLUSTERS - 18
         );
         assert_eq!(
             u32::from_le_bytes(sector[492..496].try_into().unwrap()),
@@ -1155,7 +1713,7 @@ mod tests {
 
     #[test]
     fn libos_directory_continues_across_clusters() {
-        let mut plan = Plan::empty();
+        let mut plan = Plan::empty(test_layout().data_clusters);
         plan.add_file(b"BOOTX64.EFI", &[0; 5000]).unwrap();
         plan.add_file(b"INIT", &[0; 2048]).unwrap();
         for index in 0..15 {
@@ -1191,12 +1749,313 @@ mod tests {
             DISK_SECTORS,
             PARTITION_LBA as u64 + PARTITION_SECTORS as u64
         );
-        assert!(FAT_DATA_START_SECTOR < PARTITION_SECTORS);
+        assert!(test_layout().data_start_sector < PARTITION_SECTORS);
+    }
+
+    #[test]
+    fn mbr_partitions_require_valid_nonoverlapping_bounds() {
+        let mut sector = [0u8; SECTOR_SIZE];
+        assert_eq!(mbr_partition(&sector, 0), None);
+        sector[450] = 0xEF;
+        put_u32(&mut sector[454..458], 2048);
+        put_u32(&mut sector[458..462], 4096);
+        assert_eq!(mbr_partition(&sector, 0), Some((0xEF, 2048, 4096)));
+        assert_eq!(mbr_partition(&sector, 1), None);
+        assert_eq!(mbr_partition(&sector, 4), None);
+
+        let partitions = [
+            Some((0xEF, 2048, 4096)),
+            Some((0x07, 6144, 4096)),
+            None,
+            None,
+        ];
+        assert!(!mbr_partition_overlaps(&partitions, 0));
+        assert!(!mbr_partition_overlaps(&partitions, 1));
+        let overlapping = [
+            Some((0xEF, 2048, 4096)),
+            Some((0x07, 6143, 4096)),
+            None,
+            None,
+        ];
+        assert!(mbr_partition_overlaps(&overlapping, 0));
+        assert!(mbr_partition_overlaps(&overlapping, 1));
+
+        assert!(partition_bounds_valid(8192, 2048, 4096));
+        assert!(!partition_bounds_valid(8192, 0, 4096));
+        assert!(!partition_bounds_valid(8192, 2048, 0));
+        assert!(!partition_bounds_valid(8192, 4097, 4096));
+        assert!(!partition_bounds_valid(u64::MAX, u64::MAX, 1));
+    }
+
+    #[test]
+    fn dynamic_fat_layout_covers_small_and_near_limit_volumes() {
+        assert!(fat_layout(PARTITION_SECTORS as u64 - 1).is_none());
+        assert!(fat_layout(u32::MAX as u64 + 1).is_none());
+
+        let small = test_layout();
+        assert!(small.data_start_sector < PARTITION_SECTORS);
+        assert!(small.fat_sectors >= 1008);
+        assert!(small.data_clusters >= 65_525);
+        let large = fat_layout(PARTITION_SECTORS as u64 * 2).unwrap();
+        assert!(large.fat_sectors > small.fat_sectors);
+        assert!(large.data_clusters > small.data_clusters);
+        assert!(large.data_start_sector < PARTITION_SECTORS * 2);
+
+        let near_limit = fat_layout(272_629_700).unwrap();
+        assert!(near_limit.data_clusters < 0x0FFF_FFF5);
+        assert!(near_limit.data_clusters >= 65_525);
+        let entries = u64::from(near_limit.data_clusters) + 2;
+        assert!(entries * 4 <= u64::from(near_limit.fat_sectors) * SECTOR_SIZE as u64);
+    }
+
+    #[test]
+    fn fat32_geometry_rejects_inconsistent_or_unsupported_bpbs() {
+        let layout = test_layout();
+        let mut sector = [0u8; SECTOR_SIZE];
+        build_bpb(
+            &mut sector,
+            PARTITION_LBA as u64,
+            PARTITION_SECTORS as u64,
+            layout,
+        );
+        let geometry = parse_fat32_geometry(&sector, PARTITION_SECTORS as u64).unwrap();
+        assert_eq!(geometry.fat_count, 2);
+        assert_eq!(geometry.fat_sectors, layout.fat_sectors);
+        assert_eq!(geometry.data_start_sector, layout.data_start_sector);
+        assert_eq!(geometry.data_clusters, layout.data_clusters);
+
+        let mut invalid = sector;
+        invalid[510] = 0;
+        assert!(parse_fat32_geometry(&invalid, PARTITION_SECTORS as u64).is_none());
+        invalid = sector;
+        invalid[16] = 3;
+        assert!(parse_fat32_geometry(&invalid, PARTITION_SECTORS as u64).is_none());
+        invalid = sector;
+        invalid[40] = 1;
+        assert!(parse_fat32_geometry(&invalid, PARTITION_SECTORS as u64).is_none());
+        invalid = sector;
+        put_u32(&mut invalid[36..40], layout.fat_sectors / 2);
+        assert!(parse_fat32_geometry(&invalid, PARTITION_SECTORS as u64).is_none());
+        invalid = sector;
+        put_u32(&mut invalid[44..48], layout.data_clusters + 2);
+        assert!(parse_fat32_geometry(&invalid, PARTITION_SECTORS as u64).is_none());
+        invalid = sector;
+        put_u32(&mut invalid[32..36], PARTITION_SECTORS.saturating_add(1));
+        assert!(parse_fat32_geometry(&invalid, PARTITION_SECTORS as u64).is_none());
+    }
+
+    #[test]
+    fn empty_fat32_detection_rejects_files_allocations_and_divergent_copies() {
+        use std::ffi::c_void;
+
+        struct MockDisk {
+            sectors: HashMap<u64, [u8; SECTOR_SIZE]>,
+            fail_lba: Option<u64>,
+        }
+
+        static mut MOCK_DISK: Option<MockDisk> = None;
+        let mock_mut = || -> &'static mut MockDisk {
+            unsafe {
+                (&raw mut MOCK_DISK)
+                    .as_mut()
+                    .and_then(|slot| slot.as_mut())
+                    .unwrap()
+            }
+        };
+
+        unsafe extern "win64" fn read_blocks(
+            _protocol: *mut BlockIoProtocol,
+            _media_id: u32,
+            lba: u64,
+            buffer_size: usize,
+            buffer: *mut c_void,
+        ) -> usize {
+            if buffer_size % SECTOR_SIZE != 0 {
+                return EFI_ERROR;
+            }
+            let mock = unsafe {
+                (&raw mut MOCK_DISK)
+                    .as_mut()
+                    .and_then(|slot| slot.as_mut())
+                    .unwrap()
+            };
+            if mock.fail_lba == Some(lba) {
+                return EFI_ERROR;
+            }
+            let output = buffer.cast::<u8>();
+            for index in 0..buffer_size / SECTOR_SIZE {
+                let sector = mock
+                    .sectors
+                    .get(&(lba + index as u64))
+                    .copied()
+                    .unwrap_or([0; SECTOR_SIZE]);
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        sector.as_ptr(),
+                        output.add(index * SECTOR_SIZE),
+                        SECTOR_SIZE,
+                    );
+                }
+            }
+            EFI_SUCCESS
+        }
+
+        unsafe extern "win64" fn reset(_protocol: *mut BlockIoProtocol, _extended: bool) -> usize {
+            EFI_SUCCESS
+        }
+
+        unsafe extern "win64" fn write_blocks(
+            _protocol: *mut BlockIoProtocol,
+            _media_id: u32,
+            _lba: u64,
+            _buffer_size: usize,
+            _buffer: *mut c_void,
+        ) -> usize {
+            EFI_ERROR
+        }
+
+        unsafe extern "win64" fn flush_blocks(_protocol: *mut BlockIoProtocol) -> usize {
+            EFI_SUCCESS
+        }
+
+        const START_LBA: u64 = 4096;
+        let layout = test_layout();
+        let mut boot_sector = [0u8; SECTOR_SIZE];
+        build_bpb(
+            &mut boot_sector,
+            START_LBA,
+            PARTITION_SECTORS as u64,
+            layout,
+        );
+        let mut fat_sector = [0u8; SECTOR_SIZE];
+        put_u32(&mut fat_sector[0..4], 0x0FFF_FFF8);
+        put_u32(&mut fat_sector[4..8], 0x0FFF_FFFF);
+        put_u32(&mut fat_sector[8..12], 0x0FFF_FFFF);
+        let fat_lba = START_LBA + FAT_RESERVED_SECTORS as u64;
+        let second_fat_lba = fat_lba + layout.fat_sectors as u64;
+        let root_lba = START_LBA + layout.data_start_sector as u64;
+        let mock = MockDisk {
+            sectors: HashMap::from([
+                (START_LBA, boot_sector),
+                (fat_lba, fat_sector),
+                (second_fat_lba, fat_sector),
+                (root_lba, [0; SECTOR_SIZE]),
+            ]),
+            fail_lba: None,
+        };
+        let mut media = EMPTY_DISK.media;
+        media.media_present = true;
+        media.block_size = SECTOR_SIZE as u32;
+        media.media_id = 1;
+        let mut protocol = BlockIoProtocol {
+            revision: 0,
+            media: &mut media,
+            reset,
+            read_blocks,
+            write_blocks,
+            flush_blocks,
+        };
+        let disk = Disk {
+            number: 1,
+            protocol: &mut protocol,
+            media: BlockIoMedia {
+                media_id: 1,
+                ..media
+            },
+        };
+        unsafe {
+            MOCK_DISK = Some(mock);
+        }
+        let state = || fat32_volume_state(disk, START_LBA, PARTITION_SECTORS as u64);
+        assert_eq!(state(), Fat32State::Empty);
+
+        let set_fat_entry = |cluster: u32, value: u32, copy: u64| {
+            let mock = mock_mut();
+            let lba = fat_lba + copy * layout.fat_sectors as u64;
+            let mut sector = mock.sectors[&lba];
+            put_u32(
+                &mut sector[cluster as usize * 4..cluster as usize * 4 + 4],
+                value,
+            );
+            mock.sectors.insert(lba, sector);
+        };
+
+        let mut root = [0u8; SECTOR_SIZE];
+        put_fat_entry(&mut root[..32], *b"INIT       ", 0x20, 10, 1);
+        mock_mut().sectors.insert(root_lba, root);
+        assert_eq!(state(), Fat32State::NonEmpty);
+        mock_mut().sectors.insert(root_lba, [0; SECTOR_SIZE]);
+
+        set_fat_entry(10, 0x0FFF_FFFF, 0);
+        set_fat_entry(10, 0x0FFF_FFFF, 1);
+        assert_eq!(state(), Fat32State::NonEmpty);
+        set_fat_entry(10, 0, 1);
+        assert_eq!(state(), Fat32State::Invalid);
+        set_fat_entry(10, 0, 0);
+        set_fat_entry(FAT_ROOT_CLUSTER, 0, 0);
+        set_fat_entry(FAT_ROOT_CLUSTER, 0, 1);
+        assert_eq!(state(), Fat32State::Invalid);
+        set_fat_entry(FAT_ROOT_CLUSTER, 0x0FFF_FFFF, 0);
+        set_fat_entry(FAT_ROOT_CLUSTER, 0x0FFF_FFFF, 1);
+
+        let mut invalid_boot = boot_sector;
+        invalid_boot[40] = 1;
+        mock_mut().sectors.insert(START_LBA, invalid_boot);
+        assert_eq!(state(), Fat32State::Invalid);
+        mock_mut().sectors.insert(START_LBA, [0; SECTOR_SIZE]);
+        assert_eq!(state(), Fat32State::Unformatted);
+        mock_mut().fail_lba = Some(START_LBA);
+        assert_eq!(state(), Fat32State::Unreadable);
+    }
+
+    #[test]
+    fn fat32_directory_and_volume_confirmation_are_conservative() {
+        let mut sector = [0u8; SECTOR_SIZE];
+        assert!(fat32_directory_sector_is_empty(&sector));
+        sector[0] = 0xE5;
+        put_fat_entry(&mut sector[32..64], *b".          ", 0x10, 2, 0);
+        put_fat_entry(&mut sector[64..96], *b"..         ", 0x10, 0, 0);
+        put_fat_entry(&mut sector[96..128], *b"EMPTYVOL   ", 0x08, 0, 0);
+        assert!(fat32_directory_sector_is_empty(&sector));
+        sector[128] = 0;
+        put_fat_entry(&mut sector[160..192], *b"INIT       ", 0x20, 10, 1);
+        assert!(fat32_directory_sector_is_empty(&sector));
+        put_fat_entry(&mut sector[..32], *b"INIT       ", 0x20, 10, 1);
+        assert!(!fat32_directory_sector_is_empty(&sector));
+
+        assert!(confirmation_matches(b"ERASE VOLUME 2", b"ERASE VOLUME ", 2));
+        assert!(confirmation_matches(
+            b"ERASE VOLUME 12",
+            b"ERASE VOLUME ",
+            12
+        ));
+        assert!(confirmation_matches(b"ERASE 2", b"ERASE ", 2));
+        assert!(!confirmation_matches(
+            b"erase volume 2",
+            b"ERASE VOLUME ",
+            2
+        ));
+        assert!(!confirmation_matches(
+            b"ERASE VOLUME 2 ",
+            b"ERASE VOLUME ",
+            2
+        ));
+        assert!(!confirmation_matches(
+            b"ERASE VOLUME 2\r",
+            b"ERASE VOLUME ",
+            2
+        ));
+        assert!(!confirmation_matches(
+            b"ERASE VOLUME 3",
+            b"ERASE VOLUME ",
+            2
+        ));
+        assert!(!confirmation_matches(b"ERASE VOLUME ", b"ERASE VOLUME ", 2));
     }
 
     #[test]
     fn live_vfs_files_become_the_install_plan() {
-        let plan = Plan::from_vfs().unwrap();
+        let (plan, _) = Plan::from_vfs(PARTITION_SECTORS as u64).unwrap();
         assert_eq!(plan.count, 3);
         assert_eq!(plan.files[0].name, *b"BOOTX64 EFI");
         assert_eq!(plan.files[1].name, *b"INIT       ");

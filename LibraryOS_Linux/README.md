@@ -11,7 +11,7 @@ LibraryOS 是一個從零開始的 Rust、x86_64、UEFI 原生輕量內核。**�
 - 自建 4 GiB identity map、實體頁 bitmap 配置器、4 KiB 使用者頁、NX 權限與 SMEP。
 - GOP 軟體繪圖抗鋸齒 ASCII 文字控制台、UEFI text output fallback，加上 COM1 serial 輸出。
 - i8042 / PS/2 輪詢鍵盤輸入，QEMU 圖形視窗中的按鍵可直接送入 live 或核心 shell。
-- 首次開機進入 live UEFI shell；`install` 在 `ExitBootServices` 前透過 Block I/O 安裝到空白目標磁碟。
+- 首次開機進入 live UEFI shell；`install` 在 `ExitBootServices` 前透過 Block I/O 安裝到空白 EFI 磁碟區或空白目標磁碟。
 - ELF64 `ET_EXEC` / `ET_DYN` 載入器，支援多個 `PT_LOAD`、BSS 清零、`PT_INTERP`、`PT_PHDR`、Linux 初始堆疊與 auxv。
 - Ring 3 使用者程式、`syscall` / `sysret`、最小 GDT / TSS / IDT 與 CPU exception 診斷。
 - 單一使用者程序；程式結束後進入內建於核心的互動 shell。
@@ -80,7 +80,7 @@ LibraryOS/
     │   ├── elf.rs            # ELF64 static / PIE / dynamic 載入
     │   ├── syscall.rs        # Linux x86_64 syscall 表與程序狀態
     │   ├── vfs.rs            # ESP 預載、唯讀 VFS、目錄列舉
-    │   ├── installer.rs      # live UEFI Block I/O 磁碟安裝器
+    │   ├── installer.rs      # live UEFI Block I/O 磁碟區／磁碟安裝器
     │   ├── shell.rs          # live / 核心互動 shell 與命令列解析
     │   ├── keyboard.rs       # i8042 / PS/2 scancode set 1 解碼
     │   ├── console.rs        # UEFI console、GOP 文字輸出、COM1
@@ -127,25 +127,46 @@ bash build.sh
 
 只執行 `cargo build --release` 也會編譯 EFI 和內嵌的 init ELF，但不會打包磁碟 / ISO。
 
-## 從 live 系統安裝到磁碟
+## 從 live 系統安裝到磁碟區或磁碟
 
-`build/LibraryOS.img` 與 `build/LibraryOS.iso` 首次開機都會進入 **live UEFI shell**，不會自動執行 `/init`。在 `LibraryOS>` 提示字元輸入：
+`build/LibraryOS.img` 與 `build/LibraryOS.iso` 首次開機都會進入 **live UEFI shell**，不會自動執行 `/init`。在 `LibraryOS>` 提示字元輸入 `install`，先選擇安裝模式：
 
 ```text
 LibraryOS> install
 
 LibraryOS installation interface
-Detected UEFI whole disks:
-  1: 60160 MiB, 512-byte blocks - LibraryOS boot media; protected
-  2: 499998 MiB, 512-byte blocks - existing partition table; not an empty disk
-No empty writable whole disk was found.
-Existing system disks and the LibraryOS boot disk are never overwritten.
-Attach a separate blank target disk and run install again.
+1. volume  Install to an empty EFI volume; preserve other partitions
+2. disk    Install to an empty whole disk; erase its partition table
+Select volume, disk, or cancel: volume
 ```
 
-連接合格的空白目標磁碟後，`install` 會列出可用磁碟並要求確認：
+### 安裝到既有 EFI 磁碟區
+
+Volume mode 類似 Windows 的「安裝到分割區」：保留 MBR 與所有無關分割區，只清除明確選取的空白 EFI System Partition。安裝器會列出偵測到的 MBR 磁碟區、容量與拒絕原因，例如：
 
 ```text
+Detected MBR volumes:
+  1: disk 1, partition 2, 512 MiB - eligible empty FAT32 EFI volume
+  2: disk 2, partition 1, 128 MiB - volume contains data
+Available target volumes:
+  1: disk 1, partition 2, 512 MiB - eligible
+Only the selected volume will be erased.
+Select a volume number, or type cancel: 1
+Type ERASE VOLUME 1 exactly to confirm: ERASE VOLUME 1
+Installing LibraryOS...
+LibraryOS: installation complete
+```
+
+Volume mode 只接受 MBR 內型別為 `0xEF`、已格式化為 FAT32、且沒有檔案的既有分割區。FAT 必須只配置 root cluster，root directory 只能有 volume label、`.`、`..` 或已刪除項目；有任何檔案、其他已配置 cluster、FAT 副本不一致或無效幾何都會拒絕。分割區至少 64 MiB，安裝器會依實際容量重新計算 FAT 大小，而不強制使用 64 MiB；超過目前 FAT32 配置上限的磁碟區會在選單中直接標記為不支援。
+
+完成後移除安裝媒體，從 UEFI 開機選單選擇目標 EFI 磁碟區；目標同樣會先進入 live shell，輸入 `run-init` 才離開 UEFI、執行 `/init` 並進入核心 shell。安裝器寫入標準 fallback path `\EFI\BOOT\BOOTX64.EFI`，但不建立 UEFI `Boot####` variable；若主機韌體沒有自動列出 target，請在 firmware setup 中手動選擇該 EFI 檔案。兩種模式都會複製 `/EFI/BOOT/BOOTX64.EFI`、`/LIBOS/INIT` 及 `/LIBOS` 中的 shared libraries。
+
+### 安裝到空白整顆磁碟
+
+選擇 `disk` 時，安裝器只接受 partition table 全為零的空白磁碟，並建立 64 MiB FAT32 EFI System Partition：
+
+```text
+Select volume, disk, or cancel: disk
 Available target disks:
   1: 128 MiB, 512-byte blocks
 All existing data on the selected disk will be destroyed.
@@ -155,15 +176,14 @@ Installing LibraryOS...
 LibraryOS: installation complete
 ```
 
-安裝器會建立 64 MiB FAT32 EFI System Partition，並複製 `/EFI/BOOT/BOOTX64.EFI`、`/LIBOS/INIT` 及 `/LIBOS` 中的 shared libraries。完成後移除安裝媒體，從 UEFI 開機選單選擇目標磁碟；目標同樣會先進入 live shell，輸入 `run-init` 才離開 UEFI、執行 `/init` 並進入核心 shell。
-
 安全限制：
 
-- 只接受已插入、可寫入、512-byte block 的整顆磁碟，容量至少 65 MiB，且 I/O alignment 不超過 4096 bytes。
-- 目標的 MBR partition table 必須全為零；不會保留現有分割區，也不會與 Windows 並排安裝。只有 Windows 系統碟與 LibraryOS USB 時，沒有安裝目標是預期行為。
-- `install` 會列出 UEFI 曝光的整顆磁碟與拒絕原因；LibraryOS 開機磁碟及既有分割區磁碟會被保護。**永遠不要選擇 Windows 系統碟或開機碟。**
-- 必須輸入完全相符的 `ERASE <編號>` 才開始寫入；輸入 `cancel` 或不符的確認文字會取消。
-- MBR 最後寫入，並在完成前讀回檢查 ESP boot sector 與 partition table；firmware 回報 `EFI_UNSUPPORTED` 的 flush 仍視為完成，其他寫入錯誤會停止安裝。
+- Volume mode **不會寫入 MBR LBA 0**，所有檔案系統寫入都限制在選取分割區的 LBA 範圍內；MBR 或其他分割區保留不變。
+- Volume mode 支援 MBR primary partition；偵測到 GPT protective partition (`0xEE`) 或 GPT header 會拒絕整顆磁碟，不嘗試修改 GPT 或 protective MBR。與其他 MBR primary partition 重疊的候選分割區也會拒絕。
+- Disk mode 需要至少 65 MiB 的空白整顆磁碟；Volume mode 要求選取的分割區至少 64 MiB。兩者都只接受可寫入、512-byte block、I/O alignment 不超過 4096 bytes 的媒體。
+- `install` 會列出偵測結果與拒絕原因；LibraryOS 開機媒體及裝有 LibraryOS 的磁碟會受到保護。**永遠不要選擇 Windows 系統碟或開機碟。**
+- Volume mode 必須輸入完全相符的 `ERASE VOLUME <編號>`；Disk mode 必須輸入 `ERASE <編號>`。輸入 `cancel` 或不符的確認文字會取消，尚未寫入任何資料。
+- 安裝後會讀回檢查 ESP boot sector；Disk mode 另外讀回檢查新建的 MBR。firmware 回報 `EFI_UNSUPPORTED` 的 flush 仍視為完成，其他寫入錯誤會停止安裝。
 
 live shell 的 `install` 在 `ExitBootServices` 前直接使用 UEFI Block I/O；核心內的 VFS 仍然是唯讀，沒有可寫檔案系統。
 
@@ -240,7 +260,7 @@ bash -n build.sh
 bash -n install.sh
 ```
 
-packager 測試檢查 FAT32 BPB、FSInfo、備份 sectors、32-bit FAT 鏈結、8.3 名稱、ISO9660 描述項、路徑表、目錄、El Torito catalog 與完整 ESP 內容，並單獨驗證 ISO 的 FAT16 live stub；shell 測試檢查輸入、quoted token、目錄 / 變數 / alias 狀態、文字命令、printf 與錯誤狀態；UEFI installer 測試檢查 FAT 名稱、MBR / BPB、cluster 配置、FAT / directory 鏈結、數字輸入與 VFS 安裝計畫；keyboard 測試檢查 scancode 解碼；主機端 installer 測試檢查映像複製、實體磁碟路徑與確認比對。
+packager 測試檢查 FAT32 BPB、FSInfo、備份 sectors、32-bit FAT 鏈結、8.3 名稱、ISO9660 描述項、路徑表、目錄、El Torito catalog 與完整 ESP 內容，並單獨驗證 ISO 的 FAT16 live stub；shell 測試檢查輸入、quoted token、目錄 / 變數 / alias 狀態、文字命令、printf 與錯誤狀態；UEFI installer 測試檢查 FAT 名稱、動態 FAT 配置、MBR primary partition 邊界、空白 FAT32 磁碟區、volume 確認、cluster 配置、FAT / directory 鏈結、數字輸入與 VFS 安裝計畫；keyboard 測試檢查 scancode 解碼；主機端 installer 測試檢查映像複製、實體磁碟路徑與確認比對。
 
 ## 專案內可攜 QEMU 與 OVMF
 
@@ -279,7 +299,7 @@ bash build.sh test
 
 ## 互動 shell
 
-`bash build.sh run` 會開啟 QEMU 圖形視窗並使用 `-serial stdio`；滑鼠點擊視窗取得焦點後，鍵盤會經由 UEFI `ConIn` 進入 live shell，firmware 可處理 PS/2 或 USB legacy 鍵盤，不需要把指令打進 terminal。輸入 `install` 開啟磁碟安裝介面；輸入 `run-init` 才會執行內建 init，init 的 `exit` 狀態會保留在輸出中，接著進入核心 shell。
+`bash build.sh run` 會開啟 QEMU 圖形視窗並使用 `-serial stdio`；滑鼠點擊視窗取得焦點後，鍵盤會經由 UEFI `ConIn` 進入 live shell，firmware 可處理 PS/2 或 USB legacy 鍵盤，不需要把指令打進 terminal。輸入 `install` 開啟磁碟區／磁碟安裝介面；輸入 `run-init` 才會執行內建 init，init 的 `exit` 狀態會保留在輸出中，接著進入核心 shell。
 
 shell 是有狀態的內核元件，不是使用者程序。它維護自己的工作目錄、目錄堆疊、變數、alias、history、最後狀態與 umask；這些 shell 變數不會傳入先前執行的 Linux init。
 
@@ -293,7 +313,7 @@ shell 是有狀態的內核元件，不是使用者程序。它維護自己的�
 - 變數：`export`、`readonly`、`declare`、`typeset`、`unset`、`set`、`env`、`printenv`、`printf -v`、`let`。
 - Alias / 歷史：`alias`、`unalias`、`history`、`history -c`、`type`、`command`。
 - 執行 / 輸入：`eval`、`.`、`source`、`read`、`time`。
-- Live UEFI：`install` 開啟磁碟安裝介面；`run-init` 離開 live mode 並在核心模式執行 `/init`。
+- Live UEFI：`install` 開啟磁碟區／磁碟安裝介面；`run-init` 離開 live mode 並在核心模式執行 `/init`。
 
 例如：
 
