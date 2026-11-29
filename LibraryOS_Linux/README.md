@@ -9,7 +9,7 @@ LibraryOS 是一個從零開始的 Rust、x86_64、UEFI 原生輕量內核。**�
 - 只走 UEFI，不提供 Legacy BIOS / CSM 開機路徑。
 - UEFI 載入器以 64 位元長模式執行，呼叫 `ExitBootServices` 後切換到自建分頁表。
 - 自建 4 GiB identity map、實體頁 bitmap 配置器、4 KiB 使用者頁、NX 權限與 SMEP。
-- GOP 軟體繪圖抗鋸齒 ASCII 文字控制台、UEFI text output fallback，加上 COM1 serial 輸出。
+- GOP 軟體繪圖抗鋸齒 ASCII 文字控制台、橘色標題列與黑底 shell、UEFI text output fallback，加上 COM1 serial 輸出。
 - i8042 / PS/2 輪詢鍵盤輸入，QEMU 圖形視窗中的按鍵可直接送入 live 或核心 shell。
 - 首次開機進入 live UEFI shell；`install` 在 `ExitBootServices` 前以磁碟優先的精靈流程，安全安裝到既有 EFI 分割區或整顆 MBR／GPT 磁碟。
 - ELF64 `ET_EXEC` / `ET_DYN` 載入器，支援多個 `PT_LOAD`、BSS 清零、`PT_INTERP`、`PT_PHDR`、Linux 初始堆疊與 auxv。
@@ -129,7 +129,7 @@ bash build.sh
 
 ## 從 live 系統安裝到磁碟區或磁碟
 
-`build/LibraryOS.img` 與 `build/LibraryOS.iso` 首次開機都會進入 **live UEFI shell**，不會自動執行 `/init`。在 `libraryos>` 提示字元輸入 `install`，會開啟 Ubuntu Server 風格的全螢幕安裝介面：橘色標題列、黑色背景、抗鋸齒 ASCII 文字、狀態色彩、選項列、input box 與底部快捷鍵提示。介面依 GOP 解析度調整欄位，不使用 cell buffer，也不會改變正常 shell 的字型與配色。
+`build/LibraryOS.img` 與 `build/LibraryOS.iso` 首次開機都會進入 **live UEFI shell**，不會自動執行 `/init`。Shell 使用橘色標題列、黑色背景與抗鋸齒 ASCII 文字，標題列在內容捲動時保持不變。在 `libraryos>` 提示字元輸入 `install`，會開啟 Ubuntu Server 風格的全螢幕安裝介面：橘色標題列、黑色背景、狀態色彩、選項列、input box 與底部快捷鍵提示。介面依 GOP 解析度調整欄位，不使用 cell buffer；離開 installer 後會恢復相同風格的 shell。
 
 安裝流程分成獨立的磁碟、儲存方式、EFI 分割區、review、進度與完成頁面。確認前不會寫入目標：
 

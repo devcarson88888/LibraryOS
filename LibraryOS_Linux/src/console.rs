@@ -323,6 +323,9 @@ pub struct FramebufferConsole {
     color_shades: [u32; 256],
     shell_background_color: u32,
     shell_color_shades: [u32; 256],
+    header_height: usize,
+    content_top: usize,
+    content_height: usize,
     cursor_x: usize,
     cursor_y: usize,
     columns: usize,
@@ -367,8 +370,16 @@ impl FramebufferConsole {
         if info.base > u32::MAX as u64 || end > u32::MAX as usize || required > info.size {
             return None;
         }
-        let background_color = encode_color(info.pixel_format, 0x0b, 0x10, 0x20);
-        let foreground_color = encode_color(info.pixel_format, 0xe6, 0xed, 0xf3);
+        let header_height = if height >= Self::CHAR_HEIGHT * 3 {
+            Self::CHAR_HEIGHT * 2
+        } else {
+            0
+        };
+        let content_top = header_height;
+        let rows = ((height - content_top) / Self::CHAR_HEIGHT).max(1);
+        let content_height = rows * Self::CHAR_HEIGHT;
+        let background_color = encode_color(info.pixel_format, 0x05, 0x05, 0x05);
+        let foreground_color = encode_color(info.pixel_format, 0xf2, 0xf2, 0xf2);
         let mut color_shades = [0; 256];
         for (alpha, shade) in color_shades.iter_mut().enumerate() {
             *shade = blend_color(background_color, foreground_color, alpha as u8);
@@ -383,15 +394,33 @@ impl FramebufferConsole {
             color_shades,
             shell_background_color: background_color,
             shell_color_shades: color_shades,
+            header_height,
+            content_top,
+            content_height,
             cursor_x: 0,
             cursor_y: 0,
             columns: width / Self::CHAR_WIDTH,
-            rows: height / Self::CHAR_HEIGHT,
+            rows,
         })
     }
 
     pub fn clear(&mut self) {
+        self.background_color = self.shell_background_color;
+        self.color_shades = self.shell_color_shades;
         self.fill_rectangle(0, 0, self.width, self.height, self.background_color);
+        if self.header_height != 0 {
+            let orange = encode_color(self.pixel_format, 0xe9, 0x54, 0x20);
+            let black = encode_color(self.pixel_format, 0, 0, 0);
+            self.fill_rectangle(0, 0, self.width, self.header_height, orange);
+            let margin = (self.width / 48).clamp(16, 64);
+            let title_y = (self.header_height.saturating_sub(GLYPH_HEIGHT)) / 2;
+            self.draw_installer_bytes(b"LibraryOS 0.1", margin, title_y, orange, black);
+            let help = b"[ Help ]";
+            let help_x = self
+                .width
+                .saturating_sub(margin + help.len() * Self::CHAR_WIDTH);
+            self.draw_installer_bytes(help, help_x, title_y, orange, black);
+        }
         self.cursor_x = 0;
         self.cursor_y = 0;
     }
@@ -653,7 +682,7 @@ impl FramebufferConsole {
     fn clear_cell(&mut self, column: usize, row: usize) {
         self.fill_rectangle(
             column * Self::CHAR_WIDTH,
-            row * Self::CHAR_HEIGHT,
+            self.content_top + row * Self::CHAR_HEIGHT,
             Self::CHAR_WIDTH,
             Self::CHAR_HEIGHT,
             self.background_color,
@@ -667,7 +696,7 @@ impl FramebufferConsole {
             &FONT_ATLAS[0]
         };
         let start_x = column * Self::CHAR_WIDTH + Self::HORIZONTAL_PADDING;
-        let start_y = row * Self::CHAR_HEIGHT + Self::VERTICAL_PADDING;
+        let start_y = self.content_top + row * Self::CHAR_HEIGHT + Self::VERTICAL_PADDING;
         unsafe {
             for font_y in 0..GLYPH_HEIGHT {
                 let mut pixel = self
@@ -684,24 +713,27 @@ impl FramebufferConsole {
     }
 
     fn scroll(&mut self) {
-        let row_height = self.height / self.rows;
+        let row_height = Self::CHAR_HEIGHT;
         let row_pixels = row_height * self.stride;
-        let framebuffer_pixels = self.height * self.stride;
-        let copy_pixels = (self.height - row_height) * self.stride;
+        let content_pixels = self.content_height * self.stride;
+        let copy_pixels = content_pixels.saturating_sub(row_pixels);
         unsafe {
             let framebuffer = self.base.cast::<u32>();
+            let content_start = self.content_top * self.stride;
             for offset in 0..copy_pixels {
-                framebuffer
-                    .add(offset)
-                    .write_volatile(framebuffer.add(row_pixels + offset).read_volatile());
+                framebuffer.add(content_start + offset).write_volatile(
+                    framebuffer
+                        .add(content_start + row_pixels + offset)
+                        .read_volatile(),
+                );
             }
-            for offset in copy_pixels..framebuffer_pixels {
+            for offset in copy_pixels..content_pixels {
                 framebuffer
-                    .add(offset)
+                    .add(content_start + offset)
                     .write_volatile(self.background_color);
             }
         }
-        self.cursor_y = self.rows - 1;
+        self.cursor_y = self.rows.saturating_sub(1);
     }
 }
 
