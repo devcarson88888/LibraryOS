@@ -74,7 +74,7 @@ fn run() -> ToolResult<()> {
 
     // Build and validate both complete images before touching the output directory.
     let disk = build_fat_image_with_extras(&boot, &init, &extras)?;
-    let iso = build_iso_with_extras(&boot, &init, &extras)?;
+    let iso = build_iso_with_extras(&boot, &init, &extras, &disk)?;
 
     let staging_boot = output_dir
         .join("staging")
@@ -441,12 +441,13 @@ fn build_esp_image(boot: &[u8], init: &[u8], extras: &[ExtraFile]) -> ToolResult
     )?;
 
     let sector_clusters = |size: usize| -> ToolResult<u32> {
-        size
-            .checked_add(SECTOR_SIZE - 1)
+        size.checked_add(SECTOR_SIZE - 1)
             .ok_or_else(|| "ESP file size overflows".to_owned())?
             .checked_div(SECTOR_SIZE)
             .ok_or_else(|| "ESP sector size is zero".to_owned())
-            .and_then(|clusters| u32::try_from(clusters).map_err(|_| "ESP file needs too many clusters".to_owned()))
+            .and_then(|clusters| {
+                u32::try_from(clusters).map_err(|_| "ESP file needs too many clusters".to_owned())
+            })
     };
     let boot_clusters = sector_clusters(boot.len())?;
     let init_clusters = sector_clusters(init.len())?;
@@ -810,11 +811,22 @@ fn write_cluster(
 
 #[cfg(test)]
 fn build_iso(boot: &[u8], init: &[u8]) -> ToolResult<Vec<u8>> {
-    build_iso_with_extras(boot, init, &[])
+    let disk = build_fat_image_with_extras(boot, init, &[])?;
+    build_iso_with_extras(boot, init, &[], &disk)
 }
 
-fn build_iso_with_extras(boot: &[u8], init: &[u8], extras: &[ExtraFile]) -> ToolResult<Vec<u8>> {
+fn build_iso_with_extras(
+    boot: &[u8],
+    init: &[u8],
+    extras: &[ExtraFile],
+    disk: &[u8],
+) -> ToolResult<Vec<u8>> {
     validate_inputs(boot, init, extras)?;
+    require(!disk.is_empty(), "embedded disk image is empty")?;
+    require(
+        disk.len() <= u32::MAX as usize,
+        "embedded disk image exceeds the 32-bit size limit",
+    )?;
     let esp = build_esp_image(boot, init, extras)?;
     let esp_sectors = ceil_div_iso(esp.len())?;
     let boot_image_sectors = ceil_div_el_torito(esp.len())?;
@@ -838,7 +850,11 @@ fn build_iso_with_extras(boot: &[u8], init: &[u8], extras: &[ExtraFile]) -> Tool
             .ok_or_else(|| "ISO extra file extent overflows".to_owned())?;
         extra_extents.push(extent);
     }
-    let total_sectors = next_lba;
+    let disk_sectors = ceil_div_iso(disk.len())?;
+    let disk_lba = next_lba;
+    let total_sectors = disk_lba
+        .checked_add(disk_sectors)
+        .ok_or_else(|| "ISO embedded disk image extent overflows".to_owned())?;
     let volume_bytes = (total_sectors as usize)
         .checked_mul(ISO_SECTOR_SIZE)
         .ok_or_else(|| "ISO volume byte size overflows".to_owned())?;
@@ -860,6 +876,7 @@ fn build_iso_with_extras(boot: &[u8], init: &[u8], extras: &[ExtraFile]) -> Tool
     let boot_file_record = iso_directory_record(b"BOOTX64.EFI;1", boot_lba, boot.len() as u32, 0);
     let init_file_record = iso_directory_record(b"INIT;1", init_lba, init.len() as u32, 0);
     let esp_record = iso_directory_record(b"ESP.IMG;1", ISO_ESP_LBA, esp.len() as u32, 0);
+    let disk_record = iso_directory_record(b"LIBRARYOS.IMG;1", disk_lba, disk.len() as u32, 0);
 
     write_pvd(
         &mut iso,
@@ -895,7 +912,14 @@ fn build_iso_with_extras(boot: &[u8], init: &[u8], extras: &[ExtraFile]) -> Tool
     write_directory_sector(
         &mut iso,
         ISO_ROOT_LBA,
-        &[root_dot, root_dotdot, efi_record, libos_record, esp_record],
+        &[
+            root_dot,
+            root_dotdot,
+            efi_record,
+            libos_record,
+            esp_record,
+            disk_record,
+        ],
     )?;
     write_directory_sector(
         &mut iso,
@@ -917,6 +941,7 @@ fn build_iso_with_extras(boot: &[u8], init: &[u8], extras: &[ExtraFile]) -> Tool
     for (extra, extent) in extras.iter().zip(&extra_extents) {
         write_iso_sectors(&mut iso, extent.lba, &extra.data)?;
     }
+    write_iso_sectors(&mut iso, disk_lba, disk)?;
 
     require(
         iso.len() == volume_bytes && total_sectors > ISO_CATALOG_LBA as u32,
@@ -1407,6 +1432,7 @@ mod tests {
     fn iso_has_descriptors_paths_directories_and_uefi_catalog() {
         let boot: Vec<u8> = (0..5000).map(|index| (index % 239) as u8).collect();
         let init = vec![0x5A_u8; 3000];
+        let disk = build_fat_image_with_extras(&boot, &init, &[]).unwrap();
         let iso = build_iso(&boot, &init).unwrap();
         let esp = build_esp_image(&boot, &init, &[]).unwrap();
         let esp_sectors = ceil_div_iso(esp.len()).unwrap();
@@ -1415,9 +1441,11 @@ mod tests {
         let boot_image_sectors = ceil_div_el_torito(esp.len()).unwrap();
         let init_lba = boot_lba + boot_sectors;
         let init_sectors = 2;
+        let disk_lba = init_lba + init_sectors;
+        let disk_sectors = ceil_div_iso(disk.len()).unwrap();
         assert_eq!(
             iso.len(),
-            (init_lba + init_sectors) as usize * ISO_SECTOR_SIZE
+            (disk_lba + disk_sectors) as usize * ISO_SECTOR_SIZE
         );
 
         let pvd = &iso[ISO_PVD_LBA as usize * ISO_SECTOR_SIZE..];
@@ -1425,8 +1453,8 @@ mod tests {
         assert_eq!(&pvd[1..6], b"CD001");
         assert_eq!(read_le_u16(&pvd[128..130]), ISO_SECTOR_SIZE as u16);
         assert_eq!(read_be_u16(&pvd[130..132]), ISO_SECTOR_SIZE as u16);
-        assert_eq!(read_le_u32(&pvd[80..84]), init_lba + init_sectors);
-        assert_eq!(read_be_u32(&pvd[84..88]), init_lba + init_sectors);
+        assert_eq!(read_le_u32(&pvd[80..84]), disk_lba + disk_sectors);
+        assert_eq!(read_be_u32(&pvd[84..88]), disk_lba + disk_sectors);
         assert_eq!(read_le_u16(&pvd[120..122]), 1);
         assert_eq!(read_be_u16(&pvd[122..124]), 1);
         assert_eq!(read_le_u32(&pvd[140..144]), ISO_L_PATH_LBA);
@@ -1454,7 +1482,7 @@ mod tests {
 
         let root_start = ISO_ROOT_LBA as usize * ISO_SECTOR_SIZE;
         let root = directory_records(&iso[root_start..root_start + ISO_SECTOR_SIZE]);
-        assert_eq!(root.len(), 5);
+        assert_eq!(root.len(), 6);
         assert_eq!(record_name(root[0]), &[0]);
         assert_eq!(record_name(root[1]), &[1]);
         assert_eq!(read_le_u32(&root[0][2..6]), ISO_ROOT_LBA);
@@ -1466,6 +1494,9 @@ mod tests {
         assert_eq!(record_name(root[4]), b"ESP.IMG;1");
         assert_eq!(read_le_u32(&root[4][2..6]), ISO_ESP_LBA);
         assert_eq!(read_le_u32(&root[4][10..14]), esp.len() as u32);
+        assert_eq!(record_name(root[5]), b"LIBRARYOS.IMG;1");
+        assert_eq!(read_le_u32(&root[5][2..6]), disk_lba);
+        assert_eq!(read_le_u32(&root[5][10..14]), disk.len() as u32);
 
         let efi_start = ISO_EFI_LBA as usize * ISO_SECTOR_SIZE;
         let efi = directory_records(&iso[efi_start..efi_start + ISO_SECTOR_SIZE]);
@@ -1521,6 +1552,8 @@ mod tests {
         assert_eq!(&iso[boot_start..boot_start + boot.len()], &boot);
         let init_start = init_lba as usize * ISO_SECTOR_SIZE;
         assert_eq!(&iso[init_start..init_start + init.len()], &init);
+        let disk_start = disk_lba as usize * ISO_SECTOR_SIZE;
+        assert_eq!(&iso[disk_start..disk_start + disk.len()], &disk);
     }
 
     #[test]
@@ -1550,11 +1583,19 @@ mod tests {
         assert_eq!(&libos_dir[96..107], b"LD      SO ");
         assert_eq!(&libos_dir[128..139], b"LIBC    SO ");
 
-        let iso = build_iso_with_extras(&boot, &init, &extras).unwrap();
+        let iso = build_iso_with_extras(&boot, &init, &extras, &disk).unwrap();
         let libos_start = ISO_LIBOS_LBA as usize * ISO_SECTOR_SIZE;
         let libos = directory_records(&iso[libos_start..libos_start + ISO_SECTOR_SIZE]);
         assert_eq!(libos.len(), 5);
         assert_eq!(record_name(libos[3]), b"LD.SO;1");
         assert_eq!(record_name(libos[4]), b"LIBC.SO;1");
+
+        let root_start = ISO_ROOT_LBA as usize * ISO_SECTOR_SIZE;
+        let root = directory_records(&iso[root_start..root_start + ISO_SECTOR_SIZE]);
+        let disk_record = root.last().unwrap();
+        assert_eq!(record_name(disk_record), b"LIBRARYOS.IMG;1");
+        let disk_lba = read_le_u32(&disk_record[2..6]) as usize;
+        let disk_start = disk_lba * ISO_SECTOR_SIZE;
+        assert_eq!(&iso[disk_start..disk_start + disk.len()], &disk);
     }
 }

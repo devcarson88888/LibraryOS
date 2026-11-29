@@ -16,7 +16,7 @@ LibraryOS 是一個從零開始的 Rust、x86_64、UEFI 原生輕量內核。**�
 - Ring 3 使用者程式、`syscall` / `sysret`、最小 GDT / TSS / IDT 與 CPU exception 診斷。
 - 單一使用者程序；程式結束後進入內建於核心的互動 shell。
 - 開機前把 ESP 內容預載到 `LoaderData`，形成唯讀、大小寫不敏感的記憶體 VFS。
-- FAT16 ESP 磁碟與 ISO9660 映像；ISO 的 El Torito boot image 包含完整 EFI 與 `/LIBOS` 內容。
+- FAT16 ESP 磁碟與 ISO9660 映像；ISO 的 El Torito boot image 包含完整 EFI 與 `/LIBOS` 內容，根目錄另含完整可寫入磁碟映像。
 
 ## Linux ELF 相容範圍
 
@@ -106,7 +106,7 @@ LibraryOS/
 - Git Bash / WSL / Linux shell 來執行 `build.sh`。
 - GNU Make 可選，僅用於 `make install`；Windows 也可直接用 `bash install.sh`。
 
-不需要 Linux kernel source、GNU `mtools`、`xorriso`、C compiler 或外部 Rust crate。`tools/mkimage.rs` 會直接產生 FAT16 ESP 磁碟與 ISO9660；ISO 的 El Torito UEFI boot image 是完整的 16 MiB FAT16 ESP 映像。
+不需要 Linux kernel source、GNU `mtools`、`xorriso`、C compiler 或外部 Rust crate。`tools/mkimage.rs` 會直接產生 FAT16 ESP 磁碟與 ISO9660；ISO 的 El Torito UEFI boot image 是完整的 16 MiB FAT16 ESP 映像，並同時把完整 64 MiB ESP + MBR 磁碟映像放在根目錄 `LIBRARYOS.IMG;1`。
 
 ## 建置
 
@@ -121,7 +121,7 @@ bash build.sh
 - `target/x86_64-unknown-uefi/release/libraryos.efi`：UEFI PE32+ 應用程式。
 - `build/init`：預設靜態 Linux x86_64 ELF 範例。
 - `build/LibraryOS.img`：MBR + 64 MiB FAT16 EFI System Partition。
-- `build/LibraryOS.iso`：ISO9660，內嵌 16 MiB FAT16 ESP 作為 OVMF El Torito boot image。
+- `build/LibraryOS.iso`：ISO9660，內嵌 16 MiB FAT16 ESP 作為 OVMF El Torito boot image，並在根目錄提供完整的 `LIBRARYOS.IMG;1`（內容等同 `LibraryOS.img`）。
 - `build/staging/`：與 ESP 內容相同的檔案樹。
 
 只執行 `cargo build --release` 也會編譯 EFI 和內嵌的 init ELF，但不會打包磁碟 / ISO。
