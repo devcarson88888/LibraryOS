@@ -38,6 +38,29 @@ mod memory {
     }
 }
 
+mod rtc {
+    #[derive(Clone, Copy)]
+    pub struct DateTime {
+        pub year: u16,
+        pub month: u8,
+        pub day: u8,
+        pub hour: u8,
+        pub minute: u8,
+        pub second: u8,
+    }
+
+    pub fn read() -> Option<DateTime> {
+        Some(DateTime {
+            year: 2026,
+            month: 11,
+            day: 29,
+            hour: 13,
+            minute: 45,
+            second: 26,
+        })
+    }
+}
+
 mod syscall {
     pub const OS_RELEASE: &[u8] =
         b"NAME=\"LibraryOS\"\nPRETTY_NAME=\"LibraryOS 0.1\"\nID=libraryos\nVERSION_ID=0.1\n";

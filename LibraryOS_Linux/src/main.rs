@@ -13,6 +13,7 @@ mod font;
 mod installer;
 mod keyboard;
 mod memory;
+mod rtc;
 mod shell;
 mod syscall;
 mod uefi;

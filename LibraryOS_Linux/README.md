@@ -49,6 +49,7 @@ LibraryOS 是一個從零開始的 Rust、x86_64、UEFI 原生輕量內核。**�
 | CPU / 隨機 | `sched_getaffinity`、`sched_yield`、`getrandom` | 回報 CPU 0 的 mask；`getrandom` 為核心內的偽隨機來源 |
 | 限制 | `prlimit64` | 回報 fd 上限與基本 stack / address-space 限制 |
 | 系統資訊 | `uname` | 回報 LibraryOS 名稱、版本與 `x86_64` |
+| Shell 時鐘 | `date` | 直接讀取 CMOS RTC，輸出 `YYYY-MM-DD HH:MM:SS` |
 | 時間 | `time`、`gettimeofday`、`clock_gettime`、`nanosleep` | 提供可遞增的模擬時間，不依賴真實 RTC |
 | 訊號 | `rt_sigaction`、`rt_sigprocmask`、`sigaltstack` | 最小相容回傳；不提供真實訊號投遞 |
 | 結束 | `exit`、`exit_group` | 印出結束狀態並進入核心 shell |
@@ -288,7 +289,7 @@ shell 是有狀態的內核元件，不是使用者程序。它維護自己的�
 - 目錄：`pwd`、`cd`、`pushd`、`popd`、`dirs`；支援相對路徑、絕對路徑、`cd -` 與 `OLDPWD` / `PWD`。
 - 唯讀 VFS 文字工具：`ls`、`cat`、`head`、`tail`、`wc`、`grep`。`grep` 是固定字串比對，支援 `-i`、`-n`、`-v`，沒有 regex。
 - 測試：`test` 與 `[ ... ]`，支援字串、整數比較、`-z`、`-n`、`-e`、`-f`、`-d`、`-s` 與 `!`。
-- 系統資訊：`uname`、`whoami`、`free`、`ulimit`、`umask`、`times`、`hash`。
+- 系統資訊：`uname`、`date`、`whoami`、`free`、`ulimit`、`umask`、`times`、`hash`。
 - 變數：`export`、`readonly`、`declare`、`typeset`、`unset`、`set`、`env`、`printenv`、`printf -v`、`let`。
 - Alias / 歷史：`alias`、`unalias`、`history`、`history -c`、`type`、`command`。
 - 執行 / 輸入：`eval`、`.`、`source`、`read`、`time`。

@@ -1,4 +1,4 @@
-use crate::{arch::x86_64, console, installer, keyboard, memory, uefi, vfs};
+use crate::{arch::x86_64, console, installer, keyboard, memory, rtc, uefi, vfs};
 
 const MAX_LINE_LENGTH: usize = 256;
 const MAX_WORDS: usize = 16;
@@ -373,6 +373,7 @@ impl Shell {
                 };
             }
             b"uname" => self.last_status = i64::from(!print_uname(arguments)),
+            b"date" => self.last_status = i64::from(!print_date(arguments)),
             b"whoami" => {
                 console::write(b"root\r\n");
                 self.last_status = 0;
@@ -1187,6 +1188,7 @@ fn print_help() {
   ls [path]            List the read-only VFS\r\n\
   cat / head / tail / wc / grep\r\n\
   uname [-a|-s|-r|-m]  Print system information\r\n\
+  date                 Print the CMOS RTC date and time\r\n\
   whoami               Print root\r\n\
   free [-b|-k|-m]      Print physical memory usage\r\n\
   export / readonly / declare / typeset / unset / set / env / printenv\r\n\
@@ -1269,6 +1271,47 @@ fn uname_value(arguments: &[u8]) -> Option<&'static [u8]> {
         b"-a" => Some(UNAME_ALL),
         _ => None,
     }
+}
+
+fn print_date(arguments: &[u8]) -> bool {
+    match trim_spaces(arguments) {
+        b"" => {}
+        b"--help" => {
+            console::write(b"date: print the CMOS RTC date as YYYY-MM-DD HH:MM:SS\r\n");
+            return true;
+        }
+        _ => {
+            console::write(b"date: options and formats are not supported\r\n");
+            return false;
+        }
+    }
+    let Some(value) = rtc::read() else {
+        console::write(b"date: CMOS RTC is unavailable\r\n");
+        return false;
+    };
+    write_padded_number(value.year.into(), 4);
+    console::write(b"-");
+    write_padded_number(value.month.into(), 2);
+    console::write(b"-");
+    write_padded_number(value.day.into(), 2);
+    console::write(b" ");
+    write_padded_number(value.hour.into(), 2);
+    console::write(b":");
+    write_padded_number(value.minute.into(), 2);
+    console::write(b":");
+    write_padded_number(value.second.into(), 2);
+    console::write(b"\r\n");
+    true
+}
+
+fn write_padded_number(value: u64, width: usize) {
+    let mut digits = [b'0'; 4];
+    let mut remaining = value;
+    for digit in digits.iter_mut().rev() {
+        *digit = b'0' + (remaining % 10) as u8;
+        remaining /= 10;
+    }
+    console::write(&digits[4 - width..]);
 }
 
 fn print_listing(shell: &Shell, arguments: &[u8]) -> bool {
@@ -2163,6 +2206,7 @@ fn is_builtin(name: &[u8]) -> bool {
             | b"test"
             | b"["
             | b"uname"
+            | b"date"
             | b"whoami"
             | b"free"
             | b"clear"
@@ -2483,6 +2527,26 @@ mod tests {
         assert!(shell.execute_line(b"umask 1000"));
         assert_eq!(shell.last_status, 2);
         assert_eq!(console::take_output(), b"umask: invalid mask\r\n");
+    }
+
+    #[test]
+    fn date_prints_the_cmos_rtc_time() {
+        console::take_output();
+        let mut shell = Shell::new();
+        assert!(shell.execute_line(b"date"));
+        assert_eq!(shell.last_status, 0);
+        assert_eq!(console::take_output(), b"2026-11-29 13:45:26\r\n");
+        assert!(shell.execute_line(b"date --help"));
+        assert_eq!(shell.last_status, 0);
+        assert!(console::take_output().ends_with(b"YYYY-MM-DD HH:MM:SS\r\n"));
+        assert!(shell.execute_line(b"date +%F"));
+        assert_eq!(shell.last_status, 1);
+        assert_eq!(
+            console::take_output(),
+            b"date: options and formats are not supported\r\n"
+        );
+        assert!(shell.execute_line(b"type date"));
+        assert_eq!(console::take_output(), b"date is a shell builtin\r\n");
     }
 
     #[test]
