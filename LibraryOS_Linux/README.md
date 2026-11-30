@@ -2,13 +2,13 @@
 
 LibraryOS 是一個從零開始的 Rust、x86_64、UEFI 原生輕量內核。**它不是 Linux，也沒有修改或嫁接 Linux 原始碼。** 它實作一層 Linux x86_64 syscall ABI 相容介面，讓代表性 Linux ELF 程式直接在 Ring 3 執行。
 
-目前支援經過實測的靜態程式、靜態 PIE，以及使用 musl / glibc 動態 linker 的簡單程式；這不等於支援所有 Linux 發行版或所有 Linux 程式。程序模型仍是單程序，沒有 `fork`、`exec`、排程或完整 POSIX 服務。
+目前支援經過實測的靜態程式、靜態 PIE，以及使用 musl / glibc dynamic linker 的簡單程式；這不等於支援所有 Linux 發行版或所有 Linux 程式。核心已有 timer interrupt、Ring 3 使用者模式、round-robin scheduler，以及 `fork`、基本 `clone`、`execve`、`wait4` 與每程序分頁表；尚不是完整 POSIX 作業系統。
 
 ## 目前能力
 
 - 只走 UEFI，不提供 Legacy BIOS / CSM 開機路徑。
 - UEFI 載入器以 64 位元長模式執行，呼叫 `ExitBootServices` 後切換到自建分頁表。
-- 自建 4 GiB identity map、實體頁 bitmap 配置器、4 KiB 使用者頁、NX 權限與 SMEP。
+- 自建 4 GiB 高階 direct map、實體頁 bitmap 配置器、4 KiB 使用者頁、NX 權限與 SMEP。
 - GOP 軟體繪圖抗鋸齒 ASCII 文字控制台、橘色標題列與黑底 shell、UEFI text output fallback，加上 COM1 serial 輸出。
 - i8042 / PS/2 輪詢鍵盤輸入，QEMU 圖形視窗中的按鍵可直接送入 live 或核心 shell。
 - 首次開機進入 live UEFI shell；`install` 在 `ExitBootServices` 前以磁碟優先的精靈流程，安全安裝到既有 EFI 分割區或整顆 MBR／GPT 磁碟。
@@ -16,8 +16,10 @@ LibraryOS 是一個從零開始的 Rust、x86_64、UEFI 原生輕量內核。**�
 - `update` 可離線比對版本並驗證更新套件；`upgrade` 可把較新的套件安裝到另一個 EFI 分割區。
 - live UEFI 模式可透過 firmware 的 WiFi2 protocol 掃描、連線與中斷 WiFi；核心模式沒有網路堆疊或 WiFi 驅動程式。
 - ELF64 `ET_EXEC` / `ET_DYN` 載入器，支援多個 `PT_LOAD`、BSS 清零、`PT_INTERP`、`PT_PHDR`、Linux 初始堆疊與 auxv。
-- Ring 3 使用者程式、`syscall` / `sysret`、最小 GDT / TSS / IDT 與 CPU exception 診斷。
-- 單一使用者程序；程式結束後進入內建於核心的互動 shell。
+- Ring 3 使用者程式、`syscall` / `sysret`、最小 GDT / TSS / IDT、8259 PIC 與 100 Hz PIT timer interrupt。
+- 最多 32 個 task 的單 CPU round-robin preemptive scheduler、每 task 獨立 kernel stack、XMM／MXCSR 狀態保存、深拷貝 fork 分頁表與延遲 zombie 回收。
+- 使用者映射不可覆寫 kernel image 或 framebuffer 的 identity mapping；分頁表配置失敗會向 `fork` / `execve` 回傳錯誤而不是 panic。
+- `fork`、基本 fork 語意 `clone`、`execve`、`wait4`、程序睡眠 / yield、monotonic clock 與 futex wait / wake / timeout；初始程序結束後回到核心互動 shell。
 - 開機前把 ESP 內容預載到 `LoaderData`，形成唯讀、大小寫不敏感的記憶體 VFS。
 - FAT32 ESP 磁碟與 ISO9660 映像；ISO 的 El Torito boot image 使用 16 MiB FAT16 live ESP，根目錄另含完整的 64 MiB FAT32 可寫入磁碟映像。
 
@@ -46,16 +48,17 @@ LibraryOS 是一個從零開始的 Rust、x86_64、UEFI 原生輕量內核。**�
 | 目錄 | `getdents64`、`lseek` | 回傳 `linux_dirent64`；目錄支援 `SEEK_SET` / `SEEK_CUR`；目錄不可用 `read` |
 | 目錄 / 路徑 | `getcwd`、`chdir`、`fchdir`、`access`、`faccessat`、`faccessat2` | 支援程序工作目錄、`.` / `..` 正規化與唯讀存在性檢查 |
 | 連結 | `readlink`、`readlinkat` | `/proc/self/exe` 回傳 `/init`；VFS 沒有一般 symlink |
-| 記憶體 | `mmap`、`mprotect`、`munmap`、`brk`、`madvise` | 匿名與檔案映射、`MAP_FIXED`、`MAP_FIXED_NOREPLACE`、頁權限修改與 heap 擴縮 |
-| 執行緒 / runtime | `arch_prctl`、`set_tid_address`、`set_robust_list`、`rseq`、`futex` | 支援 x86_64 FS/GS 與 musl/glibc 啟動所需的基本行為；`rseq` 回傳 `-ENOSYS` |
-| 身分 / 程序 | `getpid`、`gettid`、`getppid`、`getuid`、`geteuid`、`getgid`、`getegid` | 單程序身份：pid / tid = 1、ppid = 0、uid / gid = 0 |
-| CPU / 隨機 | `sched_getaffinity`、`sched_yield`、`getrandom` | 回報 CPU 0 的 mask；`getrandom` 為核心內的偽隨機來源 |
+| 記憶體 | `mmap`、`mprotect`、`munmap`、`brk`、`madvise` | 每程序獨立匿名與檔案映射、`MAP_FIXED`、`MAP_FIXED_NOREPLACE`、頁權限修改與 heap 擴縮；fork 深拷貝使用者分頁表 |
+| 執行緒 / runtime | `arch_prctl`、`set_tid_address`、`set_robust_list`、`rseq`、`futex` | 支援 x86_64 FS/GS 與 musl/glibc 啟動所需的基本行為；`rseq` 回傳 `-ENOSYS`；futex 提供 wait、wake 與 timeout |
+| 程序 | `fork`、`clone`、`execve`、`wait4` | 建立私有地址空間子程序、基本 fork 語義 clone、載入新 ELF、等待特定或任一子程序並取得 exit status |
+| 身分 / 程序 | `getpid`、`gettid`、`getppid`、`getuid`、`geteuid`、`getgid`、`getegid` | 回傳真實 pid / tid / ppid；目前 uid / gid / euid / egid = 0 |
+| CPU / 隨機 | `sched_getaffinity`、`sched_yield`、`getrandom` | 回報 CPU 0 的 mask；`sched_yield` 觸發 round-robin 排程；`getrandom` 為核心內的偽隨機來源 |
 | 限制 | `prlimit64` | 回報 fd 上限與基本 stack / address-space 限制 |
 | 系統資訊 | `uname` | 回報 LibraryOS 名稱、版本與 `x86_64` |
 | Shell 時鐘 | `date` | 直接讀取 CMOS RTC，輸出 `YYYY-MM-DD HH:MM:SS` |
-| 時間 | `time`、`gettimeofday`、`clock_gettime`、`nanosleep` | 提供可遞增的模擬時間，不依賴真實 RTC |
+| 時間 | `time`、`gettimeofday`、`clock_gettime`、`nanosleep` | 提供 100 Hz monotonic clock、可遞增時間與會阻塞目前 task 的 sleep |
 | 訊號 | `rt_sigaction`、`rt_sigprocmask`、`sigaltstack` | 最小相容回傳；不提供真實訊號投遞 |
-| 結束 | `exit`、`exit_group` | 印出結束狀態並進入核心 shell |
+| 結束 | `exit`、`exit_group` | 將 task 轉為 zombie 並通知 parent；PID 1 結束時印出狀態並回到核心 shell |
 
 不支援的 syscall 會印出診斷並回傳 `-ENOSYS`。`ioctl` 與 `tgkill` 目前也回傳 `-ENOSYS`。fd、errno、clock、futex 與訊號語意只實作到上述相容子集，不是完整 Linux 核心。
 
@@ -81,7 +84,8 @@ LibraryOS/
     │   ├── main.rs           # UEFI 入口、ExitBootServices、內核啟動
     │   ├── memory.rs         # 分頁、實體頁配置器、kernel bump heap
     │   ├── elf.rs            # ELF64 static / PIE / dynamic 載入
-    │   ├── syscall.rs        # Linux x86_64 syscall 表與程序狀態
+    │   ├── scheduler.rs      # task、round-robin 排程、context switch、fork/wait
+    │   ├── syscall.rs        # Linux x86_64 syscall 表與每程序狀態
     │   ├── vfs.rs            # ESP 預載、唯讀 VFS、目錄列舉
     │   ├── version.rs        # Cargo package version 的統一版本字串
     │   ├── sha256.rs         # 無配置 SHA-256 更新套件檢查
@@ -97,7 +101,8 @@ LibraryOS/
     │   ├── uefi.rs           # 最小 UEFI ABI 與 protocol 定義
     │   └── arch/x86_64.rs    # GDT/TSS/IDT、MSR、syscall/sysret、I/O
     ├── userspace/
-    │   ├── hello.rs          # 無 libc 的靜態 Linux ABI 測試程式
+    │   ├── hello.rs          # 無 libc 的靜態 Linux ABI 與多程序整合測試
+    │   ├── exec_target.rs    # 用於驗證 execve 的最小靜態 ELF
     │   └── linker.ld
     ├── tools/mkimage.rs      # 無外部依賴的 FAT32 / FAT16 + ISO9660 打包器
     ├── tools/install.rs      # 主機端安裝映像與實體磁碟寫入工具
@@ -318,6 +323,8 @@ LIBRARYOS_BOOT=iso bash build.sh --test
 
 也可用 `LIBRARYOS_LD`、`LIBRARYOS_LIBC` 明確指定單一 loader / C library。smoke test 會先等待 live shell，再透過 TCP serial 輸入 `run-init`；成功條件是程序輸出 `LibraryOS: process exited with status 0`，並且存在設定的 `LIBRARYOS_EXPECT` marker。CPU exception、panic、ELF 載入失敗、`ExitBootServices` 失敗、非零結束狀態或 embedded init fallback 都會讓 smoke test 失敗。
 
+預設 init 還是多程序整合測試，會驗證 timer interrupt、初始 stack 對齊、`fork`、XMM 狀態隔離、私有 `mmap`、`nanosleep`、monotonic clock、阻塞 `wait4`（包含 pid 0）、`execve`、`sched_yield`、futex timeout 與 `mmap` offset overflow；磁碟與 ISO smoke test 都必須完整通過。
+
 ## 開發驗證
 
 不需要 QEMU 即可檢查 Rust 程式與映像打包邏輯：
@@ -435,7 +442,7 @@ LibraryOS /etc/ > for ((i=0; i<3; i++)); do echo $i; done
 
 Bash 風格的程序與語言功能仍有限制：
 
-- 單程序內核沒有 jobs、外部程序或排程：`jobs`、`fg`、`bg`、`wait`、`disown`、`suspend`、`coproc`、`kill`、`exec` 與外部命令會明確回報不可用。
+- 核心互動 shell 仍沒有 jobs、外部程序執行、pipeline 或重定向：`jobs`、`fg`、`bg`、`wait`、`disown`、`suspend`、`coproc`、`kill` 與外部命令會明確回報不可用。使用者程式的 `fork` / `execve` 由 syscall 提供，但 shell 尚未接上程序管理。
 - Parser 會辨認 pipeline 與重定向，但執行時明確拒絕；VFS 唯讀，沒有可寫檔案、pipe 或一般 tty。
 - `time` 可執行內建命令但不提供時間量測，`times` 目前回報固定零值；`ulimit` 只能查詢，不能修改限制；`hash` 沒有外部命令快取，`env` 只列印環境而無法啟動程序，`fc -e` 與 `bind` 沒有外部編輯器／readline keymap。
 - `set -e`、基本 `set -u`、allexport、xtrace、noclobber 與 nullglob 已有可觀察行為，但不是完整 Bash 語意；`trap` 可記錄與查詢 action，尚未在訊號或 shell 事件實際執行；補全的互動 Tab 觸發仍未實作，`compgen` 可列出目前可用的補全候選。
@@ -446,15 +453,15 @@ Bash 風格的程序與語言功能仍有限制：
 
 ## 目前限制
 
-- 初始堆疊固定為 `argc=1`、`argv[0]="/init"`，沒有命令列參數或環境變數介面。
-- 單 CPU、單程序，沒有 `fork`、`exec`、`wait4`、排程、真實訊號、pipe、socket 或核心網路堆疊；WiFi 僅限 live UEFI 的 firmware WiFi2。
+- `run-init` 啟動的初始程式固定使用 `argc=1`、`argv[0]="/init"`，沒有命令列參數或環境變數介面；`execve` 本身可接收新程式的 argv / envp。
+- 單 CPU、最多 32 個 task；`clone` 目前只提供基本 fork 語義，不是完整 pthread / clone flag 支援。尚無真實訊號、pipe、socket 或核心網路堆疊；WiFi 僅限 live UEFI 的 firmware WiFi2。
 - stdin 回傳 EOF；互動輸入只走核心 shell，不提供一般 tty。
 - VFS 唯讀，沒有可寫檔案系統、持久化、一般 symlink 或完整 inode 語意；live installer 是在 `ExitBootServices` 前直接寫入目標磁碟，不改變 VFS 的唯讀性質。
-- `mmap` 可接受 `MAP_SHARED`，但沒有跨程序共享頁或檔案回寫；單程序下不等於完整 Linux shared-memory 語意。
-- 動態相容只驗證到簡單 musl / glibc 程式，不保證所有發行版、所有 libc 功能或所有 linker 版本。
-- BusyBox 等 multicall 工具可作為單一 applet 程式的基礎，但 BusyBox `init` 需要程序建立與 `wait4`，目前不會成功。
+- `mmap` 可接受 `MAP_SHARED`，但沒有跨程序共享頁或檔案回寫，不等於完整 Linux shared-memory 語意。
+- 動態相容只驗證到簡單 musl / glibc 程式，不保證所有發行版、所有 libc 功能或所有 linker 版本；本次多程序整合測試使用無 libc 的靜態 ELF。
+- BusyBox 等 multicall 工具可作為單一 applet 程式的基礎，但 BusyBox `init` 仍需要更完整的程序、訊號、pipe、tty 與其他 syscall，目前不會成功。
 - live shell 使用 UEFI `ConIn`，可透過 firmware 使用 PS/2 或 USB legacy 鍵盤；核心 shell 在 `ExitBootServices` 後初始化 8042、設定 scancode set 2 與 controller 翻譯，並啟用掃描，USB 鍵盤仍需主機板提供 USB legacy emulation；兩者皆支援方向鍵歷史與游標編輯，COM1 亦支援 ANSI `ESC [ A/B/C/D/H/F`。
-- identity map 與實體頁 bitmap 上限為 4 GiB；kernel heap 是 1 MiB bump allocator，`dealloc` 不回收。
-- 真實主機移植前仍需處理 ACPI、APIC、中斷、較高實體位址、不同 GOP pixel format、安全開機與驅動程式。
+- 高階 direct map 與實體頁 bitmap 上限為 4 GiB；kernel heap 是 1 MiB bump allocator，`dealloc` 不回收。
+- 真實主機移植前仍需處理 ACPI、APIC、多核心、更完整中斷管理、較高實體位址、不同 GOP pixel format、安全開機與驅動程式。
 
 GUI 桌面與視窗系統會在文字主控台、記憶體管理與 syscall 基礎穩定後再加入。

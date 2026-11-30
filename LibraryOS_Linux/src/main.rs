@@ -14,6 +14,7 @@ mod installer;
 mod keyboard;
 mod memory;
 mod rtc;
+mod scheduler;
 mod sha256;
 mod shell;
 mod syscall;
@@ -59,6 +60,13 @@ pub unsafe extern "win64" fn efi_main(
     console::serial_init();
     console::install_uefi_output(system_table.con_out);
 
+    if let Err(error) = unsafe { reserve_kernel_image(image_handle, boot_services) } {
+        uefi_console.print(b"LibraryOS: cannot reserve kernel image: ");
+        uefi_console.print(error.as_bytes());
+        uefi_console.print(b"\n");
+        return EFI_ERROR;
+    }
+
     uefi_console.print(b"LibraryOS: from-scratch x86_64 UEFI kernel\n");
     uefi_console.print(b"LibraryOS: not Linux; Linux x86_64 ABI compatibility layer\n");
 
@@ -75,6 +83,9 @@ pub unsafe extern "win64" fn efi_main(
 
     if let Some(info) = framebuffer {
         if let Some(mut fb_console) = FramebufferConsole::new(info) {
+            if memory::reserve_identity_range(info.base, info.size as u64).is_err() {
+                x86_64::halt_forever();
+            }
             fb_console.clear();
             fb_console.write(version::TITLE);
             fb_console.write(b"\n");
@@ -108,16 +119,16 @@ pub unsafe extern "win64" fn efi_main(
 
     x86_64::cli();
     memory::init_physical(memory_map, memory_map_size, descriptor_size);
-    let page_tables = PageTables::new();
+    let mut page_tables = PageTables::new_bootstrap();
     page_tables.activate();
     memory::set_page_tables(page_tables);
 
     let heap_frames =
         memory::allocate_contiguous(memory::HEAP_PAGES).expect("kernel heap allocation failed");
-    memory::init_heap(heap_frames as *mut u8, memory::HEAP_SIZE);
+    memory::init_heap(memory::physical_to_virtual(heap_frames), memory::HEAP_SIZE);
     let stack_frames = memory::allocate_contiguous(memory::KERNEL_STACK_PAGES)
         .expect("kernel stack allocation failed");
-    let kernel_stack_top = (stack_frames as usize + memory::KERNEL_STACK_SIZE) as u64;
+    let kernel_stack_top = stack_frames + memory::KERNEL_STACK_SIZE as u64;
 
     console::write(b"LibraryOS: boot services exited; kernel is now in control\n");
     console::write(b"LibraryOS: physical memory: ");
@@ -125,8 +136,8 @@ pub unsafe extern "win64" fn efi_main(
     console::write(b" bytes available\n");
     console::write(b"LibraryOS: loading Linux ELF...\n");
 
-    x86_64::init(kernel_stack_top);
-    let loaded = match elf::load(init) {
+    x86_64::init(memory::physical_to_virtual(kernel_stack_top) as u64);
+    let loaded = match elf::load(&mut page_tables, init, &[b"/init".as_slice()], &[]) {
         Ok(loaded) => loaded,
         Err(error) => {
             console::write(b"LibraryOS: ELF load failed: ");
@@ -136,8 +147,28 @@ pub unsafe extern "win64" fn efi_main(
         }
     };
 
-    syscall::init(init, loaded.program_break);
+    syscall::set_init_image(init);
+    scheduler::init(
+        page_tables,
+        kernel_stack_top,
+        syscall::Process::new(loaded.program_break),
+    );
     x86_64::enter_user(loaded.entry, loaded.stack_pointer);
+}
+
+unsafe fn reserve_kernel_image(
+    image_handle: *mut core::ffi::c_void,
+    boot_services: &mut uefi::BootServices,
+) -> Result<(), &'static str> {
+    let mut loaded_image: *mut core::ffi::c_void = core::ptr::null_mut();
+    if (boot_services.handle_protocol())(image_handle, &uefi::LOADED_IMAGE_GUID, &mut loaded_image)
+        != EFI_SUCCESS
+        || loaded_image.is_null()
+    {
+        return Err("LoadedImage protocol is unavailable");
+    }
+    let image = &*(loaded_image as *const uefi::LoadedImage);
+    memory::reserve_identity_range(image.image_base as u64, image.image_size)
 }
 
 static mut MEMORY_MAP_BUFFER: [u8; 32 * 1024] = [0; 32 * 1024];

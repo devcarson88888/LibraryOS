@@ -17,6 +17,36 @@ const IA32_STAR: u32 = 0xc000_0081;
 const IA32_LSTAR: u32 = 0xc000_0082;
 const IA32_FMASK: u32 = 0xc000_0084;
 
+const PIC1_COMMAND: u16 = 0x20;
+const PIC1_DATA: u16 = 0x21;
+const PIC2_COMMAND: u16 = 0xa0;
+const PIC2_DATA: u16 = 0xa1;
+const PIT_COMMAND: u16 = 0x43;
+const PIT_CHANNEL0: u16 = 0x40;
+const PIT_FREQUENCY: u64 = 100;
+const PIT_DIVISOR: u16 = (1_193_182 / PIT_FREQUENCY) as u16;
+
+static DEFAULT_MXCSR: u32 = 0x1f80;
+
+pub unsafe fn save_fpu(state: *mut u8) {
+    asm!("fxsave64 [{}]", in(reg) state, options(nostack));
+}
+
+pub unsafe fn restore_fpu(state: *const u8) {
+    asm!("fxrstor64 [{}]", in(reg) state, options(nostack));
+}
+
+pub unsafe fn reset_fpu(state: *mut u8) {
+    asm!(
+        "fninit",
+        "ldmxcsr [{}]",
+        "fxsave64 [{}]",
+        in(reg) &DEFAULT_MXCSR,
+        in(reg) state,
+        options(nostack),
+    );
+}
+
 core::arch::global_asm!(
     r#"
 .section .text
@@ -25,6 +55,12 @@ syscall_entry:
     swapgs
     mov qword ptr gs:[0], rsp
     mov rsp, qword ptr gs:[8]
+
+    push 0x1b
+    push qword ptr gs:[0]
+    push r11
+    push 0x23
+    push rcx
 
     push r15
     push r14
@@ -41,12 +77,14 @@ syscall_entry:
     push rdx
     push rsi
     push rdi
-    sub rsp, 40
 
-    lea rcx, [rsp + 40]
+    mov rbx, rsp
+    sub rsp, 32
+    mov rcx, rbx
     call rust_syscall_dispatch
-    mov qword ptr [rsp + 72], rax
-    add rsp, 40
+    add rsp, 32
+    mov qword ptr [rbx + 32], rax
+    mov rsp, rbx
 
     pop rdi
     pop rsi
@@ -63,10 +101,8 @@ syscall_entry:
     pop r13
     pop r14
     pop r15
-
-    mov rsp, qword ptr gs:[0]
     swapgs
-    sysretq
+    iretq
 
 .macro ISR_NOERR number
 .global isr\number
@@ -116,14 +152,110 @@ ISR_NOERR 29
 ISR_ERR 30
 ISR_NOERR 31
 
+.macro IRQ number, vector
+.global irq\number
+irq\number:
+    cli
+    cmp qword ptr [rsp + 8], 0x23
+    jne 1f
+    swapgs
+1:
+    push r15
+    push r14
+    push r13
+    push r12
+    push rbp
+    push rbx
+    push r11
+    push r10
+    push r9
+    push r8
+    push rax
+    push rcx
+    push rdx
+    push rsi
+    push rdi
+    mov rbx, rsp
+    sub rsp, 32
+    mov rcx, rbx
+    mov edx, \vector
+    call rust_irq_dispatch
+    add rsp, 32
+    mov rsp, rbx
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
+    pop r8
+    pop r9
+    pop r10
+    pop r11
+    pop rbx
+    pop rbp
+    pop r12
+    pop r13
+    pop r14
+    pop r15
+    cmp qword ptr [rsp + 8], 0x23
+    jne 2f
+    swapgs
+2:
+    iretq
+.endm
+
+IRQ 0, 32
+IRQ 1, 33
+IRQ 2, 34
+IRQ 3, 35
+IRQ 4, 36
+IRQ 5, 37
+IRQ 6, 38
+IRQ 7, 39
+IRQ 8, 40
+IRQ 9, 41
+IRQ 10, 42
+IRQ 11, 43
+IRQ 12, 44
+IRQ 13, 45
+IRQ 14, 46
+IRQ 15, 47
+
+.global isr_default
+isr_default:
+    push 0
+    push 255
+    jmp isr_common
+
 isr_common:
     cli
     sub rsp, 40
     lea rcx, [rsp + 40]
+    sub rsp, 32
     call exception_handler
 1:
     hlt
     jmp 1b
+
+.global restore_task
+restore_task:
+    pop rdi
+    pop rsi
+    pop rdx
+    pop rcx
+    pop rax
+    pop r8
+    pop r9
+    pop r10
+    pop r11
+    pop rbx
+    pop rbp
+    pop r12
+    pop r13
+    pop r14
+    pop r15
+    swapgs
+    iretq
 
 .global reload_segments
 reload_segments:
@@ -145,6 +277,7 @@ reload_segments:
 extern "C" {
     static syscall_entry: u8;
     fn reload_segments();
+    fn restore_task();
     static isr0: u8;
     static isr1: u8;
     static isr2: u8;
@@ -177,6 +310,23 @@ extern "C" {
     static isr29: u8;
     static isr30: u8;
     static isr31: u8;
+    static irq0: u8;
+    static irq1: u8;
+    static irq2: u8;
+    static irq3: u8;
+    static irq4: u8;
+    static irq5: u8;
+    static irq6: u8;
+    static irq7: u8;
+    static irq8: u8;
+    static irq9: u8;
+    static irq10: u8;
+    static irq11: u8;
+    static irq12: u8;
+    static irq13: u8;
+    static irq14: u8;
+    static irq15: u8;
+    static isr_default: u8;
 }
 
 #[repr(C, align(16))]
@@ -203,10 +353,6 @@ impl TaskStateSegment {
     fn set_rsp0(&mut self, value: u64) {
         self.words[1] = value as u32;
         self.words[2] = (value >> 32) as u32;
-    }
-
-    fn set_iomap_base(&mut self, value: u16) {
-        self.words[24] = value as u32;
     }
 }
 
@@ -237,7 +383,7 @@ struct InterruptDescriptor {
 
 #[repr(C, align(16))]
 struct InterruptDescriptorTable {
-    entries: [InterruptDescriptor; 32],
+    entries: [InterruptDescriptor; 256],
 }
 
 static mut GDT: GlobalDescriptorTable = GlobalDescriptorTable {
@@ -263,7 +409,7 @@ static mut IDT: InterruptDescriptorTable = InterruptDescriptorTable {
         offset_middle: 0,
         offset_high: 0,
         reserved: 0,
-    }; 32],
+    }; 256],
 };
 
 #[repr(C)]
@@ -277,14 +423,35 @@ pub struct ExceptionFrame {
     pub ss: u64,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct TaskFrame {
+    pub rdi: u64,
+    pub rsi: u64,
+    pub rdx: u64,
+    pub rcx: u64,
+    pub rax: u64,
+    pub r8: u64,
+    pub r9: u64,
+    pub r10: u64,
+    pub r11: u64,
+    pub rbx: u64,
+    pub rbp: u64,
+    pub r12: u64,
+    pub r13: u64,
+    pub r14: u64,
+    pub r15: u64,
+    pub rip: u64,
+    pub cs: u64,
+    pub rflags: u64,
+    pub rsp: u64,
+    pub ss: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<TaskFrame>() == 160);
+
 pub unsafe fn init(kernel_stack_top: u64) {
-    PER_CPU.kernel_rsp = kernel_stack_top;
-    PER_CPU.user_rsp = 0;
-    unsafe {
-        let tss = &mut *&raw mut TSS;
-        tss.set_rsp0(kernel_stack_top);
-        tss.set_iomap_base(core::mem::size_of::<TaskStateSegment>() as u16);
-    }
+    set_kernel_stack(kernel_stack_top);
 
     let (tss_low, tss_high) = encode_tss(unsafe { &*&raw const TSS });
     GDT.entries[5] = tss_low;
@@ -303,22 +470,26 @@ pub unsafe fn init(kernel_stack_top: u64) {
         &isr23, &isr24, &isr25, &isr26, &isr27, &isr28, &isr29, &isr30, &isr31,
     ];
     for (index, handler) in handlers.iter().enumerate() {
-        let address = *handler as *const u8 as u64;
-        IDT.entries[index] = InterruptDescriptor {
-            offset_low: address as u16,
-            selector: KERNEL_CODE_SELECTOR,
-            ist_and_reserved: 0,
-            type_and_attributes: 0x8e,
-            offset_middle: (address >> 16) as u16,
-            offset_high: (address >> 32) as u32,
-            reserved: 0,
-        };
+        set_idt_entry(index, handler);
+    }
+    let irq_handlers = [
+        &irq0, &irq1, &irq2, &irq3, &irq4, &irq5, &irq6, &irq7, &irq8, &irq9, &irq10, &irq11,
+        &irq12, &irq13, &irq14, &irq15,
+    ];
+    for (index, handler) in irq_handlers.iter().enumerate() {
+        set_idt_entry(32 + index, handler);
+    }
+    for index in 48..256 {
+        set_idt_entry(index, &isr_default);
     }
     let idt_pointer = DescriptorTablePointer {
         limit: (core::mem::size_of::<InterruptDescriptorTable>() - 1) as u16,
         base: core::ptr::addr_of!(IDT) as u64,
     };
     asm!("lidt [{}]", in(reg) &idt_pointer, options(nostack));
+
+    init_pic();
+    init_pit();
 
     let features = __cpuid_count(7, 0);
     if features.ebx & (1 << 7) != 0 {
@@ -337,17 +508,82 @@ pub unsafe fn init(kernel_stack_top: u64) {
     write_msr(IA32_KERNEL_GS_BASE, 0);
 }
 
+fn set_idt_entry(index: usize, handler: &u8) {
+    let address = handler as *const u8 as u64;
+    unsafe {
+        IDT.entries[index] = InterruptDescriptor {
+            offset_low: address as u16,
+            selector: KERNEL_CODE_SELECTOR,
+            ist_and_reserved: 0,
+            type_and_attributes: 0x8e,
+            offset_middle: (address >> 16) as u16,
+            offset_high: (address >> 32) as u32,
+            reserved: 0,
+        };
+    }
+}
+
+unsafe fn init_pic() {
+    outb(PIC1_COMMAND, 0x11);
+    outb(PIC2_COMMAND, 0x11);
+    outb(PIC1_DATA, 0x20);
+    outb(PIC2_DATA, 0x28);
+    outb(PIC1_DATA, 0x04);
+    outb(PIC2_DATA, 0x02);
+    outb(PIC1_DATA, 0x01);
+    outb(PIC2_DATA, 0x01);
+    outb(PIC1_DATA, 0xff);
+    outb(PIC2_DATA, 0xff);
+    outb(PIC1_DATA, 0xfe);
+}
+
+unsafe fn init_pit() {
+    outb(PIT_COMMAND, 0x36);
+    outb(PIT_CHANNEL0, (PIT_DIVISOR & 0xff) as u8);
+    outb(PIT_CHANNEL0, (PIT_DIVISOR >> 8) as u8);
+}
+
+pub unsafe fn send_eoi(vector: u64) {
+    if vector >= 40 {
+        outb(PIC2_COMMAND, 0x20);
+    }
+    if vector >= 32 {
+        outb(PIC1_COMMAND, 0x20);
+    }
+}
+
+pub unsafe fn set_kernel_stack(kernel_stack_top: u64) {
+    PER_CPU.kernel_rsp = kernel_stack_top;
+    let tss = &mut *&raw mut TSS;
+    tss.set_rsp0(kernel_stack_top);
+}
+
+pub unsafe fn set_user_bases(fs_base: u64, gs_base: u64) {
+    write_msr(IA32_FS_BASE, fs_base);
+    write_msr(IA32_KERNEL_GS_BASE, gs_base);
+}
+
 pub unsafe fn enter_user(entry: u64, stack_pointer: u64) -> ! {
     PER_CPU.user_rsp = stack_pointer;
     asm!(
         "cli",
         "mov rcx, rdi",
-        "mov r11, 0x002",
+        "mov r11, 0x202",
         "mov rsp, rsi",
         "swapgs",
         "sysretq",
         in("rdi") entry,
         in("rsi") stack_pointer,
+        options(noreturn)
+    );
+}
+
+pub unsafe fn restore_task_frame(frame_address: u64) -> ! {
+    asm!(
+        "mov rsp, {frame}",
+        "jmp {restore}",
+        frame = in(reg) frame_address,
+        restore = sym restore_task,
         options(noreturn)
     );
 }
@@ -425,6 +661,11 @@ extern "C" fn exception_handler(frame: *const ExceptionFrame) {
     console::write_number(frame.rsp);
     console::write(b"\n");
     halt_forever();
+}
+
+#[no_mangle]
+extern "C" fn rust_irq_dispatch(frame: *mut TaskFrame, vector: u64) {
+    unsafe { crate::scheduler::on_irq(frame, vector) };
 }
 
 pub unsafe fn cli() {

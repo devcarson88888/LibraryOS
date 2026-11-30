@@ -1,6 +1,8 @@
-use crate::arch::x86_64;
+use crate::arch::x86_64::{self, TaskFrame};
 use crate::console;
-use crate::memory::{self, NO_EXECUTE, PAGE_SIZE, PRESENT, USER, WRITABLE};
+use crate::elf;
+use crate::memory::{self, PageTables, NO_EXECUTE, PAGE_SIZE, PRESENT, USER, WRITABLE};
+use crate::scheduler;
 use crate::version;
 use crate::vfs;
 
@@ -33,6 +35,11 @@ const SYS_SCHED_YIELD: u64 = 24;
 const SYS_MADVISE: u64 = 28;
 const SYS_NANOSLEEP: u64 = 35;
 const SYS_GETPID: u64 = 39;
+const SYS_CLONE: u64 = 56;
+const SYS_FORK: u64 = 57;
+const SYS_EXECVE: u64 = 59;
+const SYS_EXIT: u64 = 60;
+const SYS_WAIT4: u64 = 61;
 const SYS_SIGALTSTACK: u64 = 131;
 const SYS_ARCH_PRCTL: u64 = 158;
 const SYS_GETUID: u64 = 102;
@@ -44,7 +51,6 @@ const SYS_GETTID: u64 = 186;
 const SYS_TIME: u64 = 201;
 const SYS_FUTEX: u64 = 202;
 const SYS_SET_TID_ADDRESS: u64 = 218;
-const SYS_EXIT: u64 = 60;
 const SYS_EXIT_GROUP: u64 = 231;
 const SYS_TGKILL: u64 = 234;
 const SYS_OPENAT: u64 = 257;
@@ -62,6 +68,8 @@ const SYS_RSEQ: u64 = 334;
 const SYS_FACCESSAT2: u64 = 439;
 
 const EBADF: i64 = 9;
+const ECHILD: i64 = 10;
+const EAGAIN: i64 = 11;
 const EFAULT: i64 = 14;
 const EINVAL: i64 = 22;
 const EMFILE: i64 = 24;
@@ -76,6 +84,10 @@ const ESRCH: i64 = 3;
 const EROFS: i64 = 30;
 const ERANGE: i64 = 34;
 const ESPIPE: i64 = 29;
+const E2BIG: i64 = 7;
+const ENOEXEC: i64 = 8;
+const EOVERFLOW: i64 = 72;
+const ETIMEDOUT: i64 = 110;
 
 const PROT_READ: u64 = 1;
 const PROT_WRITE: u64 = 2;
@@ -94,7 +106,7 @@ const MMAP_FLAGS: u64 = MAP_SHARED
     | MAP_DENYWRITE
     | MAP_NORESERVE
     | MAP_FIXED_NOREPLACE;
-const MMAP_BASE: u64 = 0x0000_7800_0000_0000;
+pub(crate) const MMAP_BASE: u64 = 0x0000_7800_0000_0000;
 const MMAP_LIMIT: u64 = 0x0000_7f00_0000_0000;
 const MAX_MMAP_LENGTH: u64 = 1024 * 1024 * 1024;
 const MAX_FDS: usize = 64;
@@ -114,24 +126,7 @@ const S_IFDIR: u32 = 0o040000;
 
 pub(crate) const OS_RELEASE: &[u8] = version::OS_RELEASE;
 
-#[repr(C)]
-pub struct SyscallFrame {
-    pub rdi: u64,
-    pub rsi: u64,
-    pub rdx: u64,
-    pub rcx: u64,
-    pub rax: u64,
-    pub r8: u64,
-    pub r9: u64,
-    pub r10: u64,
-    pub r11: u64,
-    pub rbx: u64,
-    pub rbp: u64,
-    pub r12: u64,
-    pub r13: u64,
-    pub r14: u64,
-    pub r15: u64,
-}
+type SyscallFrame = TaskFrame;
 
 #[derive(Clone, Copy)]
 enum FileKind {
@@ -150,60 +145,81 @@ struct OpenFile {
     offset: usize,
 }
 
-struct Process {
+#[derive(Clone, Copy)]
+pub(crate) struct Process {
     files: [Option<OpenFile>; MAX_FDS],
     directories: [[u8; 256]; MAX_FDS],
     fs_base: u64,
     gs_base: u64,
     program_break: u64,
+    mmap_next: u64,
     tid_address: u64,
     robust_list: u64,
     random_state: u64,
-    clock: u64,
     current_directory: [u8; 256],
     current_directory_length: usize,
 }
 
-static mut PROCESS: Option<Process> = None;
-static mut INIT_IMAGE: &[u8] = b"";
-static mut MMAP_NEXT: u64 = MMAP_BASE;
-
-pub fn init(init_image: &'static [u8], program_break: u64) {
-    let mut files = [None; MAX_FDS];
-    files[0] = Some(OpenFile {
-        kind: FileKind::Stdin,
-        offset: 0,
-    });
-    files[1] = Some(OpenFile {
-        kind: FileKind::Stdout,
-        offset: 0,
-    });
-    files[2] = Some(OpenFile {
-        kind: FileKind::Stderr,
-        offset: 0,
-    });
-    let mut current_directory = [0; 256];
-    current_directory[0] = b'/';
-    unsafe {
-        PROCESS = Some(Process {
-            files,
+impl Process {
+    pub(crate) const fn empty() -> Self {
+        Self {
+            files: [None; MAX_FDS],
             directories: [[0; 256]; MAX_FDS],
             fs_base: 0,
             gs_base: 0,
-            program_break,
+            program_break: 0,
+            mmap_next: MMAP_BASE,
             tid_address: 0,
             robust_list: 0,
             random_state: 0x4c49_4252_4152_4f53,
-            clock: 0,
-            current_directory,
-            current_directory_length: 1,
-        });
-        INIT_IMAGE = init_image;
+            current_directory: [0; 256],
+            current_directory_length: 0,
+        }
     }
+
+    pub(crate) fn new(program_break: u64) -> Self {
+        let mut process = Self::empty();
+        process.files[0] = Some(OpenFile {
+            kind: FileKind::Stdin,
+            offset: 0,
+        });
+        process.files[1] = Some(OpenFile {
+            kind: FileKind::Stdout,
+            offset: 0,
+        });
+        process.files[2] = Some(OpenFile {
+            kind: FileKind::Stderr,
+            offset: 0,
+        });
+        process.current_directory[0] = b'/';
+        process.current_directory_length = 1;
+        process.program_break = program_break;
+        process
+    }
+
+    pub(crate) fn reset_address_space(&mut self, program_break: u64) {
+        self.program_break = program_break;
+        self.mmap_next = MMAP_BASE;
+        self.fs_base = 0;
+        self.gs_base = 0;
+        self.tid_address = 0;
+        self.robust_list = 0;
+    }
+
+    pub(crate) const fn user_bases(&self) -> (u64, u64) {
+        (self.fs_base, self.gs_base)
+    }
+}
+
+static mut INIT_IMAGE: &[u8] = b"";
+
+pub(crate) fn set_init_image(init_image: &'static [u8]) {
+    unsafe { INIT_IMAGE = init_image };
 }
 
 #[no_mangle]
 extern "C" fn rust_syscall_dispatch(frame: *mut SyscallFrame) -> u64 {
+    unsafe { scheduler::reap_reported() };
     let frame = unsafe { &mut *frame };
     let result = match frame.rax {
         SYS_WRITE => sys_write(frame.rdi, frame.rsi, frame.rdx),
@@ -242,20 +258,26 @@ extern "C" fn rust_syscall_dispatch(frame: *mut SyscallFrame) -> u64 {
         SYS_PRLIMIT64 => sys_prlimit64(frame.rdi, frame.rsi, frame.rdx, frame.r10),
         SYS_GETRANDOM => sys_getrandom(frame.rdi, frame.rsi, frame.rdx),
         SYS_UNAME => sys_uname(frame.rdi),
-        SYS_GETPID | SYS_GETTID => 1,
-        SYS_GETPPID => 0,
+        SYS_GETPID => scheduler::current_pid() as i64,
+        SYS_GETTID => scheduler::current_tid() as i64,
+        SYS_GETPPID => scheduler::current_ppid() as i64,
         SYS_GETUID | SYS_GETEUID | SYS_GETGID | SYS_GETEGID => 0,
-        SYS_SCHED_YIELD | SYS_NANOSLEEP | SYS_TIME | SYS_GETTIMEOFDAY => {
-            sys_time_like(frame.rdi, frame.rsi)
-        }
+        SYS_SCHED_YIELD => sys_sched_yield(frame),
+        SYS_NANOSLEEP => sys_nanosleep(frame),
+        SYS_TIME => sys_time(frame.rdi),
+        SYS_GETTIMEOFDAY => sys_gettimeofday(frame.rdi),
         SYS_CLOCK_GETTIME => sys_clock_gettime(frame.rdi, frame.rsi),
+        SYS_FORK => sys_fork(frame),
+        SYS_CLONE => sys_clone(frame),
+        SYS_EXECVE => sys_execve(frame),
+        SYS_WAIT4 => sys_wait4(frame),
         SYS_RT_SIGACTION | SYS_RT_SIGPROCMASK | SYS_SIGALTSTACK => 0,
         SYS_FUTEX => sys_futex(
-            frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
+            frame, frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9,
         ),
         SYS_IOCTL => -ENOSYS,
         SYS_TGKILL => -ENOSYS,
-        SYS_EXIT | SYS_EXIT_GROUP => sys_exit(frame.rdi),
+        SYS_EXIT | SYS_EXIT_GROUP => unsafe { scheduler::exit_current(frame.rdi, frame) },
         number => {
             console::write(b"LibraryOS: unsupported syscall ");
             console::write_number(number);
@@ -592,10 +614,7 @@ fn sys_getcwd(buffer: u64, size: u64) -> i64 {
     if size > isize::MAX as u64 {
         return -EINVAL;
     }
-    let process = unsafe { &*&raw const PROCESS };
-    let Some(process) = process.as_ref() else {
-        return -ENOSYS;
-    };
+    let process = scheduler::current_process();
     let length = process.current_directory_length;
     if length + 1 > size as usize {
         return -ERANGE;
@@ -637,17 +656,14 @@ fn set_current_directory(path: &[u8]) -> i64 {
     let Some((canonical, canonical_length)) = vfs::canonicalize(path) else {
         return -ENAMETOOLONG;
     };
-    if let Some(process) = unsafe { (&mut *&raw mut PROCESS).as_mut() } {
-        process.current_directory = canonical;
-        process.current_directory_length = canonical_length;
-        0
-    } else {
-        -ENOSYS
-    }
+    let process = scheduler::current_process();
+    process.current_directory = canonical;
+    process.current_directory_length = canonical_length;
+    0
 }
 
 fn sys_sched_getaffinity(pid: u64, size: u64, mask: u64) -> i64 {
-    if pid != 0 && pid != 1 {
+    if !scheduler::task_exists(pid) {
         return -ESRCH;
     }
     if size < 8 || size > isize::MAX as u64 {
@@ -709,6 +725,9 @@ fn sys_mmap(address: u64, length: u64, protection: u64, flags: u64, fd: u64, off
         return -EINVAL;
     }
     let anonymous = flags & MAP_ANONYMOUS != 0;
+    if !anonymous && offset.checked_add(length).is_none() {
+        return -EOVERFLOW;
+    }
     let source = if anonymous {
         None
     } else {
@@ -776,13 +795,20 @@ fn sys_mmap(address: u64, length: u64, protection: u64, flags: u64, fd: u64, off
         };
         unsafe { memory::zero_physical(frame) };
         if let Some(data) = source {
-            let file_offset = offset as usize + mapped * PAGE_SIZE;
+            let Some(file_offset) = offset
+                .checked_add((mapped * PAGE_SIZE) as u64)
+                .and_then(|value| usize::try_from(value).ok())
+            else {
+                memory::free_frame(frame);
+                memory::unmap_user_range(start, mapped * PAGE_SIZE);
+                return -EOVERFLOW;
+            };
             if file_offset < data.len() {
                 let count = (data.len() - file_offset).min(PAGE_SIZE);
                 unsafe {
                     core::ptr::copy_nonoverlapping(
                         data.as_ptr().add(file_offset),
-                        frame as *mut u8,
+                        memory::physical_to_virtual(frame),
                         count,
                     );
                 }
@@ -796,7 +822,7 @@ fn sys_mmap(address: u64, length: u64, protection: u64, flags: u64, fd: u64, off
         mapped += 1;
     }
     if !fixed && !fixed_noreplace {
-        unsafe { MMAP_NEXT = start + mapping_length };
+        scheduler::current_process().mmap_next = start + mapping_length;
     }
     start as i64
 }
@@ -843,11 +869,7 @@ fn sys_munmap(address: u64, length: u64) -> i64 {
 }
 
 fn sys_brk(address: u64) -> i64 {
-    let current = unsafe {
-        (&*&raw const PROCESS)
-            .as_ref()
-            .map_or(0, |process| process.program_break)
-    };
+    let current = scheduler::current_process().program_break;
     if address == 0 {
         return current as i64;
     }
@@ -872,17 +894,12 @@ fn sys_brk(address: u64) -> i64 {
     } else if new_page < old_page {
         memory::unmap_user_range(new_page, (old_page - new_page) as usize);
     }
-    if let Some(process) = unsafe { (&mut *&raw mut PROCESS).as_mut() } {
-        process.program_break = address;
-    }
+    scheduler::current_process().program_break = address;
     address as i64
 }
 
 fn sys_arch_prctl(code: u64, address: u64) -> i64 {
-    let process = unsafe { &mut *&raw mut PROCESS };
-    let Some(process) = process.as_mut() else {
-        return -ENOSYS;
-    };
+    let process = scheduler::current_process();
     match code {
         ARCH_SET_FS => {
             if !is_user_address(address) {
@@ -928,19 +945,15 @@ fn sys_set_tid_address(address: u64) -> i64 {
     if unsafe { memory::user_slice_mut(address, 4) }.is_none() {
         return -EFAULT;
     }
-    if let Some(process) = unsafe { (&mut *&raw mut PROCESS).as_mut() } {
-        process.tid_address = address;
-    }
-    1
+    scheduler::current_process().tid_address = address;
+    scheduler::current_pid() as i64
 }
 
 fn sys_set_robust_list(address: u64, length: u64) -> i64 {
     if address != 0 && !unsafe { memory::user_buffer_ok(address, length as usize, USER) } {
         return -EFAULT;
     }
-    if let Some(process) = unsafe { (&mut *&raw mut PROCESS).as_mut() } {
-        process.robust_list = address;
-    }
+    scheduler::current_process().robust_list = address;
     0
 }
 
@@ -975,10 +988,7 @@ fn sys_getrandom(buffer: u64, length: u64, _flags: u64) -> i64 {
     let Some(destination) = (unsafe { memory::user_slice_mut(buffer, length) }) else {
         return -EFAULT;
     };
-    let process = unsafe { &mut *&raw mut PROCESS };
-    let Some(process) = process.as_mut() else {
-        return -ENOSYS;
-    };
+    let process = scheduler::current_process();
     for chunk in destination.chunks_mut(8) {
         process.random_state ^= process.random_state << 13;
         process.random_state ^= process.random_state >> 7;
@@ -1011,16 +1021,47 @@ fn sys_uname(address: u64) -> i64 {
     0
 }
 
-fn sys_time_like(time_pointer: u64, timezone_pointer: u64) -> i64 {
+fn wall_clock_ns() -> u64 {
+    if let Some(date) = crate::rtc::read() {
+        let days = days_from_civil(date.year as i64, date.month as u32, date.day as u32);
+        let seconds =
+            days * 86_400 + date.hour as i64 * 3_600 + date.minute as i64 * 60 + date.second as i64;
+        return seconds.max(0) as u64 * 1_000_000_000;
+    }
+    scheduler::monotonic_ns()
+}
+
+fn days_from_civil(mut year: i64, month: u32, day: u32) -> i64 {
+    year -= i64::from(month <= 2);
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let year_of_era = year - era * 400;
+    let adjusted_month = month as i64 + if month > 2 { -3 } else { 9 };
+    let day_of_year = (153 * adjusted_month + 2) / 5 + day as i64 - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+fn sys_time(time_pointer: u64) -> i64 {
+    let seconds = (wall_clock_ns() / 1_000_000_000) as i64;
     if time_pointer != 0 {
-        let Some(destination) = (unsafe { memory::user_slice_mut(time_pointer, 16) }) else {
+        let Some(destination) = (unsafe { memory::user_slice_mut(time_pointer, 8) }) else {
             return -EFAULT;
         };
-        destination.fill(0);
+        destination.copy_from_slice(&seconds.to_le_bytes());
     }
-    if timezone_pointer != 0 && unsafe { memory::user_slice_mut(timezone_pointer, 8) }.is_none() {
+    seconds
+}
+
+fn sys_gettimeofday(time_pointer: u64) -> i64 {
+    if time_pointer == 0 {
+        return 0;
+    }
+    let nanoseconds = wall_clock_ns();
+    let Some(destination) = (unsafe { memory::user_slice_mut(time_pointer, 16) }) else {
         return -EFAULT;
-    }
+    };
+    destination[..8].copy_from_slice(&(nanoseconds / 1_000_000_000).to_le_bytes());
+    destination[8..].copy_from_slice(&(nanoseconds % 1_000_000_000 / 1_000).to_le_bytes());
     0
 }
 
@@ -1028,43 +1069,266 @@ fn sys_clock_gettime(clock_id: u64, timespec_pointer: u64) -> i64 {
     if clock_id > 1 {
         return -EINVAL;
     }
-    let process = unsafe { &mut *&raw mut PROCESS };
-    let Some(process) = process.as_mut() else {
-        return -ENOSYS;
+    let nanoseconds = if clock_id == 0 {
+        wall_clock_ns()
+    } else {
+        scheduler::monotonic_ns()
     };
-    process.clock = process.clock.wrapping_add(1_000_000);
     let Some(destination) = (unsafe { memory::user_slice_mut(timespec_pointer, 16) }) else {
         return -EFAULT;
     };
-    let seconds = process.clock / 1_000_000_000;
-    let nanoseconds = process.clock % 1_000_000_000;
-    destination[..8].copy_from_slice(&seconds.to_le_bytes());
-    destination[8..].copy_from_slice(&nanoseconds.to_le_bytes());
+    destination[..8].copy_from_slice(&(nanoseconds / 1_000_000_000).to_le_bytes());
+    destination[8..].copy_from_slice(&(nanoseconds % 1_000_000_000).to_le_bytes());
     0
 }
 
+fn read_timeout_ticks(pointer: u64) -> Result<u64, i64> {
+    let Some(bytes) = (unsafe { memory::user_slice(pointer, 16) }) else {
+        return Err(-EFAULT);
+    };
+    let seconds = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+    let nanoseconds = u64::from_le_bytes(bytes[8..].try_into().unwrap());
+    if seconds > i64::MAX as u64 || nanoseconds >= 1_000_000_000 {
+        return Err(-EINVAL);
+    }
+    let total = seconds
+        .checked_mul(1_000_000_000)
+        .and_then(|value| value.checked_add(nanoseconds))
+        .ok_or(-EINVAL)?;
+    let ticks = total
+        .checked_add(9_999_999)
+        .map(|value| value / 10_000_000)
+        .ok_or(-EINVAL)?;
+    Ok(ticks)
+}
+
+fn sys_nanosleep(frame: &mut SyscallFrame) -> i64 {
+    if frame.rdi == 0 {
+        return -EFAULT;
+    }
+    let ticks = match read_timeout_ticks(frame.rdi) {
+        Ok(ticks) => ticks,
+        Err(error) => return error,
+    };
+    if frame.rsi != 0 && unsafe { memory::user_slice_mut(frame.rsi, 16) }.is_none() {
+        return -EFAULT;
+    }
+    if ticks == 0 {
+        return 0;
+    }
+    unsafe { scheduler::sleep_current(frame, ticks) }
+}
+
+fn sys_sched_yield(frame: &mut SyscallFrame) -> i64 {
+    unsafe { scheduler::yield_current(frame) }
+}
+
+fn sys_fork(frame: &mut SyscallFrame) -> i64 {
+    match scheduler::fork_current(frame) {
+        Ok(pid) => pid as i64,
+        Err(_) => -ENOMEM,
+    }
+}
+
+fn sys_clone(frame: &mut SyscallFrame) -> i64 {
+    const CSIGNAL: u64 = 0xff;
+    const SIGCHLD: u64 = 17;
+    if frame.rdi == SIGCHLD {
+        return sys_fork(frame);
+    }
+    if frame.rdi & !CSIGNAL == 0 {
+        return -ENOSYS;
+    }
+    -ENOSYS
+}
+
+fn sys_execve(frame: &mut SyscallFrame) -> i64 {
+    const MAX_ARGS: usize = 64;
+    const ARG_BYTES: usize = 256;
+    let (path, path_length) = match resolve_user_path(AT_FDCWD, frame.rdi) {
+        Ok(path) => path,
+        Err(error) => return error,
+    };
+    let path = &path[..path_length];
+    let image = if path_matches(path, b"/init") {
+        unsafe { INIT_IMAGE }
+    } else if path_matches(path, b"/etc/os-release") {
+        OS_RELEASE
+    } else if let Some(image) = vfs::lookup(path) {
+        image
+    } else {
+        return -ENOENT;
+    };
+
+    let mut argv_storage = [[0u8; ARG_BYTES]; MAX_ARGS];
+    let mut argv_lengths = [0usize; MAX_ARGS];
+    let argv_count = match read_string_vector(frame.rsi, &mut argv_storage, &mut argv_lengths) {
+        Ok(count) => count,
+        Err(error) => return error,
+    };
+    let mut envp_storage = [[0u8; ARG_BYTES]; MAX_ARGS];
+    let mut envp_lengths = [0usize; MAX_ARGS];
+    let envp_count = match read_string_vector(frame.rdx, &mut envp_storage, &mut envp_lengths) {
+        Ok(count) => count,
+        Err(error) => return error,
+    };
+    let mut argv = [&[][..]; MAX_ARGS];
+    for (index, reference) in argv.iter_mut().enumerate().take(argv_count) {
+        *reference = &argv_storage[index][..argv_lengths[index]];
+    }
+    let mut envp = [&[][..]; MAX_ARGS];
+    for (index, reference) in envp.iter_mut().enumerate().take(envp_count) {
+        *reference = &envp_storage[index][..envp_lengths[index]];
+    }
+
+    let mut page_tables = match PageTables::try_new() {
+        Ok(page_tables) => page_tables,
+        Err(_) => return -ENOMEM,
+    };
+    let loaded = match elf::load(
+        &mut page_tables,
+        image,
+        &argv[..argv_count],
+        &envp[..envp_count],
+    ) {
+        Ok(loaded) => loaded,
+        Err(_) => {
+            unsafe { page_tables.destroy() };
+            return -ENOEXEC;
+        }
+    };
+    unsafe { scheduler::install_exec(page_tables, loaded.program_break) };
+    frame.rip = loaded.entry;
+    frame.cs = 0x23;
+    frame.rflags = 0x202;
+    frame.rsp = loaded.stack_pointer;
+    frame.ss = 0x1b;
+    frame.rax = 0;
+    0
+}
+
+fn read_string_vector(
+    pointer: u64,
+    storage: &mut [[u8; 256]; 64],
+    lengths: &mut [usize; 64],
+) -> Result<usize, i64> {
+    if pointer == 0 {
+        return Ok(0);
+    }
+    let mut count = 0usize;
+    loop {
+        if count == storage.len() {
+            return Err(-E2BIG);
+        }
+        let Some(entry) = (unsafe { memory::user_slice(pointer + (count as u64) * 8, 8) }) else {
+            return Err(-EFAULT);
+        };
+        let string_pointer = u64::from_le_bytes(entry.try_into().unwrap());
+        if string_pointer == 0 {
+            return Ok(count);
+        }
+        lengths[count] = read_user_cstring(string_pointer, &mut storage[count])?;
+        count += 1;
+    }
+}
+
+fn read_user_cstring(pointer: u64, output: &mut [u8; 256]) -> Result<usize, i64> {
+    let mut length = 0usize;
+    loop {
+        if length == output.len() {
+            return Err(-ENAMETOOLONG);
+        }
+        let Some(byte) = (unsafe { memory::read_user_byte(pointer + length as u64) }) else {
+            return Err(-EFAULT);
+        };
+        if byte == 0 {
+            return Ok(length);
+        }
+        output[length] = byte;
+        length += 1;
+    }
+}
+
+fn sys_wait4(frame: &mut SyscallFrame) -> i64 {
+    const WNOHANG: u64 = 1;
+    let pid = frame.rdi as u32 as i32 as i64;
+    let status_pointer = frame.rsi;
+    let options = frame.rdx;
+    if pid < -1 || options & !WNOHANG != 0 {
+        return -EINVAL;
+    }
+    let pid = if pid == 0 { -1 } else { pid };
+    if status_pointer != 0 && unsafe { memory::user_slice_mut(status_pointer, 4) }.is_none() {
+        return -EFAULT;
+    }
+    if frame.r10 != 0 {
+        let Some(usage) = (unsafe { memory::user_slice_mut(frame.r10, 144) }) else {
+            return -EFAULT;
+        };
+        usage.fill(0);
+    }
+    if let Some((child, exit_status)) = scheduler::try_reap(pid) {
+        if status_pointer != 0 {
+            let Some(destination) = (unsafe { memory::user_slice_mut(status_pointer, 4) }) else {
+                return -EFAULT;
+            };
+            let status = ((exit_status & 0xff) << 8) as u32;
+            destination.copy_from_slice(&status.to_le_bytes());
+        }
+        return child as i64;
+    }
+    if options & WNOHANG != 0 {
+        return 0;
+    }
+    if !scheduler::has_child(pid) {
+        return -ECHILD;
+    }
+    unsafe { scheduler::wait_current(frame, pid, status_pointer) }
+}
+
 fn sys_futex(
+    frame: &mut SyscallFrame,
     address: u64,
     operation: u64,
-    _value: u64,
+    value: u64,
     _timeout: u64,
     _value2: u64,
     _value3: u64,
 ) -> i64 {
-    if operation & 0x7f == 0 {
+    const FUTEX_WAIT: u64 = 0;
+    const FUTEX_WAKE: u64 = 1;
+    const FUTEX_PRIVATE_FLAG: u64 = 0x80;
+    let command = operation & 0x7f;
+    if operation & !(0x7f | FUTEX_PRIVATE_FLAG) != 0 {
         return -EINVAL;
     }
     if !unsafe { memory::user_buffer_ok(address, 4, USER) } {
         return -EFAULT;
     }
-    0
-}
-
-fn sys_exit(status: u64) -> ! {
-    console::write(b"LibraryOS: process exited with status ");
-    console::write_number(status);
-    console::write(b"\n");
-    crate::shell::run()
+    match command {
+        FUTEX_WAIT => {
+            let Some(current) = (unsafe { memory::user_slice(address, 4) }) else {
+                return -EFAULT;
+            };
+            if u32::from_le_bytes(current.try_into().unwrap()) != value as u32 {
+                return -EAGAIN;
+            }
+            let ticks = if _timeout == 0 {
+                0
+            } else {
+                match read_timeout_ticks(_timeout) {
+                    Ok(ticks) => ticks,
+                    Err(error) => return error,
+                }
+            };
+            if ticks == 0 && _timeout != 0 {
+                return -ETIMEDOUT;
+            }
+            unsafe { scheduler::futex_wait_current(frame, address, ticks) }
+        }
+        FUTEX_WAKE => scheduler::futex_wake(address, value) as i64,
+        _ => -ENOSYS,
+    }
 }
 
 fn file_data(kind: FileKind) -> &'static [u8] {
@@ -1078,24 +1342,20 @@ fn file_data(kind: FileKind) -> &'static [u8] {
 }
 
 fn open_file(fd: usize) -> Result<OpenFile, i64> {
-    unsafe {
-        (&*&raw const PROCESS)
-            .as_ref()
-            .and_then(|process| process.files.get(fd).copied().flatten())
-            .ok_or(-EBADF)
-    }
+    scheduler::current_process()
+        .files
+        .get(fd)
+        .copied()
+        .flatten()
+        .ok_or(-EBADF)
 }
 
 fn open_file_mut(fd: usize) -> Option<&'static mut Option<OpenFile>> {
-    unsafe {
-        (&mut *&raw mut PROCESS)
-            .as_mut()
-            .and_then(|process| process.files.get_mut(fd))
-    }
+    scheduler::current_process().files.get_mut(fd)
 }
 
 fn allocate_fd(kind: FileKind) -> Option<usize> {
-    let process = unsafe { (&mut *&raw mut PROCESS).as_mut()? };
+    let process = scheduler::current_process();
     for fd in 3..process.files.len() {
         if process.files[fd].is_none() {
             process.files[fd] = Some(OpenFile { kind, offset: 0 });
@@ -1114,8 +1374,7 @@ fn resolve_user_path(dirfd: u64, pointer: u64) -> Result<([u8; 256], usize), i64
         return vfs::canonicalize(&path[..path_length]).ok_or(-ENAMETOOLONG);
     }
     let (base, base_length) = if dirfd == AT_FDCWD {
-        let process = unsafe { &*&raw const PROCESS };
-        let process = process.as_ref().ok_or(-ENOSYS)?;
+        let process = scheduler::current_process();
         (process.current_directory, process.current_directory_length)
     } else {
         let file = open_file(dirfd as usize)?;
@@ -1148,7 +1407,7 @@ fn resolve_user_path(dirfd: u64, pointer: u64) -> Result<([u8; 256], usize), i64
 }
 
 fn allocate_directory_fd(path: &[u8]) -> Option<usize> {
-    let process = unsafe { (&mut *&raw mut PROCESS).as_mut()? };
+    let process = scheduler::current_process();
     for fd in 3..MAX_FDS {
         if process.files[fd].is_none() {
             process.directories[fd][..path.len()].copy_from_slice(path);
@@ -1163,7 +1422,7 @@ fn allocate_directory_fd(path: &[u8]) -> Option<usize> {
 }
 
 fn directory_path(index: usize) -> Option<&'static [u8]> {
-    let process = unsafe { (&*&raw const PROCESS).as_ref()? };
+    let process = scheduler::current_process();
     let bytes = process.directories.get(index)?;
     let length = bytes.iter().position(|&byte| byte == 0)?;
     Some(&bytes[..length])
@@ -1253,7 +1512,7 @@ fn write_u64(buffer: &mut [u8], offset: usize, value: u64) {
 }
 
 fn find_mmap_address(length: u64) -> Option<u64> {
-    let mut address = unsafe { MMAP_NEXT };
+    let mut address = scheduler::current_process().mmap_next;
     while address < MMAP_LIMIT {
         let end = address.checked_add(length)?;
         if end > MMAP_LIMIT {

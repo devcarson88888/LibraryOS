@@ -5,6 +5,7 @@ use core::ptr;
 
 pub const PAGE_SIZE: usize = 4096;
 pub const MAX_PHYSICAL_ADDRESS: usize = 4 * 1024 * 1024 * 1024;
+pub const PHYSICAL_MAP_BASE: u64 = 0xffff_8000_0000_0000;
 const FRAME_COUNT: usize = MAX_PHYSICAL_ADDRESS / PAGE_SIZE;
 const BITMAP_WORDS: usize = FRAME_COUNT / 64;
 
@@ -18,6 +19,10 @@ pub const WRITABLE: u64 = 1 << 1;
 pub const USER: u64 = 1 << 2;
 const HUGE: u64 = 1 << 7;
 pub const NO_EXECUTE: u64 = 1 << 63;
+
+pub fn physical_to_virtual(address: u64) -> *mut u8 {
+    (PHYSICAL_MAP_BASE + address) as *mut u8
+}
 
 pub struct PhysicalAllocator {
     bitmap: [u64; BITMAP_WORDS],
@@ -173,32 +178,102 @@ pub fn total_bytes() -> usize {
     unsafe { (&*&raw const PHYSICAL_ALLOCATOR).total_bytes() }
 }
 
+#[derive(Clone, Copy)]
+struct ReservedIdentityRange {
+    start: u64,
+    end: u64,
+}
+
+const MAX_RESERVED_IDENTITY_RANGES: usize = 8;
+static mut RESERVED_IDENTITY_RANGES: [ReservedIdentityRange; MAX_RESERVED_IDENTITY_RANGES] =
+    [ReservedIdentityRange { start: 0, end: 0 }; MAX_RESERVED_IDENTITY_RANGES];
+static mut RESERVED_IDENTITY_RANGE_COUNT: usize = 0;
+
+pub fn reserve_identity_range(start: u64, length: u64) -> Result<(), &'static str> {
+    if length == 0 {
+        return Ok(());
+    }
+    let end = start
+        .checked_add(length)
+        .ok_or("reserved range overflows")?;
+    unsafe {
+        if RESERVED_IDENTITY_RANGE_COUNT == MAX_RESERVED_IDENTITY_RANGES {
+            return Err("too many reserved identity ranges");
+        }
+        RESERVED_IDENTITY_RANGES[RESERVED_IDENTITY_RANGE_COUNT] =
+            ReservedIdentityRange { start, end };
+        RESERVED_IDENTITY_RANGE_COUNT += 1;
+    }
+    Ok(())
+}
+
+fn identity_range_reserved(address: u64) -> bool {
+    let Some(page_end) = address.checked_add(PAGE_SIZE as u64) else {
+        return false;
+    };
+    unsafe {
+        let ranges = &*&raw const RESERVED_IDENTITY_RANGES;
+        ranges[..RESERVED_IDENTITY_RANGE_COUNT]
+            .iter()
+            .any(|range| address < range.end && range.start < page_end)
+    }
+}
+
+#[derive(Clone, Copy)]
 pub struct PageTables {
     root: u64,
 }
 
 impl PageTables {
-    pub fn new() -> Self {
-        let root = allocate_frame().expect("PML4 allocation failed") as *mut u64;
-        unsafe {
-            zero_physical(root as u64);
+    pub const fn empty() -> Self {
+        Self { root: 0 }
+    }
+
+    pub fn try_new() -> Result<Self, &'static str> {
+        Self::try_create(true)
+    }
+
+    pub fn new_bootstrap() -> Self {
+        Self::try_create(false).expect("bootstrap page table allocation failed")
+    }
+
+    fn try_create(direct_map: bool) -> Result<Self, &'static str> {
+        let frame_pointer = |address| {
+            if direct_map {
+                physical_to_virtual(address)
+            } else {
+                address as *mut u8
+            }
+        };
+        let mut frames = [0u64; 7];
+        for (index, frame) in frames.iter_mut().enumerate() {
+            match allocate_frame() {
+                Some(address) => *frame = address,
+                None => {
+                    for allocated in &frames[..index] {
+                        free_frame(*allocated);
+                    }
+                    return Err("page table allocation failed");
+                }
+            }
         }
-        let pdp = allocate_frame().expect("PDPT allocation failed") as *mut u64;
+        let root_address = frames[0];
+        let root = frame_pointer(root_address) as *mut u64;
+        let pdp_address = frames[1];
+        let pdp = frame_pointer(pdp_address) as *mut u64;
         unsafe {
-            zero_physical(pdp as u64);
-        }
-        unsafe {
-            root.write_volatile(pdp as u64 | PRESENT | WRITABLE);
+            ptr::write_bytes(root, 0, PAGE_SIZE);
+            ptr::write_bytes(pdp, 0, PAGE_SIZE);
+            root.write_volatile(pdp_address | PRESENT | WRITABLE);
         }
 
         for gigabyte in 0..4 {
-            let pd = allocate_frame().expect("page directory allocation failed") as *mut u64;
+            let pd_address = frames[2 + gigabyte];
+            let pd = frame_pointer(pd_address) as *mut u64;
             unsafe {
-                zero_physical(pd as u64);
-            }
-            unsafe {
+                ptr::write_bytes(pd, 0, PAGE_SIZE);
                 pdp.add(gigabyte)
-                    .write_volatile(pd as u64 | PRESENT | WRITABLE);
+                    .write_volatile(pd_address | PRESENT | WRITABLE);
                 for entry in 0..512 {
                     let address = (gigabyte * (1 << 30) + entry * (2 << 20)) as u64;
                     pd.add(entry)
@@ -206,7 +281,24 @@ impl PageTables {
                 }
             }
         }
-        Self { root: root as u64 }
+
+        let direct_pdp_address = frames[6];
+        let direct_pdp = frame_pointer(direct_pdp_address) as *mut u64;
+        unsafe {
+            ptr::write_bytes(direct_pdp, 0, PAGE_SIZE);
+            for gigabyte in 0..4 {
+                direct_pdp
+                    .add(gigabyte)
+                    .write_volatile((gigabyte as u64) << 30 | PRESENT | WRITABLE | HUGE);
+            }
+            root.add(256)
+                .write_volatile(direct_pdp_address | PRESENT | WRITABLE);
+        }
+        Ok(Self { root: root_address })
+    }
+
+    pub fn root(&self) -> u64 {
+        self.root
     }
 
     pub fn activate(&self) {
@@ -226,20 +318,24 @@ impl PageTables {
         {
             return Err("unaligned page mapping");
         }
+        if flags & USER != 0 && identity_range_reserved(virtual_address) {
+            return Err("user mapping overlaps reserved kernel memory");
+        }
         let pml4_index = ((virtual_address >> 39) & 0x1ff) as usize;
         let pdp_index = ((virtual_address >> 30) & 0x1ff) as usize;
         let pd_index = ((virtual_address >> 21) & 0x1ff) as usize;
         let pt_index = ((virtual_address >> 12) & 0x1ff) as usize;
 
         unsafe {
-            let pml4 = self.root as *mut u64;
+            let pml4 = physical_to_virtual(self.root) as *mut u64;
             let user = flags & USER != 0;
-            let pdp = self.ensure_table(pml4, pml4_index, user)? as *mut u64;
-            let pd = self.ensure_table(pdp, pdp_index, user)? as *mut u64;
+            let pdp = physical_to_virtual(self.ensure_table(pml4, pml4_index, user)?) as *mut u64;
+            let pd = physical_to_virtual(self.ensure_table(pdp, pdp_index, user)?) as *mut u64;
             let pd_entry = pd.add(pd_index).read_volatile();
             let pt = if pd_entry & HUGE != 0 {
-                let table = allocate_frame().ok_or("page table allocation failed")? as *mut u64;
-                zero_physical(table as u64);
+                let table_address = allocate_frame().ok_or("page table allocation failed")?;
+                let table = physical_to_virtual(table_address) as *mut u64;
+                zero_physical(table_address);
                 let large_base = virtual_address & !((2usize << 20) as u64 - 1);
                 let inherited = PRESENT
                     | WRITABLE
@@ -255,11 +351,11 @@ impl PageTables {
                         .write_volatile((large_base + (index * PAGE_SIZE) as u64) | inherited);
                 }
                 pd.add(pd_index).write_volatile(
-                    table as u64 | PRESENT | WRITABLE | if user { USER } else { 0 },
+                    table_address | PRESENT | WRITABLE | if user { USER } else { 0 },
                 );
                 table
             } else {
-                self.ensure_table(pd, pd_index, user)? as *mut u64
+                physical_to_virtual(self.ensure_table(pd, pd_index, user)?) as *mut u64
             };
             pt.add(pt_index)
                 .write_volatile(physical_address | PRESENT | flags);
@@ -296,27 +392,30 @@ impl PageTables {
         if !virtual_address.is_multiple_of(PAGE_SIZE as u64) {
             return Err("unaligned page protection change");
         }
+        if identity_range_reserved(virtual_address) {
+            return Err("page protection change overlaps reserved kernel memory");
+        }
         let pml4_index = ((virtual_address >> 39) & 0x1ff) as usize;
         let pdp_index = ((virtual_address >> 30) & 0x1ff) as usize;
         let pd_index = ((virtual_address >> 21) & 0x1ff) as usize;
         let pt_index = ((virtual_address >> 12) & 0x1ff) as usize;
         unsafe {
-            let pml4 = self.root as *mut u64;
+            let pml4 = physical_to_virtual(self.root) as *mut u64;
             let pdp_entry = pml4.add(pml4_index).read_volatile();
             if pdp_entry & PRESENT == 0 {
                 return Err("page is not mapped");
             }
-            let pdp = (pdp_entry & 0x000f_ffff_ffff_f000) as *mut u64;
+            let pdp = physical_to_virtual(pdp_entry & 0x000f_ffff_ffff_f000) as *mut u64;
             let pd_entry = pdp.add(pdp_index).read_volatile();
             if pd_entry & PRESENT == 0 || pd_entry & HUGE != 0 {
                 return Err("page is not a 4 KiB user mapping");
             }
-            let pd = (pd_entry & 0x000f_ffff_ffff_f000) as *mut u64;
+            let pd = physical_to_virtual(pd_entry & 0x000f_ffff_ffff_f000) as *mut u64;
             let pt_entry = pd.add(pd_index).read_volatile();
             if pt_entry & PRESENT == 0 || pt_entry & HUGE != 0 {
                 return Err("page table is not present");
             }
-            let pt = (pt_entry & 0x000f_ffff_ffff_f000) as *mut u64;
+            let pt = physical_to_virtual(pt_entry & 0x000f_ffff_ffff_f000) as *mut u64;
             let entry = pt.add(pt_index).read_volatile();
             if entry & PRESENT == 0 {
                 return Err("page is not mapped");
@@ -329,7 +428,9 @@ impl PageTables {
     }
 
     pub fn unmap_page(&mut self, virtual_address: u64) -> Option<u64> {
-        if !virtual_address.is_multiple_of(PAGE_SIZE as u64) {
+        if !virtual_address.is_multiple_of(PAGE_SIZE as u64)
+            || identity_range_reserved(virtual_address)
+        {
             return None;
         }
         let pml4_index = ((virtual_address >> 39) & 0x1ff) as usize;
@@ -337,22 +438,22 @@ impl PageTables {
         let pd_index = ((virtual_address >> 21) & 0x1ff) as usize;
         let pt_index = ((virtual_address >> 12) & 0x1ff) as usize;
         unsafe {
-            let pml4 = self.root as *const u64;
+            let pml4 = physical_to_virtual(self.root) as *const u64;
             let pdp_entry = pml4.add(pml4_index).read_volatile();
             if pdp_entry & PRESENT == 0 {
                 return None;
             }
-            let pdp = (pdp_entry & 0x000f_ffff_ffff_f000) as *const u64;
+            let pdp = physical_to_virtual(pdp_entry & 0x000f_ffff_ffff_f000) as *const u64;
             let pd_entry = pdp.add(pdp_index).read_volatile();
             if pd_entry & PRESENT == 0 || pd_entry & HUGE != 0 {
                 return None;
             }
-            let pd = (pd_entry & 0x000f_ffff_ffff_f000) as *const u64;
+            let pd = physical_to_virtual(pd_entry & 0x000f_ffff_ffff_f000) as *const u64;
             let pt_entry = pd.add(pd_index).read_volatile();
             if pt_entry & PRESENT == 0 || pt_entry & HUGE != 0 {
                 return None;
             }
-            let pt = (pt_entry & 0x000f_ffff_ffff_f000) as *mut u64;
+            let pt = physical_to_virtual(pt_entry & 0x000f_ffff_ffff_f000) as *mut u64;
             let entry = pt.add(pt_index).read_volatile();
             if entry & PRESENT == 0 {
                 return None;
@@ -369,16 +470,19 @@ impl PageTables {
         let pd_index = ((virtual_address >> 21) & 0x1ff) as usize;
         let pt_index = ((virtual_address >> 12) & 0x1ff) as usize;
         unsafe {
-            let pml4_entry = (self.root as *const u64).add(pml4_index).read_volatile();
+            let pml4_entry = physical_to_virtual(self.root)
+                .cast::<u64>()
+                .add(pml4_index)
+                .read_volatile();
             if pml4_entry & PRESENT == 0 {
                 return None;
             }
-            let pdp = (pml4_entry & 0x000f_ffff_ffff_f000) as *const u64;
+            let pdp = physical_to_virtual(pml4_entry & 0x000f_ffff_ffff_f000) as *const u64;
             let pdp_entry = pdp.add(pdp_index).read_volatile();
             if pdp_entry & PRESENT == 0 {
                 return None;
             }
-            let pd = (pdp_entry & 0x000f_ffff_ffff_f000) as *const u64;
+            let pd = physical_to_virtual(pdp_entry & 0x000f_ffff_ffff_f000) as *const u64;
             let pd_entry = pd.add(pd_index).read_volatile();
             if pd_entry & PRESENT == 0 {
                 return None;
@@ -389,7 +493,7 @@ impl PageTables {
                     pd_entry,
                 ));
             }
-            let pt = (pd_entry & 0x000f_ffff_ffff_f000) as *const u64;
+            let pt = physical_to_virtual(pd_entry & 0x000f_ffff_ffff_f000) as *const u64;
             let pt_entry = pt.add(pt_index).read_volatile();
             if pt_entry & PRESENT == 0 {
                 return None;
@@ -398,6 +502,136 @@ impl PageTables {
                 (pt_entry & 0x000f_ffff_ffff_f000) + (virtual_address & 0xfff),
                 pt_entry,
             ))
+        }
+    }
+
+    pub fn user_range_free(&self, start: u64, length: usize) -> bool {
+        if length == 0 || !start.is_multiple_of(PAGE_SIZE as u64) {
+            return false;
+        }
+        let Some(end) = (start as usize).checked_add(length) else {
+            return false;
+        };
+        let mut page = start;
+        while (page as usize) < end {
+            if self.translate(page).is_some() {
+                return false;
+            }
+            page = match page.checked_add(PAGE_SIZE as u64) {
+                Some(next) => next,
+                None => return false,
+            };
+        }
+        true
+    }
+
+    pub fn clone_from(&self) -> Result<Self, &'static str> {
+        let mut clone = Self::try_new()?;
+        let mut result = Ok(());
+        unsafe {
+            self.for_each_user_mapping(|virtual_address, physical_address, flags| {
+                if result.is_err() {
+                    return;
+                }
+                let Some(frame) = allocate_frame() else {
+                    result = Err("out of memory while cloning process");
+                    return;
+                };
+                ptr::copy_nonoverlapping(
+                    physical_to_virtual(physical_address),
+                    physical_to_virtual(frame),
+                    PAGE_SIZE,
+                );
+                if let Err(error) = clone.map_page(virtual_address, frame, flags) {
+                    free_frame(frame);
+                    result = Err(error);
+                }
+            });
+        }
+        match result {
+            Ok(()) => Ok(clone),
+            Err(error) => {
+                unsafe { clone.destroy() };
+                Err(error)
+            }
+        }
+    }
+
+    pub unsafe fn destroy(mut self) {
+        let pml4 = physical_to_virtual(self.root) as *const u64;
+        for pml4_index in 0..512 {
+            let pdp_entry = pml4.add(pml4_index).read_volatile();
+            if pdp_entry & PRESENT == 0 {
+                continue;
+            }
+            let pdp = physical_to_virtual(pdp_entry & 0x000f_ffff_ffff_f000) as *const u64;
+            for pdp_index in 0..512 {
+                let pd_entry = pdp.add(pdp_index).read_volatile();
+                if pd_entry & PRESENT == 0 || pd_entry & HUGE != 0 {
+                    continue;
+                }
+                let pd = physical_to_virtual(pd_entry & 0x000f_ffff_ffff_f000) as *const u64;
+                for pd_index in 0..512 {
+                    let pt_entry = pd.add(pd_index).read_volatile();
+                    if pt_entry & PRESENT == 0 {
+                        continue;
+                    }
+                    if pt_entry & HUGE != 0 {
+                        continue;
+                    }
+                    let pt = physical_to_virtual(pt_entry & 0x000f_ffff_ffff_f000) as *const u64;
+                    for pt_index in 0..512 {
+                        let entry = pt.add(pt_index).read_volatile();
+                        if entry & PRESENT != 0 && entry & USER != 0 {
+                            free_frame(entry & 0x000f_ffff_ffff_f000);
+                        }
+                    }
+                    free_frame(pt_entry & 0x000f_ffff_ffff_f000);
+                }
+                free_frame(pd_entry & 0x000f_ffff_ffff_f000);
+            }
+            free_frame(pdp_entry & 0x000f_ffff_ffff_f000);
+        }
+        free_frame(self.root);
+        self.root = 0;
+    }
+
+    unsafe fn for_each_user_mapping(&self, mut callback: impl FnMut(u64, u64, u64)) {
+        let pml4 = physical_to_virtual(self.root) as *const u64;
+        for pml4_index in 0..512 {
+            let pdp_entry = pml4.add(pml4_index).read_volatile();
+            if pdp_entry & PRESENT == 0 {
+                continue;
+            }
+            let pdp = physical_to_virtual(pdp_entry & 0x000f_ffff_ffff_f000) as *const u64;
+            for pdp_index in 0..512 {
+                let pd_entry = pdp.add(pdp_index).read_volatile();
+                if pd_entry & PRESENT == 0 || pd_entry & HUGE != 0 {
+                    continue;
+                }
+                let pd = physical_to_virtual(pd_entry & 0x000f_ffff_ffff_f000) as *const u64;
+                for pd_index in 0..512 {
+                    let pt_entry = pd.add(pd_index).read_volatile();
+                    if pt_entry & PRESENT == 0 || pt_entry & HUGE != 0 {
+                        continue;
+                    }
+                    let pt = physical_to_virtual(pt_entry & 0x000f_ffff_ffff_f000) as *const u64;
+                    for pt_index in 0..512 {
+                        let entry = pt.add(pt_index).read_volatile();
+                        if entry & PRESENT != 0 && entry & USER != 0 {
+                            let virtual_address = (pml4_index as u64) << 39
+                                | (pdp_index as u64) << 30
+                                | (pd_index as u64) << 21
+                                | (pt_index as u64) << 12;
+                            callback(
+                                virtual_address,
+                                entry & 0x000f_ffff_ffff_f000,
+                                entry & (PRESENT | WRITABLE | USER | NO_EXECUTE),
+                            );
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -479,10 +713,6 @@ pub fn user_range_free(start: u64, length: usize) -> bool {
     true
 }
 
-pub fn translate(virtual_address: u64) -> Option<(u64, u64)> {
-    unsafe { (&*&raw const PAGE_TABLES).translate(virtual_address) }
-}
-
 pub unsafe fn user_buffer_ok(address: u64, length: usize, required_flags: u64) -> bool {
     if length == 0 {
         return true;
@@ -550,18 +780,12 @@ pub unsafe fn read_user_byte(address: u64) -> Option<u8> {
     Some((address as *const u8).read_volatile())
 }
 
-pub unsafe fn write_user_bytes(address: u64, bytes: &[u8]) {
-    for (offset, &byte) in bytes.iter().enumerate() {
-        (address as *mut u8).add(offset).write_volatile(byte);
-    }
-}
-
-pub unsafe fn write_user_u64(address: u64, value: u64) {
-    (address as *mut u64).write_volatile(value);
+pub unsafe fn write_physical_bytes(address: u64, bytes: &[u8]) {
+    core::ptr::copy_nonoverlapping(bytes.as_ptr(), physical_to_virtual(address), bytes.len());
 }
 
 pub unsafe fn zero_physical(address: u64) {
-    ptr::write_bytes(address as *mut u8, 0, PAGE_SIZE);
+    ptr::write_bytes(physical_to_virtual(address), 0, PAGE_SIZE);
 }
 
 pub unsafe fn invalidate(address: u64) {

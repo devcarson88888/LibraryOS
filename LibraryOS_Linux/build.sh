@@ -125,6 +125,7 @@ build_images() {
     fi
     [[ -z "${LIBRARYOS_LD:-}" ]] || add_library "$LIBRARYOS_LD" LD.SO
     [[ -z "${LIBRARYOS_LIBC:-}" ]] || add_library "$LIBRARYOS_LIBC" LIBC.SO
+    extra_args+=("EXEC=$BUILD/exec-target")
 
     mkdir -p "$BUILD"
     (cd "$ROOT" && cargo build --release)

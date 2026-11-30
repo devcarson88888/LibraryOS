@@ -1,4 +1,4 @@
-use crate::memory::{self, NO_EXECUTE, PAGE_SIZE, PRESENT, USER, WRITABLE};
+use crate::memory::{self, PageTables, NO_EXECUTE, PAGE_SIZE, PRESENT, USER, WRITABLE};
 use crate::vfs;
 
 const PT_LOAD: u32 = 1;
@@ -32,8 +32,6 @@ const AT_GID: u64 = 13;
 const AT_EGID: u64 = 14;
 const AT_CLKTCK: u64 = 17;
 const AT_SECURE: u64 = 23;
-
-static mut ELF_NEXT: u64 = ELF_BASE;
 
 #[derive(Clone, Copy)]
 struct ProgramHeader {
@@ -84,18 +82,32 @@ pub struct LoadedElf {
     pub program_break: u64,
 }
 
-pub fn load(image: &[u8]) -> Result<LoadedElf, &'static str> {
-    let main = load_object(image, false)?;
+pub fn load(
+    tables: &mut PageTables,
+    image: &[u8],
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+) -> Result<LoadedElf, &'static str> {
+    if argv.len() > 64 || envp.len() > 64 {
+        return Err("too many ELF arguments");
+    }
+    let main = load_object(tables, image, false)?;
     let interpreter = match main.interpreter {
         Some(header) => {
             let path = read_interp_path(image, header)?;
             let interpreter_image = vfs::lookup(path).ok_or("ELF interpreter is not in the VFS")?;
-            Some(load_object(interpreter_image, true)?)
+            Some(load_object(tables, interpreter_image, true)?)
         }
         None => None,
     };
 
-    let stack_pointer = setup_stack(&main, interpreter.as_ref().map(|object| object.base))?;
+    let stack_pointer = setup_stack(
+        tables,
+        &main,
+        interpreter.as_ref().map(|object| object.base),
+        argv,
+        envp,
+    )?;
     let entry = interpreter
         .as_ref()
         .map(|object| object.entry)
@@ -107,7 +119,11 @@ pub fn load(image: &[u8]) -> Result<LoadedElf, &'static str> {
     })
 }
 
-fn load_object(image: &[u8], interpreter: bool) -> Result<LoadedObject, &'static str> {
+fn load_object(
+    tables: &mut PageTables,
+    image: &[u8],
+    interpreter: bool,
+) -> Result<LoadedObject, &'static str> {
     if image.len() < 64 || &image[0..4] != b"\x7fELF" {
         return Err("not an ELF64 file");
     }
@@ -213,7 +229,7 @@ fn load_object(image: &[u8], interpreter: bool) -> Result<LoadedObject, &'static
 
     let span = maximum_page - minimum_page;
     let base = if file_type == ET_DYN {
-        allocate_elf_base(span)?
+        allocate_elf_base(tables, span)?
     } else {
         if interpreter {
             return Err("ELF interpreter must be position independent");
@@ -257,12 +273,12 @@ fn load_object(image: &[u8], interpreter: bool) -> Result<LoadedObject, &'static
 
         let mut page = first_page;
         while page < last_page {
-            if base != 0 && memory::translate(page).is_some() {
+            if base != 0 && tables.translate(page).is_some() {
                 return Err("ELF segment overlaps an existing user mapping");
             }
             let frame = memory::allocate_frame().ok_or("out of memory while loading ELF")?;
             unsafe { memory::zero_physical(frame) };
-            let frame_pointer = frame as *mut u8;
+            let frame_pointer = memory::physical_to_virtual(frame);
             let copy_start = page.max(virtual_address);
             let copy_end = (page + PAGE_SIZE as u64)
                 .min(virtual_address + header.file_size)
@@ -294,7 +310,7 @@ fn load_object(image: &[u8], interpreter: bool) -> Result<LoadedObject, &'static
                 } else {
                     0
                 };
-            if let Err(error) = memory::map_page(page, frame, flags) {
+            if let Err(error) = tables.map_page(page, frame, flags) {
                 memory::free_frame(frame);
                 return Err(error);
             }
@@ -329,11 +345,11 @@ fn load_object(image: &[u8], interpreter: bool) -> Result<LoadedObject, &'static
     })
 }
 
-fn allocate_elf_base(span: u64) -> Result<u64, &'static str> {
+fn allocate_elf_base(tables: &PageTables, span: u64) -> Result<u64, &'static str> {
     if span == 0 || span > ELF_LIMIT - ELF_BASE {
         return Err("ELF image is too large");
     }
-    let mut base = unsafe { ELF_NEXT };
+    let mut base = ELF_BASE;
     while base < ELF_LIMIT {
         let end = base
             .checked_add(span)
@@ -341,12 +357,7 @@ fn allocate_elf_base(span: u64) -> Result<u64, &'static str> {
         if end > ELF_LIMIT {
             break;
         }
-        if memory::user_range_free(base, span as usize) {
-            let next = align_up_u64(end)?.max(
-                base.checked_add(ELF_ALIGNMENT)
-                    .ok_or("ELF base overflows")?,
-            );
-            unsafe { ELF_NEXT = next };
+        if tables.user_range_free(base, span as usize) {
             return Ok(base);
         }
         base = match base.checked_add(ELF_ALIGNMENT) {
@@ -386,40 +397,74 @@ fn read_interp_path(image: &[u8], header: ProgramHeader) -> Result<&[u8], &'stat
     Ok(&bytes[..terminator])
 }
 
-fn setup_stack(main: &LoadedObject, interpreter_base: Option<u64>) -> Result<u64, &'static str> {
+fn setup_stack(
+    tables: &mut PageTables,
+    main: &LoadedObject,
+    interpreter_base: Option<u64>,
+    argv: &[&[u8]],
+    envp: &[&[u8]],
+) -> Result<u64, &'static str> {
     let stack_bottom = USER_STACK_TOP - (USER_STACK_PAGES * PAGE_SIZE) as u64;
     let mut page = stack_bottom;
     while page < USER_STACK_TOP {
         let frame = memory::allocate_frame().ok_or("out of memory for user stack")?;
         unsafe { memory::zero_physical(frame) };
-        if let Err(error) = memory::map_page(page, frame, PRESENT | USER | WRITABLE | NO_EXECUTE) {
+        if let Err(error) = tables.map_page(page, frame, PRESENT | USER | WRITABLE | NO_EXECUTE) {
             memory::free_frame(frame);
             return Err(error);
         }
         page += PAGE_SIZE as u64;
     }
 
-    let argv0 = USER_STACK_TOP - 0x100;
     let random = USER_STACK_TOP - 0x200;
     let platform = USER_STACK_TOP - 0x300;
     unsafe {
-        memory::write_user_bytes(argv0, b"/init\0");
-        memory::write_user_bytes(
+        write_bytes_to_tables(
+            tables,
             random,
             &[
                 0x4c, 0x69, 0x62, 0x72, 0x61, 0x72, 0x79, 0x4f, 0x53, 0x0d, 0x0a, 0x55, 0xef, 0xbe,
                 0xad, 0xde,
             ],
-        );
-        memory::write_user_bytes(platform, b"x86_64\0");
+        )?;
+        write_bytes_to_tables(tables, platform, b"x86_64\0")?;
     }
 
-    let mut values = [0u64; 40];
-    values[0] = 1;
-    values[1] = argv0;
-    values[2] = 0;
-    values[3] = 0;
-    let mut count = 4usize;
+    let mut string_cursor = USER_STACK_TOP - 0x400;
+    let mut argv_pointers = [0u64; 64];
+    for (index, argument) in argv.iter().enumerate() {
+        string_cursor = string_cursor
+            .checked_sub(argument.len() as u64 + 1)
+            .ok_or("ELF arguments overflow the user stack")?;
+        unsafe { write_bytes_to_tables(tables, string_cursor, argument)? };
+        unsafe { write_bytes_to_tables(tables, string_cursor + argument.len() as u64, b"\0")? };
+        argv_pointers[index] = string_cursor;
+    }
+    let mut envp_pointers = [0u64; 64];
+    for (index, variable) in envp.iter().enumerate() {
+        string_cursor = string_cursor
+            .checked_sub(variable.len() as u64 + 1)
+            .ok_or("ELF environment overflows the user stack")?;
+        unsafe { write_bytes_to_tables(tables, string_cursor, variable)? };
+        unsafe { write_bytes_to_tables(tables, string_cursor + variable.len() as u64, b"\0")? };
+        envp_pointers[index] = string_cursor;
+    }
+    if string_cursor < stack_bottom + PAGE_SIZE as u64 {
+        return Err("ELF arguments do not fit on the user stack");
+    }
+
+    let execfn = argv_pointers[0];
+    let mut values = [0u64; 192];
+    values[0] = argv.len() as u64;
+    let mut count = 1usize;
+    values[1..1 + argv.len()].copy_from_slice(&argv_pointers[..argv.len()]);
+    count += argv.len();
+    values[count] = 0;
+    count += 1;
+    values[count..count + envp.len()].copy_from_slice(&envp_pointers[..envp.len()]);
+    count += envp.len();
+    values[count] = 0;
+    count += 1;
     for (kind, value) in [
         (AT_PHDR, main.phdr),
         (AT_PHENT, main.phent as u64),
@@ -428,7 +473,7 @@ fn setup_stack(main: &LoadedObject, interpreter_base: Option<u64>) -> Result<u64
         (AT_BASE, interpreter_base.unwrap_or(0)),
         (AT_ENTRY, main.entry),
         (AT_RANDOM, random),
-        (AT_EXECFN, argv0),
+        (AT_EXECFN, execfn),
         (AT_PLATFORM, platform),
         (AT_UID, 0),
         (AT_EUID, 0),
@@ -443,12 +488,46 @@ fn setup_stack(main: &LoadedObject, interpreter_base: Option<u64>) -> Result<u64
         count += 2;
     }
 
-    let mut stack_pointer = USER_STACK_TOP - 0x1000;
+    let Some(vector_top) = string_cursor.checked_sub(count as u64 * 8) else {
+        return Err("ELF initial stack vector overflows");
+    };
+    let stack_pointer = vector_top & !0xf;
+    if stack_pointer < stack_bottom {
+        return Err("ELF initial stack vector is outside the stack");
+    }
+    let mut write_pointer = stack_pointer + count as u64 * 8;
     for &value in values[..count].iter().rev() {
-        stack_pointer -= 8;
-        unsafe { memory::write_user_u64(stack_pointer, value) };
+        write_pointer -= 8;
+        unsafe { write_u64_to_tables(tables, write_pointer, value)? };
     }
     Ok(stack_pointer)
+}
+
+unsafe fn write_bytes_to_tables(
+    tables: &PageTables,
+    address: u64,
+    bytes: &[u8],
+) -> Result<(), &'static str> {
+    let mut written = 0usize;
+    while written < bytes.len() {
+        let current = address + written as u64;
+        let (physical, _) = tables
+            .translate(current)
+            .ok_or("ELF stack page is not mapped")?;
+        let page_offset = (current & 0xfff) as usize;
+        let count = (bytes.len() - written).min(PAGE_SIZE - page_offset);
+        memory::write_physical_bytes(physical, &bytes[written..written + count]);
+        written += count;
+    }
+    Ok(())
+}
+
+unsafe fn write_u64_to_tables(
+    tables: &PageTables,
+    address: u64,
+    value: u64,
+) -> Result<(), &'static str> {
+    write_bytes_to_tables(tables, address, &value.to_le_bytes())
 }
 
 fn is_user_address(address: u64) -> bool {
