@@ -724,6 +724,9 @@ fn sys_mmap(address: u64, length: u64, protection: u64, flags: u64, fd: u64, off
     {
         return -EINVAL;
     }
+    if flags & MAP_SHARED != 0 {
+        return -ENOSYS;
+    }
     let anonymous = flags & MAP_ANONYMOUS != 0;
     if !anonymous && offset.checked_add(length).is_none() {
         return -EOVERFLOW;
@@ -1277,11 +1280,11 @@ fn sys_wait4(frame: &mut SyscallFrame) -> i64 {
         }
         return child as i64;
     }
-    if options & WNOHANG != 0 {
-        return 0;
-    }
     if !scheduler::has_child(pid) {
         return -ECHILD;
+    }
+    if options & WNOHANG != 0 {
+        return 0;
     }
     unsafe { scheduler::wait_current(frame, pid, status_pointer) }
 }

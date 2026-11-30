@@ -417,8 +417,8 @@ impl PageTables {
             }
             let pt = physical_to_virtual(pt_entry & 0x000f_ffff_ffff_f000) as *mut u64;
             let entry = pt.add(pt_index).read_volatile();
-            if entry & PRESENT == 0 {
-                return Err("page is not mapped");
+            if entry & PRESENT == 0 || entry & USER == 0 {
+                return Err("page is not a user mapping");
             }
             pt.add(pt_index)
                 .write_volatile((entry & 0x000f_ffff_ffff_f000) | PRESENT | flags);
@@ -438,30 +438,46 @@ impl PageTables {
         let pd_index = ((virtual_address >> 21) & 0x1ff) as usize;
         let pt_index = ((virtual_address >> 12) & 0x1ff) as usize;
         unsafe {
-            let pml4 = physical_to_virtual(self.root) as *const u64;
+            let pml4 = physical_to_virtual(self.root) as *mut u64;
             let pdp_entry = pml4.add(pml4_index).read_volatile();
             if pdp_entry & PRESENT == 0 {
                 return None;
             }
-            let pdp = physical_to_virtual(pdp_entry & 0x000f_ffff_ffff_f000) as *const u64;
+            let pdp = physical_to_virtual(pdp_entry & 0x000f_ffff_ffff_f000) as *mut u64;
             let pd_entry = pdp.add(pdp_index).read_volatile();
             if pd_entry & PRESENT == 0 || pd_entry & HUGE != 0 {
                 return None;
             }
-            let pd = physical_to_virtual(pd_entry & 0x000f_ffff_ffff_f000) as *const u64;
+            let pd = physical_to_virtual(pd_entry & 0x000f_ffff_ffff_f000) as *mut u64;
             let pt_entry = pd.add(pd_index).read_volatile();
             if pt_entry & PRESENT == 0 || pt_entry & HUGE != 0 {
                 return None;
             }
             let pt = physical_to_virtual(pt_entry & 0x000f_ffff_ffff_f000) as *mut u64;
             let entry = pt.add(pt_index).read_volatile();
-            if entry & PRESENT == 0 {
+            if entry & PRESENT == 0 || entry & USER == 0 {
                 return None;
             }
             pt.add(pt_index).write_volatile(0);
             invalidate(virtual_address);
+            if Self::page_table_is_empty(pt) {
+                pd.add(pd_index).write_volatile(0);
+                free_frame(pt_entry & 0x000f_ffff_ffff_f000);
+                if Self::page_table_is_empty(pd) {
+                    pdp.add(pdp_index).write_volatile(0);
+                    free_frame(pd_entry & 0x000f_ffff_ffff_f000);
+                    if Self::page_table_is_empty(pdp) {
+                        pml4.add(pml4_index).write_volatile(0);
+                        free_frame(pdp_entry & 0x000f_ffff_ffff_f000);
+                    }
+                }
+            }
             Some(entry & 0x000f_ffff_ffff_f000)
         }
+    }
+
+    unsafe fn page_table_is_empty(table: *const u64) -> bool {
+        (0..512).all(|index| table.add(index).read_volatile() == 0)
     }
 
     pub fn translate(&self, virtual_address: u64) -> Option<(u64, u64)> {
@@ -561,7 +577,7 @@ impl PageTables {
         let pml4 = physical_to_virtual(self.root) as *const u64;
         for pml4_index in 0..512 {
             let pdp_entry = pml4.add(pml4_index).read_volatile();
-            if pdp_entry & PRESENT == 0 {
+            if pdp_entry & PRESENT == 0 || pdp_entry & HUGE != 0 {
                 continue;
             }
             let pdp = physical_to_virtual(pdp_entry & 0x000f_ffff_ffff_f000) as *const u64;
@@ -600,7 +616,7 @@ impl PageTables {
         let pml4 = physical_to_virtual(self.root) as *const u64;
         for pml4_index in 0..512 {
             let pdp_entry = pml4.add(pml4_index).read_volatile();
-            if pdp_entry & PRESENT == 0 {
+            if pdp_entry & PRESENT == 0 || pdp_entry & HUGE != 0 {
                 continue;
             }
             let pdp = physical_to_virtual(pdp_entry & 0x000f_ffff_ffff_f000) as *const u64;

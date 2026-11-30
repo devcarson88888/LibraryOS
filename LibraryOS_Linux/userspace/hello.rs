@@ -8,6 +8,7 @@ const SYS_READ: usize = 0;
 const SYS_WRITE: usize = 1;
 const SYS_OPEN: usize = 2;
 const SYS_MMAP: usize = 9;
+const SYS_MUNMAP: usize = 11;
 const SYS_SCHED_YIELD: usize = 24;
 const SYS_NANOSLEEP: usize = 35;
 const SYS_GETPID: usize = 39;
@@ -23,25 +24,34 @@ const SYS_CLOCK_GETTIME: usize = 228;
 const O_RDONLY: usize = 0;
 const PROT_READ: usize = 1;
 const PROT_WRITE: usize = 2;
+const MAP_SHARED: usize = 0x01;
 const MAP_PRIVATE: usize = 0x02;
 const MAP_ANONYMOUS: usize = 0x20;
+const MAP_FIXED_NOREPLACE: usize = 0x100000;
 const PAGE_SIZE: usize = 4096;
 const READ_CAPACITY: usize = 512;
 const EBADF: isize = -9;
+const ECHILD: isize = -10;
 const EFAULT: isize = -14;
+const ENOSYS: isize = -38;
 const EOVERFLOW: isize = -72;
 const ETIMEDOUT: isize = -110;
 const FUTEX_WAIT: usize = 0;
+const WNOHANG: usize = 1;
 const CLOCK_MONOTONIC: usize = 1;
 
 const OS_RELEASE_PATH: &[u8] = b"/etc/os-release\0";
 const RUN_MARKER: &[u8] = b"LibraryOS: static Linux ELF running\n";
 const OS_RELEASE_MARKER: &[u8] = b"os-release:\n";
 const MMAP_OK_MARKER: &[u8] = b"mmap: ok\n";
+const MMAP_SHARED_OK_MARKER: &[u8] = b"mmap: shared rejected\n";
+const MUNMAP_OK_MARKER: &[u8] = b"munmap: supervisor pages preserved\n";
+const MUNMAP_REMAP_OK_MARKER: &[u8] = b"munmap: remap ok\n";
 const MMAP_ISOLATED_MARKER: &[u8] = b"mmap: isolated\n";
 const CHILD_MARKER: &[u8] = b"fork: child\n";
 const PARENT_MARKER: &[u8] = b"fork: parent\n";
 const WAIT_OK_MARKER: &[u8] = b"wait: ok\n";
+const WAIT_CHILD_OK_MARKER: &[u8] = b"wait: no-child ok\n";
 const SLEEP_OK_MARKER: &[u8] = b"sleep: ok\n";
 const YIELD_OK_MARKER: &[u8] = b"yield: ok\n";
 const FUTEX_OK_MARKER: &[u8] = b"futex: timeout ok\n";
@@ -54,10 +64,13 @@ const WRITE_ERROR: &[u8] = b"write: failed\n";
 const OPEN_ERROR: &[u8] = b"open: failed\n";
 const READ_ERROR: &[u8] = b"read: failed\n";
 const MMAP_ERROR: &[u8] = b"mmap: failed\n";
+const MMAP_SHARED_ERROR: &[u8] = b"mmap: shared was not rejected\n";
+const MUNMAP_ERROR: &[u8] = b"munmap: supervisor ownership check failed\n";
 const MMAP_VERIFY_ERROR: &[u8] = b"mmap: verify failed\n";
 const PROCESS_ERROR: &[u8] = b"process: identity failed\n";
 const FORK_ERROR: &[u8] = b"fork: failed\n";
 const WAIT_ERROR: &[u8] = b"wait: failed\n";
+const WAIT_CHILD_ERROR: &[u8] = b"wait: no-child check failed\n";
 const ISOLATION_ERROR: &[u8] = b"mmap: isolation failed\n";
 const SLEEP_ERROR: &[u8] = b"sleep: failed\n";
 const CLOCK_ERROR: &[u8] = b"clock: failed\n";
@@ -181,6 +194,11 @@ unsafe fn sys_mmap(
         fd,
         offset,
     )
+}
+
+#[inline(always)]
+unsafe fn sys_munmap(address: usize, length: usize) -> isize {
+    raw_syscall(SYS_MUNMAP, address, length, 0, 0, 0, 0)
 }
 
 #[inline(always)]
@@ -425,6 +443,48 @@ extern "C" fn libraryos_main() -> ! {
         }
         write_marker(MMAP_OK_MARKER);
 
+        if sys_mmap(
+            0,
+            PAGE_SIZE,
+            PROT_READ | PROT_WRITE,
+            MAP_SHARED | MAP_ANONYMOUS,
+            usize::MAX,
+            0,
+        ) != ENOSYS
+        {
+            fail(MMAP_SHARED_ERROR);
+        }
+        write_marker(MMAP_SHARED_OK_MARKER);
+
+        let remap = sys_mmap(
+            0,
+            PAGE_SIZE,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS,
+            usize::MAX,
+            0,
+        );
+        if remap <= 0 || sys_munmap(remap as usize, PAGE_SIZE) != 0 {
+            fail(MUNMAP_ERROR);
+        }
+        let remapped = sys_mmap(
+            remap as usize,
+            PAGE_SIZE,
+            PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE,
+            usize::MAX,
+            0,
+        );
+        if remapped != remap || sys_munmap(remapped as usize, PAGE_SIZE) != 0 {
+            fail(MUNMAP_ERROR);
+        }
+        write_marker(MUNMAP_REMAP_OK_MARKER);
+
+        if sys_munmap(0x404000, 0x1fc000) != 0 {
+            fail(MUNMAP_ERROR);
+        }
+        write_marker(MUNMAP_OK_MARKER);
+
         let parent_pid = sys_getpid();
         if parent_pid != 1 || sys_getppid() != 0 || sys_gettid() != parent_pid {
             fail(PROCESS_ERROR);
@@ -490,6 +550,11 @@ extern "C" fn libraryos_main() -> ! {
             fail(WAIT_ERROR);
         }
         write_marker(EXEC_OK_MARKER);
+
+        if sys_wait4(-1, &mut status, WNOHANG) != ECHILD {
+            fail(WAIT_CHILD_ERROR);
+        }
+        write_marker(WAIT_CHILD_OK_MARKER);
 
         if sys_sched_yield() != 0 {
             fail(YIELD_ERROR);

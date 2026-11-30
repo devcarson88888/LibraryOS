@@ -326,11 +326,30 @@ fn load_object(
             .virtual_address
             .checked_add(base)
             .ok_or("ELF program-header address overflows")?,
-        None => program_header_offset
-            .checked_add(base)
-            .ok_or("ELF program-header address overflows")?,
+        None => {
+            let segment = load_segments[..load_count].iter().find(|segment| {
+                let file_end = match segment.header.offset.checked_add(segment.header.file_size) {
+                    Some(end) => end,
+                    None => return false,
+                };
+                segment.header.offset <= program_header_offset && table_size <= file_end
+            });
+            match segment {
+                Some(segment) => segment
+                    .header
+                    .virtual_address
+                    .checked_add(base)
+                    .and_then(|address| {
+                        address.checked_add(program_header_offset - segment.header.offset)
+                    })
+                    .ok_or("ELF program-header address overflows")?,
+                None => program_header_offset
+                    .checked_add(base)
+                    .ok_or("ELF program-header address overflows")?,
+            }
+        }
     };
-    if !is_user_address(phdr) {
+    if phdr >= 0x0000_8000_0000_0000 {
         return Err("ELF program headers are outside the user address space");
     }
 
@@ -531,7 +550,7 @@ unsafe fn write_u64_to_tables(
 }
 
 fn is_user_address(address: u64) -> bool {
-    address < 0x0000_8000_0000_0000
+    (0x1_0000..0x0000_8000_0000_0000).contains(&address)
 }
 
 fn align_up_u64(value: u64) -> Result<u64, &'static str> {

@@ -48,7 +48,7 @@ LibraryOS 是一個從零開始的 Rust、x86_64、UEFI 原生輕量內核。**�
 | 目錄 | `getdents64`、`lseek` | 回傳 `linux_dirent64`；目錄支援 `SEEK_SET` / `SEEK_CUR`；目錄不可用 `read` |
 | 目錄 / 路徑 | `getcwd`、`chdir`、`fchdir`、`access`、`faccessat`、`faccessat2` | 支援程序工作目錄、`.` / `..` 正規化與唯讀存在性檢查 |
 | 連結 | `readlink`、`readlinkat` | `/proc/self/exe` 回傳 `/init`；VFS 沒有一般 symlink |
-| 記憶體 | `mmap`、`mprotect`、`munmap`、`brk`、`madvise` | 每程序獨立匿名與檔案映射、`MAP_FIXED`、`MAP_FIXED_NOREPLACE`、頁權限修改與 heap 擴縮；fork 深拷貝使用者分頁表 |
+| 記憶體 | `mmap`、`mprotect`、`munmap`、`brk`、`madvise` | 每程序獨立匿名與檔案映射、`MAP_FIXED`、`MAP_FIXED_NOREPLACE`、頁權限修改與 heap 擴縮；`MAP_SHARED` 回傳 `-ENOSYS`；fork 深拷貝使用者分頁表 |
 | 執行緒 / runtime | `arch_prctl`、`set_tid_address`、`set_robust_list`、`rseq`、`futex` | 支援 x86_64 FS/GS 與 musl/glibc 啟動所需的基本行為；`rseq` 回傳 `-ENOSYS`；futex 提供 wait、wake 與 timeout |
 | 程序 | `fork`、`clone`、`execve`、`wait4` | 建立私有地址空間子程序、基本 fork 語義 clone、載入新 ELF、等待特定或任一子程序並取得 exit status |
 | 身分 / 程序 | `getpid`、`gettid`、`getppid`、`getuid`、`geteuid`、`getgid`、`getegid` | 回傳真實 pid / tid / ppid；目前 uid / gid / euid / egid = 0 |
@@ -323,7 +323,7 @@ LIBRARYOS_BOOT=iso bash build.sh --test
 
 也可用 `LIBRARYOS_LD`、`LIBRARYOS_LIBC` 明確指定單一 loader / C library。smoke test 會先等待 live shell，再透過 TCP serial 輸入 `run-init`；成功條件是程序輸出 `LibraryOS: process exited with status 0`，並且存在設定的 `LIBRARYOS_EXPECT` marker。CPU exception、panic、ELF 載入失敗、`ExitBootServices` 失敗、非零結束狀態或 embedded init fallback 都會讓 smoke test 失敗。
 
-預設 init 還是多程序整合測試，會驗證 timer interrupt、初始 stack 對齊、`fork`、XMM 狀態隔離、私有 `mmap`、`nanosleep`、monotonic clock、阻塞 `wait4`（包含 pid 0）、`execve`、`sched_yield`、futex timeout 與 `mmap` offset overflow；磁碟與 ISO smoke test 都必須完整通過。
+預設 init 還是多程序整合測試，會驗證 timer interrupt、初始 stack 對齊、`fork`、XMM 狀態隔離、私有 `mmap`、`MAP_SHARED` 拒絕、`munmap` 不釋放 supervisor 頁與空頁表回收後重映射、`nanosleep`、monotonic clock、阻塞 `wait4`（包含 pid 0 與無子程序 `WNOHANG`）、`execve`、`sched_yield`、futex timeout 與 `mmap` offset overflow；磁碟與 ISO smoke test 都必須完整通過。
 
 ## 開發驗證
 
@@ -457,7 +457,7 @@ Bash 風格的程序與語言功能仍有限制：
 - 單 CPU、最多 32 個 task；`clone` 目前只提供基本 fork 語義，不是完整 pthread / clone flag 支援。尚無真實訊號、pipe、socket 或核心網路堆疊；WiFi 僅限 live UEFI 的 firmware WiFi2。
 - stdin 回傳 EOF；互動輸入只走核心 shell，不提供一般 tty。
 - VFS 唯讀，沒有可寫檔案系統、持久化、一般 symlink 或完整 inode 語意；live installer 是在 `ExitBootServices` 前直接寫入目標磁碟，不改變 VFS 的唯讀性質。
-- `mmap` 可接受 `MAP_SHARED`，但沒有跨程序共享頁或檔案回寫，不等於完整 Linux shared-memory 語意。
+- `MAP_SHARED` 目前回傳 `-ENOSYS`；尚未提供跨程序共享頁或檔案回寫，`munmap` 只會釋放標記為 user 的實體頁。
 - 動態相容只驗證到簡單 musl / glibc 程式，不保證所有發行版、所有 libc 功能或所有 linker 版本；本次多程序整合測試使用無 libc 的靜態 ELF。
 - BusyBox 等 multicall 工具可作為單一 applet 程式的基礎，但 BusyBox `init` 仍需要更完整的程序、訊號、pipe、tty 與其他 syscall，目前不會成功。
 - live shell 使用 UEFI `ConIn`，可透過 firmware 使用 PS/2 或 USB legacy 鍵盤；核心 shell 在 `ExitBootServices` 後初始化 8042、設定 scancode set 2 與 controller 翻譯，並啟用掃描，USB 鍵盤仍需主機板提供 USB legacy emulation；兩者皆支援方向鍵歷史與游標編輯，COM1 亦支援 ANSI `ESC [ A/B/C/D/H/F`。
