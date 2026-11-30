@@ -73,9 +73,14 @@ mod rtc {
     }
 }
 
+mod version {
+    pub const VERSION: &[u8] = b"0.1.0";
+    pub const UNAME_ALL: &[u8] = b"LibraryOS 0.1.0 x86_64";
+}
+
 mod syscall {
     pub const OS_RELEASE: &[u8] =
-        b"NAME=\"LibraryOS\"\nPRETTY_NAME=\"LibraryOS 0.1\"\nID=libraryos\nVERSION_ID=0.1\n";
+        b"NAME=\"LibraryOS\"\nPRETTY_NAME=\"LibraryOS 0.1.0\"\nID=libraryos\nVERSION_ID=0.1.0\n";
 }
 
 mod vfs {
@@ -133,6 +138,7 @@ mod vfs {
             b"/tmp/libraryos-source-return.sh" => Some(b"echo \"$1\"; return 7"),
             b"/tmp/libraryos-source-exit.sh" => Some(b"exit 4"),
             b"/init" => Some(&[0x7f, b'E', b'L', b'F']),
+            b"/LIBOS/UPDATE.BIN" => Some(b"test-package"),
             _ => None,
         }
     }
@@ -221,6 +227,43 @@ mod keyboard {
 
 mod installer {
     pub fn run(_con_in: *mut crate::uefi::SimpleTextInputProtocol) -> i64 {
+        0
+    }
+}
+
+mod upgrade {
+    pub const DEFAULT_PACKAGE: &[u8] = b"/LIBOS/UPDATE.BIN";
+
+    pub fn check(path: &[u8]) -> i64 {
+        if path == b"/LIBOS/UPDATE.BIN" {
+            0
+        } else {
+            1
+        }
+    }
+
+    pub fn upgrade(
+        _package: &'static [u8],
+        _con_in: *mut crate::uefi::SimpleTextInputProtocol,
+    ) -> i64 {
+        0
+    }
+}
+
+mod wifi {
+    pub fn status() -> i64 {
+        0
+    }
+
+    pub fn scan() -> i64 {
+        0
+    }
+
+    pub fn connect(_ssid: &[u8]) -> i64 {
+        0
+    }
+
+    pub fn disconnect() -> i64 {
         0
     }
 }

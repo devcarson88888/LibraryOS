@@ -12,6 +12,9 @@ LibraryOS 是一個從零開始的 Rust、x86_64、UEFI 原生輕量內核。**�
 - GOP 軟體繪圖抗鋸齒 ASCII 文字控制台、橘色標題列與黑底 shell、UEFI text output fallback，加上 COM1 serial 輸出。
 - i8042 / PS/2 輪詢鍵盤輸入，QEMU 圖形視窗中的按鍵可直接送入 live 或核心 shell。
 - 首次開機進入 live UEFI shell；`install` 在 `ExitBootServices` 前以磁碟優先的精靈流程，安全安裝到既有 EFI 分割區或整顆 MBR／GPT 磁碟。
+- 版本字串統一由 `Cargo.toml` 的 package version 產生，`uname`、banner、installer 與 `/etc/os-release` 使用同一版本。
+- `update` 可離線比對版本並驗證更新套件；`upgrade` 可把較新的套件安裝到另一個 EFI 分割區。
+- live UEFI 模式可透過 firmware 的 WiFi2 protocol 掃描、連線與中斷 WiFi；核心模式沒有網路堆疊或 WiFi 驅動程式。
 - ELF64 `ET_EXEC` / `ET_DYN` 載入器，支援多個 `PT_LOAD`、BSS 清零、`PT_INTERP`、`PT_PHDR`、Linux 初始堆疊與 auxv。
 - Ring 3 使用者程式、`syscall` / `sysret`、最小 GDT / TSS / IDT 與 CPU exception 診斷。
 - 單一使用者程序；程式結束後進入內建於核心的互動 shell。
@@ -80,6 +83,10 @@ LibraryOS/
     │   ├── elf.rs            # ELF64 static / PIE / dynamic 載入
     │   ├── syscall.rs        # Linux x86_64 syscall 表與程序狀態
     │   ├── vfs.rs            # ESP 預載、唯讀 VFS、目錄列舉
+    │   ├── version.rs        # Cargo package version 的統一版本字串
+    │   ├── sha256.rs         # 無配置 SHA-256 更新套件檢查
+    │   ├── upgrade.rs        # 離線更新套件解析與版本比較
+    │   ├── wifi.rs           # live UEFI WiFi2 掃描／連線／中斷
     │   ├── installer.rs      # live UEFI Block I/O 磁碟區／磁碟安裝器
     │   ├── shell.rs          # live / 核心互動 shell、AST 執行與內建命令
     │   ├── shell/parse.rs    # Bash 風格 tokenizer、多行 parser 與 AST
@@ -125,18 +132,19 @@ bash build.sh
 - `build/init`：預設靜態 Linux x86_64 ELF 範例。
 - `build/LibraryOS.img`：MBR + 64 MiB FAT32 EFI System Partition，保留給舊式 x86_64 UEFI。
 - `build/LibraryOS.iso`：ISO9660，內嵌 16 MiB FAT16 ESP 作為 OVMF El Torito boot image，並在根目錄提供完整的 `LIBRARYOS.IMG;1`（內容等同 FAT32 的 `LibraryOS.img`）。ISO／IMG 的 live installer 可另外安裝到既有 GPT 或 MBR ESP。
+- `build/LibraryOS.update`：離線更新套件；映像內的 `/LIBOS/UPDATE.BIN` 是同一份套件，`/LIBOS/VERSION` 是版本檔。
 - `build/staging/`：與 ESP 內容相同的檔案樹。
 
 只執行 `cargo build --release` 也會編譯 EFI 和內嵌的 init ELF，但不會打包磁碟 / ISO。
 
 ## 從 live 系統安裝到磁碟區或磁碟
 
-`build/LibraryOS.img` 與 `build/LibraryOS.iso` 首次開機都會進入 **live UEFI shell**，不會自動執行 `/init`。Shell 使用橘色標題列、黑色背景與抗鋸齒 ASCII 文字，標題列在內容捲動時保持不變。在 `libraryos>` 提示字元輸入 `install`，會開啟 Ubuntu Server 風格的全螢幕安裝介面：橘色標題列、黑色背景、狀態色彩、選項列、input box 與底部快捷鍵提示。介面依 GOP 解析度調整欄位，不使用 cell buffer；離開 installer 後會恢復相同風格的 shell。
+`build/LibraryOS.img` 與 `build/LibraryOS.iso` 首次開機都會進入 **live UEFI shell**，不會自動執行 `/init`。Shell 使用橘色標題列、黑色背景與抗鋸齒 ASCII 文字，標題列在內容捲動時保持不變。提示字元會顯示目前目錄，例如 `LibraryOS / >` 與 `LibraryOS /test/ >`；在提示字元輸入 `install`，會開啟 Ubuntu Server 風格的全螢幕安裝介面：橘色標題列、黑色背景、狀態色彩、選項列、input box 與底部快捷鍵提示。介面依 GOP 解析度調整欄位，不使用 cell buffer；離開 installer 後會恢復相同風格的 shell。
 
 安裝流程分成獨立的磁碟、儲存方式、EFI 分割區、review、進度與完成頁面。確認前不會寫入目標：
 
 ```text
-libraryos> install
+LibraryOS / > install
 
 LibraryOS installer
 [1/3] Select target disk
@@ -219,6 +227,45 @@ LibraryOS: installation complete
 完成後移除安裝媒體，從 UEFI 開機選單選擇目標 EFI 磁碟區；目標同樣會先進入 live shell，輸入 `run-init` 才離開 UEFI、執行 `/init` 並進入核心 shell。安裝器寫入標準 fallback path `\EFI\BOOT\BOOTX64.EFI`，但不建立 UEFI `Boot####` variable；若主機韌體沒有自動列出 target，請在 firmware setup 中手動選擇該 EFI 檔案。兩種模式都會複製 `/EFI/BOOT/BOOTX64.EFI`、`/LIBOS/INIT` 及 `/LIBOS` 中的 shared libraries。
 
 live shell 的 `install` 在 `ExitBootServices` 前直接使用 UEFI Block I/O；核心內的 VFS 仍然是唯讀，沒有可寫檔案系統。
+
+## 離線版本檢查與升級
+
+每次建置會把同一版本的 `BOOTX64.EFI`、`INIT`、`VERSION` 與 `/LIBOS` 額外檔案打包成 `build/LibraryOS.update`，並放進映像的 `/LIBOS/UPDATE.BIN`。套件格式以 `LIBOSUP1` 開頭，包含版本、檔案數量、body 長度、版本與 body 的 SHA-256，以及每個檔案的名稱與內容；解析器會檢查邊界、重複名稱、路徑字元、必要的 boot 檔案、`VERSION` 與套件版本一致性及尾端資料。套件也受限於 VFS 單檔 32 MiB 上限。
+
+```text
+LibraryOS / > update
+Current version: 0.1.0
+Available version: 0.2.0
+A newer version is available.
+Package checksum: verified (SHA-256; not digitally signed)
+
+LibraryOS / > upgrade /LIBOS/UPDATE.BIN
+```
+
+- `update [PACKAGE]` 只讀取套件、驗證 SHA-256 並比較版本，不會寫入磁碟；預設路徑是 `/LIBOS/UPDATE.BIN`。
+- `upgrade [PACKAGE]` 只接受數字元件比執行中版本更新的套件，並開啟 installer 的 volume-only 流程。
+- SHA-256 只能偵測損毀，**不是數位簽章**；請只使用自己建立或已另行確認來源的套件。
+- `upgrade` 不會覆寫目前開機的磁碟，也不會提供 A/B 或 rollback。它會格式化所選的另一個 EFI 分割區，分割區表與其他分割區保留不變，但該 ESP 內原有內容會銷毀。
+- 升級完成後，目標 ESP 會保留同一份 `/LIBOS/UPDATE.BIN`，之後可再次執行 `update` 檢查版本。
+
+## WiFi（live UEFI）
+
+`wifi` 使用 UEFI `EFI_WIRELESS_MAC_CONNECTION_II_PROTOCOL`（WiFi2），只在 `ExitBootServices` 前的 live shell 可用：
+
+```text
+LibraryOS / > wifi status
+wifi: UEFI WiFi2 adapter available
+wifi: last reported state: disconnected
+wifi: secured networks use credentials managed by UEFI firmware
+
+LibraryOS / > wifi scan
+LibraryOS / > wifi connect "MyNetwork"
+LibraryOS / > wifi disconnect
+```
+
+若主機或 QEMU 沒有提供 WiFi2 adapter，命令會明確回報不可用，不會假裝連線成功。WiFi2 沒有直接傳入 WPA／WPA2 passphrase 的參數，因此加密網路必須已有 firmware 管理的連線設定檔；LibraryOS 不儲存密碼。IP 配置與網際網路連線同樣交由 UEFI 網路驅動處理。
+
+核心模式沒有 PCIe WiFi 驅動、802.11、WPA 或 TCP/IP 堆疊；Realtek 8822CE／rtw88 等硬體不能在核心模式直接使用。
 
 ## 主機端寫入安裝映像
 
@@ -350,35 +397,35 @@ shell 是有狀態的內核元件，不是使用者程序。它維護自己的�
 - 算術：`let`、`(( ... ))`、`$(( ... ))` 與 `for ((...;...;...))`；支援整數常值、指定、遞增遞減、比較、邏輯、位元、移位、三元與逗號運算。
 - 擴張：`$NAME`、`$?`、`$$`、位置參數、`${#NAME}`、`${NAME:-...}`、`${NAME:+...}`、`${array[index]}`、`${array[@]}` 與檔案名稱 glob；單引號與反斜線轉義的字元不會再次擴張，未加引號的展開會依 `IFS` 分欄。
 - Shell 選項：`set -e`、`set -u`、allexport、xtrace、noclobber 與 nullglob 有可觀察行為；`set -o` 可查詢或切換支援的選項。
-- Live UEFI：`install` 開啟磁碟區／磁碟安裝介面；`run-init` 離開 live mode 並在核心模式執行 `/init`。
+- Live UEFI：`install` 開啟磁碟區／磁碟安裝介面；`update [PACKAGE]` 驗證並比較離線更新套件；`upgrade [PACKAGE]` 將較新套件安裝到另一個 EFI 分割區；`wifi [status|scan|connect SSID|disconnect]` 管理 firmware WiFi2；`run-init` 離開 live mode 並在核心模式執行 `/init`。
 
 例如：
 
 ```text
-libraryos> cd /etc
-libraryos> pwd
+LibraryOS / > cd /etc
+LibraryOS /etc/ > pwd
 /etc
-libraryos> export COLOR=blue
-libraryos> printf -v NUMBER 42
-libraryos> echo "$COLOR $NUMBER"
+LibraryOS /etc/ > export COLOR=blue
+LibraryOS /etc/ > printf -v NUMBER 42
+LibraryOS /etc/ > echo "$COLOR $NUMBER"
 blue 42
-libraryos> alias ll='ls /etc'
-libraryos> ll
+LibraryOS /etc/ > alias ll='ls /etc'
+LibraryOS /etc/ > ll
 os-release
-libraryos> grep -n 'NAME="LibraryOS"' /etc/os-release
+LibraryOS /etc/ > grep -n 'NAME="LibraryOS"' /etc/os-release
 1:NAME="LibraryOS"
-libraryos> [ 2 -gt 1 ]
-libraryos> echo $?
+LibraryOS /etc/ > [ 2 -gt 1 ]
+LibraryOS /etc/ > echo $?
 0
-libraryos> [[ $NUMBER -eq 42 && $NUMBER -gt 1 ]]
-libraryos> echo $((NUMBER + 1))
+LibraryOS /etc/ > [[ $NUMBER -eq 42 && $NUMBER -gt 1 ]]
+LibraryOS /etc/ > echo $((NUMBER + 1))
 43
-libraryos> help -d 'ec*'
+LibraryOS /etc/ > help -d 'ec*'
 echo  echo [-ne] [text]: print text with optional newline and escapes
-libraryos> greet() { local n=$1; echo "value=$n"; }
-libraryos> greet 42
+LibraryOS /etc/ > greet() { local n=$1; echo "value=$n"; }
+LibraryOS /etc/ > greet 42
 value=42
-libraryos> for ((i=0; i<3; i++)); do echo $i; done
+LibraryOS /etc/ > for ((i=0; i<3; i++)); do echo $i; done
 0
 1
 2
@@ -400,7 +447,7 @@ Bash 風格的程序與語言功能仍有限制：
 ## 目前限制
 
 - 初始堆疊固定為 `argc=1`、`argv[0]="/init"`，沒有命令列參數或環境變數介面。
-- 單 CPU、單程序，沒有 `fork`、`exec`、`wait4`、排程、真實訊號、pipe、socket 或網路。
+- 單 CPU、單程序，沒有 `fork`、`exec`、`wait4`、排程、真實訊號、pipe、socket 或核心網路堆疊；WiFi 僅限 live UEFI 的 firmware WiFi2。
 - stdin 回傳 EOF；互動輸入只走核心 shell，不提供一般 tty。
 - VFS 唯讀，沒有可寫檔案系統、持久化、一般 symlink 或完整 inode 語意；live installer 是在 `ExitBootServices` 前直接寫入目標磁碟，不改變 VFS 的唯讀性質。
 - `mmap` 可接受 `MAP_SHARED`，但沒有跨程序共享頁或檔案回寫；單程序下不等於完整 Linux shared-memory 語意。

@@ -42,4 +42,6 @@ fn main() {
     let build_dir = manifest_dir.join("build");
     fs::create_dir_all(&build_dir).expect("failed to create manifest build directory");
     fs::copy(&output, build_dir.join("init")).expect("failed to copy init into manifest build");
+    fs::write(build_dir.join("version.txt"), env!("CARGO_PKG_VERSION"))
+        .expect("failed to write version into manifest build");
 }

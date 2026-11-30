@@ -1,6 +1,7 @@
 use crate::arch::x86_64;
 use crate::console;
 use crate::memory::{self, NO_EXECUTE, PAGE_SIZE, PRESENT, USER, WRITABLE};
+use crate::version;
 use crate::vfs;
 
 const SYS_GETDENTS64: u64 = 217;
@@ -111,8 +112,7 @@ const S_IFREG: u32 = 0o100000;
 const S_IFCHR: u32 = 0o020000;
 const S_IFDIR: u32 = 0o040000;
 
-pub(crate) const OS_RELEASE: &[u8] =
-    b"NAME=\"LibraryOS\"\nPRETTY_NAME=\"LibraryOS 0.1\"\nID=libraryos\nVERSION_ID=0.1\n";
+pub(crate) const OS_RELEASE: &[u8] = version::OS_RELEASE;
 
 #[repr(C)]
 pub struct SyscallFrame {
@@ -997,8 +997,8 @@ fn sys_uname(address: u64) -> i64 {
     for (index, value) in [
         b"LibraryOS".as_slice(),
         b"libraryos".as_slice(),
-        b"0.1".as_slice(),
-        b"0.1".as_slice(),
+        version::VERSION,
+        version::VERSION,
         b"x86_64".as_slice(),
         b"LibraryOS".as_slice(),
     ]

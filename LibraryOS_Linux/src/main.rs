@@ -14,10 +14,14 @@ mod installer;
 mod keyboard;
 mod memory;
 mod rtc;
+mod sha256;
 mod shell;
 mod syscall;
 mod uefi;
+mod upgrade;
+mod version;
 mod vfs;
+mod wifi;
 
 use arch::x86_64;
 use console::FramebufferConsole;
@@ -67,24 +71,29 @@ pub unsafe extern "win64" fn efi_main(
         }
     };
     vfs::add_embedded(b"/init", init);
-    vfs::add_embedded(
-        b"/etc/os-release",
-        b"NAME=\"LibraryOS\"\nID=libraryos\nVERSION_ID=\"0.1\"\nPRETTY_NAME=\"LibraryOS\"\n",
-    );
+    vfs::add_embedded(b"/etc/os-release", version::OS_RELEASE);
 
     if let Some(info) = framebuffer {
         if let Some(mut fb_console) = FramebufferConsole::new(info) {
             fb_console.clear();
-            fb_console.write(b"LibraryOS 0.1\n");
+            fb_console.write(version::TITLE);
+            fb_console.write(b"\n");
             fb_console.write(b"From-scratch UEFI kernel | Linux x86_64 syscall ABI\n\n");
             console::install(fb_console);
         }
     }
     installer::init(image_handle, boot_services);
-    console::write(b"LibraryOS: live UEFI mode\n");
-    console::write(b"Type 'install' to install to a disk, or 'run-init' for kernel mode.\n");
-    if shell::run_live(system_table.con_in) == shell::ShellExit::Halt {
-        x86_64::halt_forever();
+    unsafe { wifi::init(boot_services) };
+    console::write(b"LibraryOS: live UEFI mode\r\n");
+    console::write(b"Type 'install' to install to a disk, or 'run-init' for kernel mode.\r\n");
+    loop {
+        if shell::run_live(system_table.con_in) == shell::ShellExit::Halt {
+            x86_64::halt_forever();
+        }
+        if wifi::deinit() {
+            break;
+        }
+        console::write(b"LibraryOS: WiFi firmware is still busy; returning to the live shell\r\n");
     }
     installer::deinit();
     console::clear_uefi_output();

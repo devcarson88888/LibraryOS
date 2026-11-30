@@ -1,4 +1,6 @@
-use crate::{arch::x86_64, console, installer, keyboard, memory, rtc, uefi, vfs};
+use crate::{
+    arch::x86_64, console, installer, keyboard, memory, rtc, uefi, upgrade, version, vfs, wifi,
+};
 
 #[path = "shell/arithmetic.rs"]
 mod arithmetic;
@@ -23,12 +25,11 @@ const MAX_COMPLETIONS: usize = 8;
 const MAX_DISABLED_BUILTINS: usize = 16;
 const MAX_TRAPS: usize = 4;
 const MAX_EXECUTION_STEPS: usize = 10_000;
-const PROMPT: &[u8] = b"libraryos> ";
 const CONTINUATION_PROMPT: &[u8] = b"...> ";
 const OS_NAME: &[u8] = b"LibraryOS";
-const OS_VERSION: &[u8] = b"0.1";
+const OS_VERSION: &[u8] = version::VERSION;
 const ARCH_NAME: &[u8] = b"x86_64";
-const UNAME_ALL: &[u8] = b"LibraryOS 0.1 x86_64";
+const UNAME_ALL: &[u8] = version::UNAME_ALL;
 type UefiInput = Option<core::ptr::NonNull<uefi::SimpleTextInputProtocol>>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -191,27 +192,33 @@ fn run_shell(live: bool, uefi_input: UefiInput) -> ShellExit {
 
 fn print_prompt(shell: &mut Shell) {
     shell.rendered_length = 0;
-    console::write(if shell.pending_length == 0 {
-        PROMPT
-    } else {
-        CONTINUATION_PROMPT
-    });
+    write_prompt(shell);
+}
+
+fn write_prompt(shell: &Shell) {
+    if shell.pending_length != 0 {
+        console::write(CONTINUATION_PROMPT);
+        return;
+    }
+    console::write(OS_NAME);
+    console::write(b" ");
+    let directory = shell.current_directory();
+    console::write(directory);
+    if directory != b"/" {
+        console::write(b"/");
+    }
+    console::write(b" > ");
 }
 
 fn redraw_line(shell: &mut Shell) {
-    let prompt = if shell.pending_length == 0 {
-        PROMPT
-    } else {
-        CONTINUATION_PROMPT
-    };
     console::write(b"\r");
-    console::write(prompt);
+    write_prompt(shell);
     console::write(&shell.line[..shell.line_length]);
     for _ in shell.line_length..shell.rendered_length {
         console::write(b" ");
     }
     console::write(b"\r");
-    console::write(prompt);
+    write_prompt(shell);
     console::write(&shell.line[..shell.cursor]);
     shell.rendered_length = shell.line_length;
 }
@@ -1991,6 +1998,87 @@ impl Shell {
                             .map_or(core::ptr::null_mut(), |input| input.as_ptr()),
                     );
                 }
+            }
+            b"update" => {
+                let tokens = tokenize(arguments);
+                if tokens.word(0) == Some(b"--help".as_slice()) && tokens.count == 1 {
+                    console::write(
+                        b"update [PACKAGE]: compare the running version with a verified offline package\r\n",
+                    );
+                    self.last_status = 0;
+                } else if tokens.count > 1 {
+                    console::write(b"update: expected at most one package path\r\n");
+                    self.last_status = 2;
+                } else {
+                    let path = tokens.word(0).unwrap_or(upgrade::DEFAULT_PACKAGE);
+                    let Some((resolved, length)) = resolve_path(self, path) else {
+                        console::write(b"update: invalid package path\r\n");
+                        self.last_status = 2;
+                        return true;
+                    };
+                    self.last_status = upgrade::check(&resolved[..length]);
+                }
+            }
+            b"upgrade" => {
+                let tokens = tokenize(arguments);
+                if tokens.word(0) == Some(b"--help".as_slice()) && tokens.count == 1 {
+                    console::write(
+                        b"upgrade [PACKAGE]: format a separate LibraryOS EFI partition from a newer verified package\r\n",
+                    );
+                    self.last_status = 0;
+                } else if tokens.count > 1 {
+                    console::write(b"upgrade: expected at most one package path\r\n");
+                    self.last_status = 2;
+                } else {
+                    let path = tokens.word(0).unwrap_or(upgrade::DEFAULT_PACKAGE);
+                    let Some((resolved, length)) = resolve_path(self, path) else {
+                        console::write(b"upgrade: invalid package path\r\n");
+                        self.last_status = 2;
+                        return true;
+                    };
+                    let Some(package) = vfs::lookup(&resolved[..length]) else {
+                        console::write(b"upgrade: package not found: ");
+                        console::write(&resolved[..length]);
+                        console::write(b"\r\n");
+                        self.last_status = 1;
+                        return true;
+                    };
+                    self.last_status = upgrade::upgrade(
+                        package,
+                        self.uefi_input
+                            .map_or(core::ptr::null_mut(), |input| input.as_ptr()),
+                    );
+                }
+            }
+            b"wifi" => {
+                let tokens = tokenize(arguments);
+                self.last_status = match (tokens.word(0), tokens.count) {
+                    (None, 0) => wifi::status(),
+                    (Some(command), 1) => match command {
+                        b"status" => wifi::status(),
+                        b"scan" => wifi::scan(),
+                        b"disconnect" => wifi::disconnect(),
+                        b"--help" | b"help" => {
+                            console::write(
+                                b"wifi [status|scan|connect SSID|disconnect]: manage UEFI WiFi2 in live mode\r\n",
+                            );
+                            0
+                        }
+                        _ => {
+                            console::write(
+                                b"wifi: usage: wifi [status|scan|connect SSID|disconnect]\r\n",
+                            );
+                            2
+                        }
+                    },
+                    (Some(b"connect"), 2) => wifi::connect(tokens.word(1).unwrap_or(b"")),
+                    _ => {
+                        console::write(
+                            b"wifi: usage: wifi [status|scan|connect SSID|disconnect]\r\n",
+                        );
+                        2
+                    }
+                };
             }
             b"run-init" => {
                 if !trim_spaces(arguments).is_empty() {
@@ -4207,7 +4295,7 @@ fn print_help() {
   mapfile / readarray / trap / shopt\r\n\
   complete / compgen / compopt / bind\r\n\
   umask / ulimit / times / time / hash\r\n\
-  install / run-init / exit / logout\r\n\
+  install / update / upgrade / wifi / run-init / exit / logout\r\n\
   jobs / fg / bg / wait / disown / suspend / coproc / kill / exec\r\n\
   mkdir / rmdir / rm / touch / cp / mv / ln / chmod / chown / dd / tee\r\n\
 \r\n\
@@ -4335,6 +4423,9 @@ fn help_topic(name: &[u8]) -> Option<&'static [u8]> {
         b"time" => b"time [-p] COMMAND [ARG ...]: run a builtin; timing is unavailable\r\n".as_slice(),
         b"hash" => b"hash [-lr] [-p PATH] [-dt] [NAME]: external command lookup is unavailable\r\n".as_slice(),
         b"install" => b"install: open the LibraryOS volume/disk installation interface\r\n".as_slice(),
+        b"update" => b"update [PACKAGE]: check current and available versions without writing\r\n".as_slice(),
+        b"upgrade" => b"upgrade [PACKAGE]: install a newer verified package to a separate EFI partition\r\n".as_slice(),
+        b"wifi" => b"wifi [status|scan|connect SSID|disconnect]: manage firmware WiFi2 in live mode\r\n".as_slice(),
         b"run-init" => b"run-init: leave live mode and execute /init in kernel mode\r\n".as_slice(),
         b"jobs" | b"fg" | b"bg" | b"wait" | b"disown" | b"suspend" | b"coproc" => {
             b"No jobs are available in the single-process kernel.\r\n".as_slice()
@@ -5927,6 +6018,9 @@ const BUILTIN_NAMES: &[&[u8]] = &[
     b"time",
     b"hash",
     b"install",
+    b"update",
+    b"upgrade",
+    b"wifi",
     b"run-init",
     b"jobs",
     b"fg",
@@ -6004,9 +6098,9 @@ enum InputAction {
 mod tests {
     use super::{
         contains_ascii_case, contains_pipeline, format_decimal, format_unsigned, help_topic,
-        is_builtin, memory_unit, parse_i64, redraw_line, resolve_path, split_command,
-        test_expression, tokenize, uname_value, InputAction, SerialInput, Shell, BUILTIN_NAMES,
-        HELP_EXTRA_NAMES, MAX_HISTORY, MAX_LINE_LENGTH, MAX_WORD_LENGTH,
+        is_builtin, memory_unit, parse_i64, print_prompt, redraw_line, resolve_path, split_command,
+        test_expression, tokenize, uname_value, version, InputAction, SerialInput, Shell,
+        BUILTIN_NAMES, HELP_EXTRA_NAMES, MAX_HISTORY, MAX_LINE_LENGTH, MAX_WORD_LENGTH,
     };
     use crate::{console, keyboard::KeyEvent};
 
@@ -6133,7 +6227,23 @@ mod tests {
         shell.cursor = 2;
         console::clear();
         redraw_line(&mut shell);
-        assert_eq!(console::take_output(), b"\rlibraryos> long \rlibraryos> lo");
+        assert_eq!(
+            console::take_output(),
+            b"\rLibraryOS / > long \rLibraryOS / > lo"
+        );
+    }
+
+    #[test]
+    fn prompt_shows_the_current_directory() {
+        let mut shell = Shell::new();
+        console::clear();
+        print_prompt(&mut shell);
+        assert_eq!(console::take_output(), b"LibraryOS / > ");
+
+        shell.set_current_directory(b"/test");
+        console::clear();
+        print_prompt(&mut shell);
+        assert_eq!(console::take_output(), b"LibraryOS /test/ > ");
     }
 
     #[test]
@@ -6274,9 +6384,9 @@ mod tests {
     fn uname_options_return_the_expected_fields() {
         assert_eq!(uname_value(b""), Some(b"LibraryOS".as_slice()));
         assert_eq!(uname_value(b"-s"), Some(b"LibraryOS".as_slice()));
-        assert_eq!(uname_value(b"-r"), Some(b"0.1".as_slice()));
+        assert_eq!(uname_value(b"-r"), Some(version::VERSION));
         assert_eq!(uname_value(b"-m"), Some(b"x86_64".as_slice()));
-        assert_eq!(uname_value(b"-a"), Some(b"LibraryOS 0.1 x86_64".as_slice()));
+        assert_eq!(uname_value(b"-a"), Some(version::UNAME_ALL));
         assert_eq!(uname_value(b"-x"), None);
     }
 
@@ -6588,6 +6698,29 @@ mod tests {
         assert!(shell.start_kernel);
         assert!(is_builtin(b"install"));
         assert!(is_builtin(b"run-init"));
+    }
+
+    #[test]
+    fn update_and_upgrade_are_registered_builtins() {
+        console::take_output();
+        let mut shell = Shell::new();
+        assert!(shell.execute_line(b"update --help"));
+        assert_eq!(shell.last_status, 0);
+        assert!(shell.execute_line(b"upgrade --help"));
+        assert_eq!(shell.last_status, 0);
+        assert!(shell.execute_line(b"update"));
+        assert_eq!(shell.last_status, 0);
+        assert!(shell.execute_line(b"upgrade"));
+        assert_eq!(shell.last_status, 0);
+        assert!(shell.execute_line(b"update one two"));
+        assert_eq!(shell.last_status, 2);
+        assert!(shell.execute_line(b"wifi --help"));
+        assert_eq!(shell.last_status, 0);
+        assert!(shell.execute_line(b"wifi status"));
+        assert_eq!(shell.last_status, 0);
+        assert!(is_builtin(b"update"));
+        assert!(is_builtin(b"upgrade"));
+        assert!(is_builtin(b"wifi"));
     }
 
     #[test]

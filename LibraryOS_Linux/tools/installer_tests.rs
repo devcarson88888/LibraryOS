@@ -172,6 +172,39 @@ mod vfs {
     }
 }
 
+mod upgrade {
+    #[derive(Clone, Copy)]
+    pub struct PackageFile<'a> {
+        pub name: &'a [u8],
+        pub data: &'a [u8],
+    }
+
+    #[derive(Clone, Copy)]
+    pub struct Package<'a> {
+        files: &'a [PackageFile<'a>],
+        bytes: &'a [u8],
+    }
+
+    impl<'a> Package<'a> {
+        pub fn new(files: &'a [PackageFile<'a>], bytes: &'a [u8]) -> Self {
+            Self { files, bytes }
+        }
+
+        pub fn files(&self) -> impl Iterator<Item = PackageFile<'a>> {
+            self.files.iter().copied()
+        }
+
+        pub fn file(&self, name: &[u8]) -> Option<PackageFile<'a>> {
+            self.files()
+                .find(|file| file.name.eq_ignore_ascii_case(name))
+        }
+
+        pub fn bytes(&self) -> &'a [u8] {
+            self.bytes
+        }
+    }
+}
+
 #[path = "../src/uefi.rs"]
 mod uefi;
 

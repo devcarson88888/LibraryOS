@@ -68,6 +68,21 @@ pub const DEVICE_PATH_PROTOCOL_GUID: Guid = Guid {
     data4: [0x8e, 0x39, 0x00, 0xa0, 0xc9, 0x69, 0x72, 0x3b],
 };
 
+pub const WIRELESS_MAC_CONNECTION_II_PROTOCOL_GUID: Guid = Guid {
+    data1: 0x1b0fb9bf,
+    data2: 0x699d,
+    data3: 0x4fdd,
+    data4: [0xa7, 0xc3, 0x25, 0x46, 0x68, 0x1b, 0xf6, 0x3b],
+};
+
+pub const EVT_NOTIFY_SIGNAL: u32 = 0x0000_0200;
+pub const TPL_CALLBACK: usize = 8;
+pub const TIMER_RELATIVE: u32 = 2;
+pub const EFI_NOT_FOUND: EfiStatus = EFI_ERROR | 14;
+pub const EFI_DEVICE_ERROR: EfiStatus = EFI_ERROR | 7;
+pub const EFI_TIMEOUT: EfiStatus = EFI_ERROR | 2;
+pub const EFI_NOT_READY: EfiStatus = EFI_ERROR | 9;
+
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct DevicePath {
@@ -161,6 +176,38 @@ impl BootServices {
         *mut *mut c_void,
     ) -> EfiStatus {
         mem::transmute(self.functions[36])
+    }
+
+    pub unsafe fn create_event(
+        &mut self,
+    ) -> unsafe extern "win64" fn(
+        u32,
+        usize,
+        Option<unsafe extern "win64" fn(*mut c_void, *mut c_void)>,
+        *mut c_void,
+        *mut *mut c_void,
+    ) -> EfiStatus {
+        mem::transmute(self.functions[7])
+    }
+
+    pub unsafe fn set_timer(
+        &mut self,
+    ) -> unsafe extern "win64" fn(*mut c_void, u32, u64) -> EfiStatus {
+        mem::transmute(self.functions[8])
+    }
+
+    pub unsafe fn wait_for_event(
+        &mut self,
+    ) -> unsafe extern "win64" fn(usize, *mut *mut c_void, *mut usize) -> EfiStatus {
+        mem::transmute(self.functions[9])
+    }
+
+    pub unsafe fn close_event(&mut self) -> unsafe extern "win64" fn(*mut c_void) -> EfiStatus {
+        mem::transmute(self.functions[11])
+    }
+
+    pub unsafe fn check_event(&mut self) -> unsafe extern "win64" fn(*mut c_void) -> EfiStatus {
+        mem::transmute(self.functions[12])
     }
 
     pub unsafe fn exit_boot_services(
@@ -318,6 +365,117 @@ pub struct BlockIoProtocol {
     pub flush_blocks: unsafe extern "win64" fn(*mut Self) -> EfiStatus,
 }
 
+#[repr(C)]
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum IeeeBssType {
+    Infrastructure = 0,
+    Independent = 1,
+    Mesh = 2,
+    Any = 3,
+}
+
+#[repr(C)]
+#[allow(dead_code)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ConnectNetworkResultCode {
+    Success = 0,
+    Refused = 1,
+    Failed = 2,
+    Timeout = 3,
+    Unspecified = 4,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct IeeeSsid {
+    pub length: u8,
+    pub bytes: [u8; 32],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct SuiteSelector {
+    pub oui: [u8; 3],
+    pub suite_type: u8,
+}
+
+#[repr(C)]
+pub struct AkmSuiteSelector {
+    pub count: u16,
+    pub suites: [SuiteSelector; 1],
+}
+
+#[repr(C)]
+pub struct CipherSuiteSelector {
+    pub count: u16,
+    pub suites: [SuiteSelector; 1],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct IeeeNetwork {
+    pub bss_type: IeeeBssType,
+    pub ssid: IeeeSsid,
+    pub akm_suite: *const AkmSuiteSelector,
+    pub cipher_suite: *const CipherSuiteSelector,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct NetworkDescription {
+    pub network: IeeeNetwork,
+    pub quality: u8,
+}
+
+#[repr(C)]
+pub struct GetNetworksData {
+    pub ssid_count: u32,
+    pub ssid_list: [IeeeSsid; 1],
+}
+
+#[repr(C)]
+pub struct GetNetworksResult {
+    pub count: u8,
+    pub descriptions: [NetworkDescription; 1],
+}
+
+#[repr(C)]
+pub struct GetNetworksToken {
+    pub event: *mut c_void,
+    pub status: EfiStatus,
+    pub data: *mut GetNetworksData,
+    pub result: *mut GetNetworksResult,
+}
+
+#[repr(C)]
+pub struct ConnectNetworkData {
+    pub network: *const IeeeNetwork,
+    pub failure_timeout: u32,
+}
+
+#[repr(C)]
+pub struct ConnectNetworkToken {
+    pub event: *mut c_void,
+    pub status: EfiStatus,
+    pub data: *mut ConnectNetworkData,
+    pub result_code: ConnectNetworkResultCode,
+}
+
+#[repr(C)]
+pub struct DisconnectNetworkToken {
+    pub event: *mut c_void,
+    pub status: EfiStatus,
+}
+
+#[repr(C)]
+pub struct WirelessMacConnectionIIProtocol {
+    pub get_networks: unsafe extern "win64" fn(*mut Self, *mut GetNetworksToken) -> EfiStatus,
+    pub connect_network: unsafe extern "win64" fn(*mut Self, *mut ConnectNetworkToken) -> EfiStatus,
+    pub disconnect_network:
+        unsafe extern "win64" fn(*mut Self, *mut DisconnectNetworkToken) -> EfiStatus,
+}
+
 const _: () = {
     assert!(mem::size_of::<TableHeader>() == 24);
     assert!(mem::size_of::<MemoryDescriptor>() == 40);
@@ -326,4 +484,12 @@ const _: () = {
     assert!(mem::size_of::<GraphicsOutputModeInfo>() == 36);
     assert!(mem::size_of::<BlockIoMedia>() == 48);
     assert!(mem::size_of::<BlockIoProtocol>() == 48);
+    assert!(mem::size_of::<IeeeSsid>() == 33);
+    assert!(mem::size_of::<IeeeNetwork>() == 56);
+    assert!(mem::size_of::<NetworkDescription>() == 64);
+    assert!(mem::size_of::<GetNetworksResult>() == 72);
+    assert!(mem::size_of::<GetNetworksToken>() == 32);
+    assert!(mem::size_of::<ConnectNetworkToken>() == 32);
+    assert!(mem::size_of::<DisconnectNetworkToken>() == 16);
+    assert!(mem::size_of::<WirelessMacConnectionIIProtocol>() == 24);
 };

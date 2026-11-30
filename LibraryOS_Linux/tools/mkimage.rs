@@ -3,10 +3,16 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process;
 
+#[path = "../src/sha256.rs"]
+mod sha256;
+
 const SECTOR_SIZE: usize = 512;
 const PARTITION_LBA: u32 = 2048;
 const PARTITION_SECTORS: u32 = 64 * 1024 * 1024 / SECTOR_SIZE as u32;
 const PARTITION_BYTES: usize = PARTITION_SECTORS as usize * SECTOR_SIZE;
+const MAX_UPDATE_PACKAGE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_UPDATE_PACKAGE_FILES: usize = 63;
+const UPDATE_HEADER_SIZE: usize = 48;
 const DISK_SECTORS: u32 = PARTITION_LBA + PARTITION_SECTORS;
 
 const FAT_RESERVED_SECTORS: usize = 32;
@@ -77,11 +83,30 @@ fn run() -> ToolResult<()> {
     let boot = read_input(&boot_path, "EFI boot image")?;
     let init = read_input(&init_path, "init ELF")?;
     let extras = read_extras(&args[3..])?;
+    if extras.iter().any(|extra| is_reserved_extra_name(&extra.name)) {
+        return Err(
+            "BOOTX64.EFI, INIT, VERSION and UPDATE.BIN are reserved boot file names".to_owned(),
+        );
+    }
+    let version = read_version(&output_dir)?;
     validate_inputs(&boot, &init, &extras)?;
 
+    let version_file = ExtraFile {
+        name: parse_fat_name("VERSION")?,
+        data: version.as_bytes().to_vec(),
+    };
+    let update_package = build_update_package(&version, &boot, &init, &extras)?;
+    let mut image_extras = extras.clone();
+    image_extras.push(version_file);
+    image_extras.push(ExtraFile {
+        name: parse_fat_name("UPDATE.BIN")?,
+        data: update_package.clone(),
+    });
+    validate_inputs(&boot, &init, &image_extras)?;
+
     // Build and validate both complete images before touching the output directory.
-    let disk = build_fat_image_with_extras(&boot, &init, &extras)?;
-    let iso = build_iso_with_extras(&boot, &init, &extras, &disk)?;
+    let disk = build_fat_image_with_extras(&boot, &init, &image_extras)?;
+    let iso = build_iso_with_extras(&boot, &init, &image_extras, &disk)?;
 
     let staging_boot = output_dir
         .join("staging")
@@ -93,7 +118,7 @@ fn run() -> ToolResult<()> {
     create_parent(&staging_init)?;
     write_file(&staging_boot, &boot)?;
     write_file(&staging_init, &init)?;
-    for extra in &extras {
+    for extra in &image_extras {
         let name = fat_display_name(&extra.name)?;
         write_file(
             &output_dir.join("staging").join("LIBOS").join(name),
@@ -103,11 +128,14 @@ fn run() -> ToolResult<()> {
 
     let disk_path = output_dir.join("LibraryOS.img");
     let iso_path = output_dir.join("LibraryOS.iso");
+    let update_path = output_dir.join("LibraryOS.update");
     write_file(&disk_path, &disk)?;
     write_file(&iso_path, &iso)?;
+    write_file(&update_path, &update_package)?;
 
     println!("wrote {}", disk_path.display());
     println!("wrote {}", iso_path.display());
+    println!("wrote {}", update_path.display());
     println!("wrote {}", staging_boot.display());
     println!("wrote {}", staging_init.display());
     Ok(())
@@ -164,6 +192,16 @@ fn parse_fat_name(name: &str) -> ToolResult<[u8; 11]> {
     Ok(output)
 }
 
+fn is_reserved_extra_name(name: &[u8; 11]) -> bool {
+    [
+        b"BOOTX64 EFI".as_slice(),
+        b"INIT       ".as_slice(),
+        b"VERSION    ".as_slice(),
+        b"UPDATE  BIN".as_slice(),
+    ]
+    .contains(&name.as_slice())
+}
+
 fn fat_display_name(name: &[u8; 11]) -> ToolResult<String> {
     let stem = String::from_utf8(name[..8].to_vec())
         .map_err(|_| "internal error: non-ASCII FAT name".to_owned())?;
@@ -180,6 +218,107 @@ fn fat_display_name(name: &[u8; 11]) -> ToolResult<String> {
 
 fn read_input(path: &Path, description: &str) -> ToolResult<Vec<u8>> {
     fs::read(path).map_err(|error| format!("cannot read {description} {}: {error}", path.display()))
+}
+
+fn read_version(output_dir: &Path) -> ToolResult<String> {
+    let version = match env::var("LIBRARYOS_VERSION") {
+        Ok(version) => version,
+        Err(_) => fs::read_to_string(output_dir.join("version.txt"))
+            .map_err(|error| format!("cannot read build/version.txt: {error}"))?,
+    };
+    let version = version.trim().to_owned();
+    if version.is_empty()
+        || version.len() > 32
+        || !version
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+        || !version
+            .split('.')
+            .all(|component| !component.is_empty() && component.parse::<u64>().is_ok())
+    {
+        return Err("LIBRARYOS_VERSION must be a dotted numeric version".to_owned());
+    }
+    Ok(version)
+}
+
+fn build_update_package(
+    version: &str,
+    boot: &[u8],
+    init: &[u8],
+    extras: &[ExtraFile],
+) -> ToolResult<Vec<u8>> {
+    if extras.len() + 3 > MAX_UPDATE_PACKAGE_FILES {
+        return Err("update package contains too many files".to_owned());
+    }
+    let mut projected_body = 0usize;
+    for (name, data) in [
+        ("BOOTX64.EFI", boot),
+        ("INIT", init),
+        ("VERSION", version.as_bytes()),
+    ] {
+        projected_body = projected_body
+            .checked_add(package_file_size(name, data)?)
+            .ok_or_else(|| "update package size overflow".to_owned())?;
+    }
+    for extra in extras {
+        projected_body = projected_body
+            .checked_add(package_file_size(&fat_display_name(&extra.name)?, &extra.data)?)
+            .ok_or_else(|| "update package size overflow".to_owned())?;
+    }
+    let projected_size = UPDATE_HEADER_SIZE
+        .checked_add(version.len())
+        .and_then(|size| size.checked_add(projected_body))
+        .ok_or_else(|| "update package size overflow".to_owned())?;
+    if projected_size > MAX_UPDATE_PACKAGE_BYTES {
+        return Err("update package exceeds the 32 MiB VFS file limit".to_owned());
+    }
+
+    let mut body = Vec::new();
+    push_package_file(&mut body, "BOOTX64.EFI", boot)?;
+    push_package_file(&mut body, "INIT", init)?;
+    push_package_file(&mut body, "VERSION", version.as_bytes())?;
+    for extra in extras {
+        push_package_file(&mut body, &fat_display_name(&extra.name)?, &extra.data)?;
+    }
+    let mut package = Vec::new();
+    let version_length = u16::try_from(version.len())
+        .map_err(|_| "update package version is too long".to_owned())?;
+    let file_count = u16::try_from(extras.len() + 3)
+        .map_err(|_| "update package contains too many files".to_owned())?;
+    let body_length = u32::try_from(body.len())
+        .map_err(|_| "update package body exceeds the 32-bit size limit".to_owned())?;
+    package.extend_from_slice(b"LIBOSUP1");
+    package.extend_from_slice(&version_length.to_le_bytes());
+    package.extend_from_slice(&file_count.to_le_bytes());
+    package.extend_from_slice(&body_length.to_le_bytes());
+    package.extend_from_slice(&[0; 32]);
+    package.extend_from_slice(version.as_bytes());
+    package.extend_from_slice(&body);
+    let checksum = sha256::digest(&package[UPDATE_HEADER_SIZE..]);
+    package[16..48].copy_from_slice(&checksum);
+    Ok(package)
+}
+
+fn package_file_size(name: &str, data: &[u8]) -> ToolResult<usize> {
+    if name.is_empty() || name.len() > 12 || data.is_empty() || data.len() > u32::MAX as usize {
+        return Err("invalid update package file".to_owned());
+    }
+    1usize
+        .checked_add(name.len())
+        .and_then(|size| size.checked_add(4))
+        .and_then(|size| size.checked_add(data.len()))
+        .ok_or_else(|| "update package size overflow".to_owned())
+}
+
+fn push_package_file(body: &mut Vec<u8>, name: &str, data: &[u8]) -> ToolResult<()> {
+    if name.is_empty() || name.len() > 12 || data.is_empty() || data.len() > u32::MAX as usize {
+        return Err("invalid update package file".to_owned());
+    }
+    body.push(name.len() as u8);
+    body.extend_from_slice(name.as_bytes());
+    body.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    body.extend_from_slice(data);
+    Ok(())
 }
 
 fn create_parent(path: &Path) -> ToolResult<()> {
@@ -212,8 +351,8 @@ fn validate_inputs(boot: &[u8], init: &[u8], extras: &[ExtraFile]) -> ToolResult
         return Err("init ELF exceeds the 32-bit file size limit".to_owned());
     }
     require(
-        extras.len() <= 32,
-        "at most 32 extra boot files are supported",
+        extras.len() <= 34,
+        "at most 34 boot files are supported",
     )?;
     for (index, extra) in extras.iter().enumerate() {
         require(!extra.data.is_empty(), "extra boot file is empty")?;
@@ -1452,6 +1591,67 @@ mod tests {
     fn record_name(record: &[u8]) -> &[u8] {
         let length = record[32] as usize;
         &record[33..33 + length]
+    }
+
+    #[test]
+    fn update_package_contains_verified_boot_files_and_version() {
+        let extra = ExtraFile {
+            name: parse_fat_name("LD.SO").unwrap(),
+            data: b"shared-library".to_vec(),
+        };
+        let package =
+            build_update_package("0.2.0", b"boot-image", b"init-image", &[extra]).unwrap();
+        assert_eq!(&package[..8], b"LIBOSUP1");
+        assert_eq!(read_le_u16(&package[8..10]) as usize, 5);
+        assert_eq!(read_le_u16(&package[10..12]), 4);
+        let body_length = read_le_u32(&package[12..16]) as usize;
+        let body_start = 48 + 5;
+        assert_eq!(package.len(), body_start + body_length);
+        assert_eq!(&package[16..48], &sha256::digest(&package[48..]));
+        assert_eq!(&package[48..body_start], b"0.2.0");
+
+        let mut offset = body_start;
+        for (name, data) in [
+            (b"BOOTX64.EFI".as_slice(), b"boot-image".as_slice()),
+            (b"INIT".as_slice(), b"init-image".as_slice()),
+            (b"VERSION".as_slice(), b"0.2.0".as_slice()),
+            (b"LD.SO".as_slice(), b"shared-library".as_slice()),
+        ] {
+            assert_eq!(package[offset] as usize, name.len());
+            offset += 1;
+            assert_eq!(&package[offset..offset + name.len()], name);
+            offset += name.len();
+            let length = read_le_u32(&package[offset..offset + 4]) as usize;
+            offset += 4;
+            assert_eq!(length, data.len());
+            assert_eq!(&package[offset..offset + length], data);
+            offset += length;
+        }
+        assert_eq!(offset, package.len());
+    }
+
+    #[test]
+    fn reserved_boot_names_are_rejected() {
+        for name in ["BOOTX64.EFI", "INIT", "VERSION", "UPDATE.BIN"] {
+            assert!(is_reserved_extra_name(&parse_fat_name(name).unwrap()));
+        }
+        assert!(!is_reserved_extra_name(&parse_fat_name("LD.SO").unwrap()));
+    }
+
+    #[test]
+    fn update_package_enforces_the_installer_file_limit() {
+        let mut extras: Vec<_> = (0..MAX_UPDATE_PACKAGE_FILES - 3)
+            .map(|index| ExtraFile {
+                name: parse_fat_name(&format!("F{index:02}")).unwrap(),
+                data: b"x".to_vec(),
+            })
+            .collect();
+        assert!(build_update_package("0.2.0", b"boot", b"init", &extras).is_ok());
+        extras.push(ExtraFile {
+            name: parse_fat_name("EXTRA").unwrap(),
+            data: b"x".to_vec(),
+        });
+        assert!(build_update_package("0.2.0", b"boot", b"init", &extras).is_err());
     }
 
     #[test]

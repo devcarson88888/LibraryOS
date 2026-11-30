@@ -132,17 +132,21 @@ build_images() {
     test -s "$init" || { printf 'error: Linux init ELF was not produced\n' >&2; exit 1; }
 
     rustc --edition=2021 -O "$ROOT/tools/mkimage.rs" -o "$BUILD/mkimage"
-    "$BUILD/mkimage" "$EFI" "$init" "$BUILD" "${extra_args[@]}"
+    local version
+    version="$(<"$BUILD/version.txt")"
+    LIBRARYOS_VERSION="$version" "$BUILD/mkimage" "$EFI" "$init" "$BUILD" "${extra_args[@]}"
 
     mkdir -p "$ROOT/assets/boot/EFI/BOOT" "$ROOT/assets/boot/LIBOS"
     cp "$EFI" "$ROOT/assets/boot/EFI/BOOT/BOOTX64.EFI"
     cp "$init" "$ROOT/assets/boot/LIBOS/INIT"
+    cp "$BUILD/version.txt" "$ROOT/assets/boot/LIBOS/VERSION"
+    cp "$BUILD/LibraryOS.update" "$ROOT/assets/boot/LIBOS/UPDATE.BIN"
     for argument in "${extra_args[@]}"; do
         cp "${argument#*=}" "$ROOT/assets/boot/LIBOS/${argument%%=*}"
     done
 
     printf '\nBuilt artifacts:\n'
-    ls -lh "$EFI" "$init" "$DISK" "$ISO"
+    ls -lh "$EFI" "$init" "$DISK" "$ISO" "$BUILD/LibraryOS.update"
 }
 
 find_ovmf() {
@@ -270,7 +274,7 @@ test_qemu() {
             cat "$log"
             return 1
         fi
-        if [[ "$serial_connected" == 0 ]] && [[ -f "$log" ]] && grep -Fq 'libraryos> ' "$log"; then
+        if [[ "$serial_connected" == 0 ]] && [[ -f "$log" ]] && grep -Fq 'LibraryOS / > ' "$log"; then
             if ! exec 3<>"/dev/tcp/127.0.0.1/$serial_port"; then
                 kill "$pid" 2>/dev/null || true
                 wait "$pid" 2>/dev/null || true

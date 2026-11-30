@@ -3,7 +3,7 @@ use crate::uefi::{
     BLOCK_IO_PROTOCOL_GUID, DEVICE_PATH_PROTOCOL_GUID, EFI_SUCCESS, EFI_UNSUPPORTED,
     LOADED_IMAGE_GUID,
 };
-use crate::{console, keyboard, vfs};
+use crate::{console, keyboard, upgrade, vfs};
 use core::ffi::c_void;
 
 const SECTOR_SIZE: usize = 512;
@@ -416,6 +416,12 @@ const EMPTY_DISK_ENTRY: DiskEntry = DiskEntry {
     system_esp: false,
 };
 
+#[derive(Clone, Copy)]
+enum InstallSource {
+    Live,
+    Upgrade(upgrade::Package<'static>),
+}
+
 pub fn run(con_in: *mut SimpleTextInputProtocol) -> i64 {
     let Some(context) = context() else {
         console::write(b"install: available only in the live UEFI shell\r\n");
@@ -423,12 +429,46 @@ pub fn run(con_in: *mut SimpleTextInputProtocol) -> i64 {
     };
     let mut input = InstallerInput::new(con_in);
     let layout = console::installer_begin(b"LibraryOS installer");
-    let result = install(context, &mut input, layout);
+    let result = install(context, &mut input, layout, InstallSource::Live);
     console::installer_end();
     match result {
         Ok(()) => 0,
         Err(message) => {
             console::write(b"install: ");
+            console::write(message.as_bytes());
+            console::write(b"\r\n");
+            1
+        }
+    }
+}
+
+pub fn run_upgrade(
+    con_in: *mut SimpleTextInputProtocol,
+    package: upgrade::Package<'static>,
+) -> i64 {
+    let Some(context) = context() else {
+        console::write(b"upgrade: available only in the live UEFI shell\r\n");
+        return 1;
+    };
+    let mut input = InstallerInput::new(con_in);
+    let layout = console::installer_begin(b"LibraryOS upgrade");
+    let result = (|| {
+        let selected_disk = select_disk(context, &mut input, layout)?;
+        match install_volume(
+            selected_disk,
+            &mut input,
+            layout,
+            InstallSource::Upgrade(package),
+        )? {
+            InstallerStep::Complete => Ok(()),
+            InstallerStep::Back => Err("cancelled"),
+        }
+    })();
+    console::installer_end();
+    match result {
+        Ok(()) => 0,
+        Err(message) => {
+            console::write(b"upgrade: ");
             console::write(message.as_bytes());
             console::write(b"\r\n");
             1
@@ -450,6 +490,7 @@ fn install(
     context: LiveContext,
     input: &mut InstallerInput,
     layout: console::InstallerLayout,
+    source: InstallSource,
 ) -> Result<(), &'static str> {
     console::write(b"\r\nLibraryOS installer\r\n");
     let mut selected_disk = select_disk(context, input, layout)?;
@@ -478,7 +519,7 @@ fn install(
         };
 
         let result = if mode == 0 {
-            install_volume(selected_disk, input, layout)
+            install_volume(selected_disk, input, layout, source)
         } else {
             install_disk(selected_disk, input, layout)
         };
@@ -550,7 +591,7 @@ fn install_disk(
         sectors: PARTITION_SECTORS as u64,
         whole_disk: true,
     };
-    let (plan, fat_layout) = Plan::from_vfs(target.sectors)?;
+    let (plan, fat_layout) = Plan::from_source(InstallSource::Live, target.sectors)?;
 
     console::write(b"[3/3] Review and confirm\r\n");
     console::write(b"  disk ");
@@ -605,7 +646,9 @@ fn install_volume(
     selected_disk: DiskEntry,
     input: &mut InstallerInput,
     layout: console::InstallerLayout,
+    source: InstallSource,
 ) -> Result<InstallerStep, &'static str> {
+    let upgrading = matches!(source, InstallSource::Upgrade(_));
     console::write(b"Partition mode keeps the partition table and other partitions unchanged.\r\n");
     let mut entries = [EMPTY_VOLUME_ENTRY; MAX_VOLUMES];
     let mut count = 0usize;
@@ -659,7 +702,7 @@ fn install_volume(
         sectors: selected.volume.sectors,
         whole_disk: false,
     };
-    let (plan, fat_layout) = Plan::from_vfs(target.sectors)?;
+    let (plan, fat_layout) = Plan::from_source(source, target.sectors)?;
 
     console::write(b"Review and confirm\r\n");
     print_volume_summary(selected.volume);
@@ -689,12 +732,20 @@ fn install_volume(
         return Err("confirmation did not match; nothing was written");
     }
 
-    console::write(b"Installing LibraryOS...\r\n");
+    console::write(if upgrading {
+        b"Upgrading LibraryOS...\r\n"
+    } else {
+        b"Installing LibraryOS...\r\n"
+    });
     draw_progress(layout, b"Preparing FAT32 filesystem");
     write_installation(target, fat_layout, &plan, None, |stage| {
         draw_progress(layout, stage)
     })?;
-    console::write(b"LibraryOS: installation complete\r\n");
+    console::write(if upgrading {
+        b"LibraryOS: upgrade complete\r\n"
+    } else {
+        b"LibraryOS: installation complete\r\n"
+    });
     console::write(b"Remove the installation media and boot from the target EFI volume.\r\n");
     draw_completion(
         layout,
@@ -2562,6 +2613,48 @@ impl Plan {
         }
     }
 
+    fn from_source(
+        source: InstallSource,
+        total_sectors: u64,
+    ) -> Result<(Self, FatLayout), &'static str> {
+        match source {
+            InstallSource::Live => Self::from_vfs(total_sectors),
+            InstallSource::Upgrade(package) => Self::from_package(package, total_sectors),
+        }
+    }
+
+    fn from_package(
+        package: upgrade::Package<'static>,
+        total_sectors: u64,
+    ) -> Result<(Self, FatLayout), &'static str> {
+        let layout =
+            fat_layout(total_sectors).ok_or("upgrade volume is too small or unsupported")?;
+        let mut plan = Self::empty(layout.data_clusters);
+        let boot = package
+            .file(b"BOOTX64.EFI")
+            .ok_or("upgrade package is missing BOOTX64.EFI")?;
+        plan.add_file(boot.name, boot.data)?;
+        let init = package
+            .file(b"INIT")
+            .ok_or("upgrade package is missing INIT")?;
+        plan.add_file(init.name, init.data)?;
+        let version = package
+            .file(b"VERSION")
+            .ok_or("upgrade package is missing VERSION")?;
+        plan.add_file(version.name, version.data)?;
+        for file in package.files() {
+            if file.name.eq_ignore_ascii_case(b"BOOTX64.EFI")
+                || file.name.eq_ignore_ascii_case(b"INIT")
+                || file.name.eq_ignore_ascii_case(b"VERSION")
+            {
+                continue;
+            }
+            plan.add_file(file.name, file.data)?;
+        }
+        plan.add_file(b"UPDATE.BIN", package.bytes())?;
+        Ok((plan, layout))
+    }
+
     fn from_vfs(total_sectors: u64) -> Result<(Self, FatLayout), &'static str> {
         let layout =
             fat_layout(total_sectors).ok_or("installation volume is too small or unsupported")?;
@@ -3794,6 +3887,44 @@ mod tests {
         let mut full = Plan::empty(test_layout().data_clusters);
         full.next_cluster = full.data_clusters + 2;
         assert!(full.add_file(b"INIT", &[0; 2048]).is_err());
+    }
+
+    #[test]
+    fn upgrade_plan_orders_required_boot_files_independently_of_package_order() {
+        static FILES: [crate::upgrade::PackageFile<'static>; 4] = [
+            crate::upgrade::PackageFile {
+                name: b"VERSION",
+                data: b"0.2.0",
+            },
+            crate::upgrade::PackageFile {
+                name: b"LD.SO",
+                data: b"shared-library",
+            },
+            crate::upgrade::PackageFile {
+                name: b"INIT",
+                data: b"init-image",
+            },
+            crate::upgrade::PackageFile {
+                name: b"BOOTX64.EFI",
+                data: b"boot-image",
+            },
+        ];
+        let package = crate::upgrade::Package::new(&FILES, b"update-package");
+        let (plan, _) = Plan::from_package(package, PARTITION_SECTORS as u64).unwrap();
+        assert_eq!(plan.count, 5);
+        for (index, (name, data)) in [
+            (b"BOOTX64.EFI".as_slice(), b"boot-image".as_slice()),
+            (b"INIT".as_slice(), b"init-image".as_slice()),
+            (b"VERSION".as_slice(), b"0.2.0".as_slice()),
+            (b"LD.SO".as_slice(), b"shared-library".as_slice()),
+            (b"UPDATE.BIN".as_slice(), b"update-package".as_slice()),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_eq!(plan.files[index].name, fat_name(name).unwrap());
+            assert_eq!(plan.files[index].data, data);
+        }
     }
 
     #[test]

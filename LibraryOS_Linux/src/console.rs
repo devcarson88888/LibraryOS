@@ -4,6 +4,7 @@ use crate::uefi::{
     BootServices, GraphicsOutputModeInfo, GraphicsOutputProtocol, SimpleTextOutputProtocol,
     EFI_SUCCESS, GRAPHICS_OUTPUT_PROTOCOL_GUID,
 };
+use crate::version;
 
 pub struct UefiConsole {
     output: *mut SimpleTextOutputProtocol,
@@ -414,7 +415,7 @@ impl FramebufferConsole {
             self.fill_rectangle(0, 0, self.width, self.header_height, orange);
             let margin = (self.width / 48).clamp(16, 64);
             let title_y = (self.header_height.saturating_sub(GLYPH_HEIGHT)) / 2;
-            self.draw_installer_bytes(b"LibraryOS 0.1", margin, title_y, orange, black);
+            self.draw_installer_bytes(version::TITLE, margin, title_y, orange, black);
             let help = b"[ Help ]";
             let help_x = self
                 .width
