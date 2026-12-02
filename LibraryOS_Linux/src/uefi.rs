@@ -216,7 +216,7 @@ impl BootServices {
         mem::transmute(self.functions[26])
     }
 
-    pub unsafe fn stall(&mut self) -> unsafe extern "win64" fn(*mut c_void, usize) -> EfiStatus {
+    pub unsafe fn stall(&mut self) -> unsafe extern "win64" fn(usize) -> EfiStatus {
         mem::transmute(self.functions[28])
     }
 }
@@ -241,8 +241,7 @@ pub fn stall(microseconds: u64) -> bool {
     let mut remaining = microseconds;
     while remaining > 0 {
         let chunk = remaining.min(1_000_000);
-        let pointer = boot_services as *mut BootServices as *mut c_void;
-        if unsafe { stall(pointer, chunk as usize) } != EFI_SUCCESS {
+        if unsafe { stall(chunk as usize) } != EFI_SUCCESS {
             return false;
         }
         remaining -= chunk;

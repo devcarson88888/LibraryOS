@@ -144,7 +144,7 @@ bash build.sh
 
 ## 從 live 系統安裝到磁碟區或磁碟
 
-`build/LibraryOS.img` 與 `build/LibraryOS.iso` 首次開機都會進入 **live UEFI shell**，不會自動執行 `/init`。Shell 使用橘色標題列、黑色背景與抗鋸齒 ASCII 文字，標題列在內容捲動時保持不變。提示字元會顯示目前目錄，例如 `LibraryOS / >` 與 `LibraryOS /test/ >`；在提示字元輸入 `install`，會開啟 Ubuntu Server 風格的全螢幕安裝介面：橘色標題列、黑色背景、狀態色彩、選項列、input box 與底部快捷鍵提示。介面依 GOP 解析度調整欄位，不使用 cell buffer；離開 installer 後會恢復相同風格的 shell。
+`build/LibraryOS.img` 與 `build/LibraryOS.iso` 首次開機都會進入 **live UEFI shell**，不會自動執行 `/init`。開機過程會先在畫面與 serial 印出 Linux 風格的分階段 boot log（`[  OK  ] UEFI boot services`、`kernel image reserved`、`framebuffer console`、`COM1 serial output`、`read-only VFS`、`disk installer`、`WiFi firmware interface`），每階段間以 firmware Stall 服務短暫停頓，最後進入 `LibraryOS live UEFI mode` 提示與 live shell。Shell 使用橘色標題列、黑色背景與抗鋸齒 ASCII 文字，標題列在內容捲動時保持不變。提示字元會顯示目前目錄，例如 `LibraryOS / >` 與 `LibraryOS /test/ >`；在提示字元輸入 `install`，會開啟 Ubuntu Server 風格的全螢幕安裝介面：橘色標題列、黑色背景、狀態色彩、選項列、input box 與底部快捷鍵提示。介面依 GOP 解析度調整欄位，不使用 cell buffer；離開 installer 後會恢復相同風格的 shell。
 
 安裝流程分成獨立的磁碟、儲存方式、EFI 分割區、review、進度與完成頁面。確認前不會寫入目標：
 

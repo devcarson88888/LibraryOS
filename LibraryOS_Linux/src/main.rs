@@ -96,8 +96,7 @@ pub unsafe extern "win64" fn efi_main(
     }
     installer::init(image_handle, boot_services);
     unsafe { wifi::init(boot_services) };
-    console::write(b"LibraryOS: live UEFI mode\r\n");
-    console::write(b"Type 'install' to install to a disk, or 'run-init' for kernel mode.\r\n");
+    boot_log(framebuffer.is_some());
     loop {
         if shell::run_live(system_table.con_in) == shell::ShellExit::Halt {
             x86_64::halt_forever();
@@ -155,6 +154,32 @@ pub unsafe extern "win64" fn efi_main(
         syscall::Process::new(loaded.program_break),
     );
     x86_64::enter_user(loaded.entry, loaded.stack_pointer);
+}
+
+fn boot_log(framebuffer: bool) {
+    let stages: [&[u8]; 7] = [
+        b"UEFI boot services",
+        b"kernel image reserved",
+        if framebuffer {
+            b"framebuffer console"
+        } else {
+            b"serial console"
+        },
+        b"COM1 serial output",
+        b"read-only VFS",
+        b"disk installer",
+        b"WiFi firmware interface",
+    ];
+    for stage in stages {
+        console::write(b"[  OK  ] ");
+        console::write(stage);
+        console::write(b"\r\n");
+        uefi::stall(40_000);
+    }
+    console::write(b"\r\nLibraryOS live UEFI mode\r\n");
+    console::write(b"Type 'install' to install to a disk, or 'run-init' for kernel mode.\r\n");
+    console::write(b"Starting live shell...\r\n");
+    uefi::stall(150_000);
 }
 
 unsafe fn reserve_kernel_image(

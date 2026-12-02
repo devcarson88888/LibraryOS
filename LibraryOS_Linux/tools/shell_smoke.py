@@ -108,9 +108,9 @@ try:
     check("which", b"which ls", b"which ls\r\nls: shell builtin")
 
     start = len(output)
-    send(b"sleep 0\r\necho smoke-sleep:$?\r")
-    wait_for(b"smoke-sleep:0", start=start)
-    print("ok: sleep")
+    send(b"sleep 1\r\necho smoke-sleep:$?\r")
+    wait_for(b"smoke-sleep:0", start=start, timeout=60)
+    print("ok: sleep (non-zero exercises the Stall boot service)")
 
     check("cat -n", b"cat -n /etc/os-release", b"     1\tNAME=")
     check(
