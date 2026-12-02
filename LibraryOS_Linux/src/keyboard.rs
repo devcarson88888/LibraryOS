@@ -31,6 +31,9 @@ pub enum KeyEvent {
     Right,
     Home,
     End,
+    PageUp,
+    PageDown,
+    Delete,
     Escape,
 }
 
@@ -103,6 +106,9 @@ impl Keyboard {
             4 => Some(KeyEvent::Left),
             5 => Some(KeyEvent::Home),
             6 => Some(KeyEvent::End),
+            8 => Some(KeyEvent::Delete),
+            9 => Some(KeyEvent::PageUp),
+            10 => Some(KeyEvent::PageDown),
             22 => Some(KeyEvent::Escape),
             _ => None,
         }
@@ -183,6 +189,9 @@ impl Keyboard {
                 0x4d => Some(KeyEvent::Right),
                 0x47 => Some(KeyEvent::Home),
                 0x4f => Some(KeyEvent::End),
+                0x49 => Some(KeyEvent::PageUp),
+                0x51 => Some(KeyEvent::PageDown),
+                0x53 => Some(KeyEvent::Delete),
                 0x1c => Some(KeyEvent::Byte(b'\r')),
                 0x01 => Some(KeyEvent::Escape),
                 _ => None,
@@ -206,7 +215,10 @@ impl Keyboard {
             0x0e => Some(KeyEvent::Byte(8)),
             0x0f => Some(KeyEvent::Byte(b'\t')),
             0x01 => Some(KeyEvent::Escape),
-            _ if self.control => (code == 0x2e).then_some(KeyEvent::Byte(3)),
+            _ if self.control => map_code(code, false, false).and_then(|byte| {
+                byte.is_ascii_lowercase()
+                    .then_some(KeyEvent::Byte(byte & 0x1f))
+            }),
             _ => map_code(code, self.shift, self.caps_lock).map(KeyEvent::Byte),
         }
     }

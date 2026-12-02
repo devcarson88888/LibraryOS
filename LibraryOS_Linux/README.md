@@ -347,7 +347,9 @@ bash -n build.sh
 bash -n install.sh
 ```
 
-packager 測試檢查 FAT32 BPB、FSInfo、備份 sectors、32-bit FAT 鏈結、8.3 名稱、ISO9660 描述項、路徑表、目錄、El Torito catalog 與完整 ESP 內容，並單獨驗證 ISO 的 FAT16 live stub；shell 測試檢查輸入與游標編輯、quoted token、目錄／變數／alias 狀態、函數與區域變數、位置參數、控制流、算術、陣列、glob、參數擴張、多行續輸、錯誤狀態與單程序限制診斷；UEFI installer 測試檢查 FAT 名稱、動態 FAT 配置、MBR primary partition 邊界、空白 FAT32 磁碟區、volume 確認、cluster 配置、FAT／directory 鏈結、數字輸入與 VFS 安裝計畫；keyboard 測試檢查 scancode 解碼；主機端 installer 測試檢查映像複製、實體磁碟路徑與確認比對。
+packager 測試檢查 FAT32 BPB、FSInfo、備份 sectors、32-bit FAT 鏈結、8.3 名稱、ISO9660 描述項、路徑表、目錄、El Torito catalog 與完整 ESP 內容，並單獨驗證 ISO 的 FAT16 live stub；shell 測試檢查輸入與游標編輯、quoted token、目錄／變數／alias 狀態、函數與區域變數、位置參數、控制流、算術、陣列、glob、參數擴張、多行續輸、`seq`／`basename`／`dirname`／`sort`／`uniq`／`cut`／`find`／`sleep`／`nano` 等內建命令、nano 編輯與游標事件、錯誤狀態與單程序限制診斷；UEFI installer 測試檢查 FAT 名稱、動態 FAT 配置、MBR primary partition 邊界、空白 FAT32 磁碟區、volume 確認、cluster 配置、FAT／directory 鏈結、數字輸入與 VFS 安裝計畫；keyboard 測試檢查 scancode 解碼；主機端 installer 測試檢查映像複製、實體磁碟路徑與確認比對。
+
+`build/shell-smoke.py` 會用可攜版 QEMU 開機 `build/LibraryOS.img`，透過 TCP serial 驅動 live shell，依序驗證 `seq`、`basename`、`dirname`、`hostname`、`id`、`which`、`sleep 0`、`cat -n`、`head`、`tail`、`ls -l`、`find`、nano 開啟與 Ctrl+X 離開，最後檢查 `help` 列出新命令。
 
 ## 專案內可攜 QEMU 與 OVMF
 
@@ -394,9 +396,10 @@ shell 是有狀態的內核元件，不是使用者程序。它維護自己的�
 
 - 基礎：`help [-dms] [pattern ...]`、`:`、`true`、`false`、`echo`、`printf`、`clear`、`exit`、`logout`；`help variables` 說明內建 shell 變數。
 - 目錄：`pwd`、`cd`、`pushd`、`popd`、`dirs`；支援相對路徑、絕對路徑、`cd -` 與 `OLDPWD` / `PWD`。
-- 唯讀 VFS 文字工具：`ls`、`cat`、`head`、`tail`、`wc`、`grep`。`grep` 是固定字串比對，支援 `-i`、`-n`、`-v`，沒有 regex。
+- 唯讀 VFS 文字工具：`ls`、`cat -n`、`head`、`tail`、`wc`、`grep`、`sort [-r] [-u] [-n]`、`uniq [-c|-d|-u]`、`cut -d DELIM -f LIST`、`find PATH [-name PATTERN] [-type f|d]`。`grep` 是固定字串比對，支援 `-i`、`-n`、`-v`，沒有 regex。
 - 測試：`test`、`[ ... ]` 與 `[[ ... ]]`，支援字串、整數比較、`-z`、`-n`、`-e`、`-f`、`-d`、`-s`、`!`；`[[ ... ]]` 另支援 `&&` 與 `||`。
-- 系統資訊：`uname`、`date`、`whoami`、`free`、`ulimit`、`umask`、`times`、`hash`。
+- 系統資訊：`uname`、`date`、`whoami`、`hostname`、`id`、`groups`、`free`、`ulimit`、`umask`、`times`、`hash`。
+- 小工具：`which [-a]`、`seq [FIRST [INCREMENT]] LAST`、`basename [SUFFIX]`、`dirname`、`sleep SECONDS ...`；`nano [FILE]` 會在圖形 console 開啟全螢幕編輯器（操作緩衝區，離開時不會存回唯讀 VFS），非圖形 console 會明確回報不可用。
 - 變數與陣列：`export`、`readonly`、`declare`、`typeset`、`unset`、`set`、`env`、`printenv`、`printf -v`、`let`、`local`、`shift`；支援索引陣列、陣列指定與 `read -a`／`mapfile`／`readarray`。
 - Alias／歷史／補全：`alias`、`unalias`、`history`、`fc`、`type`、`command`、`builtin`、`enable`、`complete`、`compgen`、`compopt`、`bind`。
 - 執行／輸入：`eval`、`.`、`source`、`read`、`getopts`、`caller`、`time`；`source` 可執行唯讀 VFS 檔案中的完整多行 script，並提供位置參數、sourced `return` 與 `exit` 傳播。
@@ -448,7 +451,7 @@ Bash 風格的程序與語言功能仍有限制：
 - `set -e`、基本 `set -u`、allexport、xtrace、noclobber 與 nullglob 已有可觀察行為，但不是完整 Bash 語意；`trap` 可記錄與查詢 action，尚未在訊號或 shell 事件實際執行；補全的互動 Tab 觸發仍未實作，`compgen` 可列出目前可用的補全候選。
 - `[[ ... ]]` 目前支援基本比較與 `&&`／`||`，尚不包含完整 regex、括號與所有 Bash operator；參數擴張、陣列與 `nounset` 也只覆蓋常用子集。
 - Shell script 上限為 4096 bytes、256 個 AST 節點與 64 層 parser 深度；單次執行最多 10,000 個節點，避免無窮迴圈。
-- `mkdir`、`rmdir`、`rm`、`touch`、`cp`、`mv`、`ln`、`chmod`、`chown`、`dd`、`tee` 等會回報檔案系統唯讀，不會假裝成功。
+- `mkdir`、`rmdir`、`rm`、`touch`、`cp`、`mv`、`ln`、`chmod`、`chown`、`dd`、`tee` 等會回報檔案系統唯讀，不會假裝成功；`nano` 只編輯記憶體緩衝區，離開時不會存回檔案，也沒有搜尋與多重緩衝區。
 - `exit` 停止 CPU；需手動關閉 QEMU 視窗。
 
 ## 目前限制

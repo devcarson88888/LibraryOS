@@ -56,6 +56,7 @@ pub unsafe extern "win64" fn efi_main(
 ) -> EfiStatus {
     let system_table = &mut *system_table;
     let boot_services = &mut *system_table.boot_services;
+    unsafe { uefi::remember_boot_services(system_table.boot_services) };
     let uefi_console = console::UefiConsole::new(system_table.con_out);
     console::serial_init();
     console::install_uefi_output(system_table.con_out);

@@ -215,6 +215,39 @@ impl BootServices {
     ) -> unsafe extern "win64" fn(*mut c_void, u64) -> EfiStatus {
         mem::transmute(self.functions[26])
     }
+
+    pub unsafe fn stall(&mut self) -> unsafe extern "win64" fn(*mut c_void, usize) -> EfiStatus {
+        mem::transmute(self.functions[28])
+    }
+}
+
+static mut BOOT_SERVICES_POINTER: *mut BootServices = core::ptr::null_mut();
+
+/// # Safety
+///
+/// `boot_services` must be the firmware-provided table and stay valid until
+/// `exit_boot_services` is called.
+pub unsafe fn remember_boot_services(boot_services: *mut BootServices) {
+    BOOT_SERVICES_POINTER = boot_services;
+}
+
+/// Busy-wait for `microseconds` using the firmware timer; false without boot services.
+pub fn stall(microseconds: u64) -> bool {
+    let Some(boot_services) = (unsafe { (&raw const BOOT_SERVICES_POINTER).read().as_mut() })
+    else {
+        return false;
+    };
+    let stall = unsafe { boot_services.stall() };
+    let mut remaining = microseconds;
+    while remaining > 0 {
+        let chunk = remaining.min(1_000_000);
+        let pointer = boot_services as *mut BootServices as *mut c_void;
+        if unsafe { stall(pointer, chunk as usize) } != EFI_SUCCESS {
+            return false;
+        }
+        remaining -= chunk;
+    }
+    true
 }
 
 #[repr(C)]

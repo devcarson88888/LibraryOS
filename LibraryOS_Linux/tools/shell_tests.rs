@@ -36,6 +36,50 @@ mod console {
     pub fn serial_read_byte() -> Option<u8> {
         INPUT.with(|input| input.borrow_mut().pop_front())
     }
+
+    #[derive(Clone, Copy)]
+    pub struct InstallerLayout {
+        pub left: usize,
+        pub top: usize,
+        pub columns: usize,
+        pub rows: usize,
+        pub cell_width: usize,
+        pub cell_height: usize,
+        pub visible: bool,
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    pub enum InstallerStyle {
+        Normal,
+        Dim,
+        Selected,
+        Warning,
+        Error,
+        Success,
+    }
+
+    pub fn installer_begin(_title: &[u8]) -> InstallerLayout {
+        InstallerLayout {
+            left: 0,
+            top: 0,
+            columns: 80,
+            rows: 25,
+            cell_width: 0,
+            cell_height: 0,
+            visible: false,
+        }
+    }
+
+    pub fn installer_text(
+        _layout: InstallerLayout,
+        _row: usize,
+        _column: usize,
+        _bytes: &[u8],
+        _style: InstallerStyle,
+    ) {
+    }
+
+    pub fn installer_end() {}
 }
 
 mod memory {
@@ -135,16 +179,18 @@ mod vfs {
     pub fn lookup(path: &[u8]) -> Option<&'static [u8]> {
         match path {
             b"/etc/os-release" => Some(b"NAME=LibraryOS\n"),
+            b"/etc/versions" => Some(b"3.2\n1.0\n2.0\n2.0\n1.0\n"),
             b"/tmp/libraryos-source-return.sh" => Some(b"echo \"$1\"; return 7"),
             b"/tmp/libraryos-source-exit.sh" => Some(b"exit 4"),
             b"/init" => Some(&[0x7f, b'E', b'L', b'F']),
             b"/LIBOS/UPDATE.BIN" => Some(b"test-package"),
+            b"/bin/libraryos" => Some(b"executable"),
             _ => None,
         }
     }
 
     pub fn is_directory(path: &[u8]) -> bool {
-        matches!(path, b"/" | b"/etc" | b"/lib" | b"/lib64" | b"/tmp")
+        matches!(path, b"/" | b"/etc" | b"/bin" | b"/lib" | b"/lib64" | b"/tmp")
     }
 
     pub fn directory_entries(
@@ -189,6 +235,9 @@ mod keyboard {
         Right,
         Home,
         End,
+        PageUp,
+        PageDown,
+        Delete,
         Escape,
     }
 

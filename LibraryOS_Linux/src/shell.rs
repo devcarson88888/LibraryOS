@@ -4,6 +4,8 @@ use crate::{
 
 #[path = "shell/arithmetic.rs"]
 mod arithmetic;
+#[path = "shell/nano.rs"]
+mod nano;
 #[path = "shell/parse.rs"]
 mod parse;
 
@@ -42,7 +44,7 @@ pub enum ShellExit {
 enum SerialEscape {
     None,
     Escape,
-    Csi,
+    Csi(u8),
 }
 
 struct SerialInput {
@@ -89,13 +91,17 @@ impl SerialInput {
             }
             SerialEscape::Escape => {
                 self.escape = if byte == b'[' {
-                    SerialEscape::Csi
+                    SerialEscape::Csi(0)
                 } else {
                     SerialEscape::None
                 };
                 (byte != b'[').then_some(keyboard::KeyEvent::Byte(byte))
             }
-            SerialEscape::Csi => {
+            SerialEscape::Csi(digit) => {
+                if (b'1'..=b'9').contains(&byte) {
+                    self.escape = SerialEscape::Csi(byte - b'0');
+                    return None;
+                }
                 self.escape = SerialEscape::None;
                 match byte {
                     b'A' => Some(keyboard::KeyEvent::Up),
@@ -104,6 +110,12 @@ impl SerialInput {
                     b'D' => Some(keyboard::KeyEvent::Left),
                     b'H' => Some(keyboard::KeyEvent::Home),
                     b'F' => Some(keyboard::KeyEvent::End),
+                    b'~' => match digit {
+                        3 => Some(keyboard::KeyEvent::Delete),
+                        5 => Some(keyboard::KeyEvent::PageUp),
+                        6 => Some(keyboard::KeyEvent::PageDown),
+                        _ => None,
+                    },
                     _ => None,
                 }
             }
@@ -574,6 +586,17 @@ impl Shell {
                     InputAction::None
                 }
             }
+            keyboard::KeyEvent::Delete => {
+                if self.cursor == self.line_length {
+                    InputAction::None
+                } else {
+                    self.line
+                        .copy_within(self.cursor + 1..self.line_length, self.cursor);
+                    self.line_length -= 1;
+                    InputAction::Redraw
+                }
+            }
+            keyboard::KeyEvent::PageUp | keyboard::KeyEvent::PageDown => InputAction::None,
             keyboard::KeyEvent::Escape => InputAction::None,
         }
     }
@@ -1798,6 +1821,56 @@ impl Shell {
         self.execute_command(line)
     }
 
+    fn launch_nano(&mut self, arguments: &[u8]) {
+        let con_in = self
+            .uefi_input
+            .map_or(core::ptr::null_mut(), |input| input.as_ptr());
+        let tokens = tokenize(arguments);
+        if trim_spaces(arguments) == b"--help" {
+            console::write(b"nano [FILE]: edit a VFS text file in memory (Ubuntu-style)\r\n");
+            self.last_status = 0;
+            return;
+        }
+        if tokens.count > 1 {
+            console::write(b"nano: too many file arguments\r\n");
+            self.last_status = 2;
+            return;
+        }
+        let mut name_buffer = [0u8; 96];
+        let mut name_length = 0usize;
+        let mut data: Option<&'static [u8]> = None;
+        if let Some(path) = tokens.word(0) {
+            match resolve_path(self, path) {
+                Some((resolved, length)) => {
+                    let resolved = &resolved[..length];
+                    name_length = resolved.len().min(name_buffer.len());
+                    name_buffer[..name_length].copy_from_slice(&resolved[..name_length]);
+                    if vfs::is_directory(resolved) {
+                        print_path_error(b"nano", resolved, b"Is a directory");
+                        self.last_status = 1;
+                        return;
+                    }
+                    if let Some(content) = vfs::lookup(resolved) {
+                        if is_binary(content) {
+                            print_path_error(b"nano", resolved, b"binary file");
+                            self.last_status = 1;
+                            return;
+                        }
+                        data = Some(content);
+                    }
+                }
+                None => {
+                    name_length = path.len().min(name_buffer.len());
+                    name_buffer[..name_length].copy_from_slice(&path[..name_length]);
+                }
+            }
+        }
+        if nano::run(con_in, &name_buffer[..name_length], data) {
+            console::clear();
+        }
+        self.last_status = 0;
+    }
+
     fn assign_array(&mut self, target: &[u8], value: &[u8]) {
         let Some((name, index)) = target
             .strip_suffix(b"]")
@@ -1896,6 +1969,29 @@ impl Shell {
                 self.last_status = 0;
             }
             b"free" => self.last_status = i64::from(!print_free(arguments)),
+            b"nano" => self.launch_nano(arguments),
+            b"sleep" => self.last_status = i64::from(!sleep_command(arguments)),
+            b"seq" => self.last_status = i64::from(!print_seq(arguments)),
+            b"basename" => self.last_status = i64::from(!print_basename(arguments)),
+            b"dirname" => self.last_status = i64::from(!print_dirname(arguments)),
+            b"which" => self.last_status = i64::from(!print_which(self, arguments)),
+            b"find" => self.last_status = i64::from(!print_find(self, arguments)),
+            b"sort" => self.last_status = i64::from(!print_sort(self, arguments)),
+            b"uniq" => self.last_status = i64::from(!print_uniq(self, arguments)),
+            b"cut" => self.last_status = i64::from(!print_cut(self, arguments)),
+            b"hostname" => {
+                console::write(OS_NAME);
+                console::write(b"\r\n");
+                self.last_status = 0;
+            }
+            b"id" => {
+                console::write(b"uid=0(root) gid=0(root) groups=0(root)\r\n");
+                self.last_status = 0;
+            }
+            b"groups" => {
+                console::write(b"root\r\n");
+                self.last_status = 0;
+            }
             b"clear" => {
                 console::clear();
                 self.last_status = 0;
@@ -4298,6 +4394,8 @@ fn print_help() {
   install / update / upgrade / wifi / run-init / exit / logout\r\n\
   jobs / fg / bg / wait / disown / suspend / coproc / kill / exec\r\n\
   mkdir / rmdir / rm / touch / cp / mv / ln / chmod / chown / dd / tee\r\n\
+  hostname / id / groups / which / seq / basename / dirname\r\n\
+  sort / uniq / cut / find / sleep / nano\r\n\
 \r\n\
 Single-process limits: no jobs, external processes, pipelines, redirections, or writable files.\r\n",
     );
@@ -4459,6 +4557,19 @@ fn help_topic(name: &[u8]) -> Option<&'static [u8]> {
         | b"chown" | b"dd" | b"tee" => {
             b"This command requires a writable filesystem; the boot VFS is read-only.\r\n".as_slice()
         }
+        b"hostname" => b"hostname: print the system hostname\r\n".as_slice(),
+        b"id" => b"id: print the fixed root identity (uid=0 gid=0)\r\n".as_slice(),
+        b"groups" => b"groups [USER ...]: print group membership; only root exists\r\n".as_slice(),
+        b"which" => b"which [-a] NAME ...: locate a builtin or VFS command path\r\n".as_slice(),
+        b"seq" => b"seq [FIRST [INCREMENT]] LAST: print a number sequence\r\n".as_slice(),
+        b"basename" => b"basename PATH [SUFFIX]: strip directory and optional suffix\r\n".as_slice(),
+        b"dirname" => b"dirname PATH ...: print the parent directory\r\n".as_slice(),
+        b"sort" => b"sort [-r] [-u] [-n] FILE: sort the lines of a VFS text file\r\n".as_slice(),
+        b"uniq" => b"uniq [-c|-d|-u] FILE: filter repeated adjacent lines\r\n".as_slice(),
+        b"cut" => b"cut -d DELIM -f LIST FILE: print selected delimiter-separated fields\r\n".as_slice(),
+        b"find" => b"find PATH [-name PATTERN] [-type f|d]: walk the read-only VFS\r\n".as_slice(),
+        b"sleep" => b"sleep SECONDS [SECONDS ...]: pause using the firmware timer\r\n".as_slice(),
+        b"nano" => b"nano [FILE]: edit a VFS text file in a full-screen editor (buffer is not saved)\r\n".as_slice(),
         b"then" | b"else" | b"elif" | b"fi" | b"do" | b"done" | b"esac" | b"}" => {
             b"Shell grammar keyword: use it inside its matching compound command.\r\n".as_slice()
         }
@@ -4567,26 +4678,61 @@ fn print_date(arguments: &[u8]) -> bool {
 }
 
 fn write_padded_number(value: u64, width: usize) {
-    let mut digits = [b'0'; 4];
-    let mut remaining = value;
-    for digit in digits.iter_mut().rev() {
-        *digit = b'0' + (remaining % 10) as u8;
-        remaining /= 10;
+    let mut digits = [0u8; 20];
+    let mut length = 0usize;
+    let mut rest = value;
+    loop {
+        digits[length] = b'0' + (rest % 10) as u8;
+        length += 1;
+        rest /= 10;
+        if rest == 0 {
+            break;
+        }
     }
-    console::write(&digits[4 - width..]);
+    for _ in length..width {
+        console::write(b" ");
+    }
+    while length > 0 {
+        length -= 1;
+        console::write(&digits[length..length + 1]);
+    }
 }
 
 fn print_listing(shell: &Shell, arguments: &[u8]) -> bool {
     let tokens = tokenize(arguments);
-    let path = tokens.word(0).unwrap_or(shell.current_directory());
+    let mut long = false;
+    let mut index = 0usize;
+    while let Some(word) = tokens.word(index) {
+        if word.len() < 2 || word[0] != b'-' {
+            break;
+        }
+        let mut valid = true;
+        for option in &word[1..] {
+            match option {
+                b'a' | b'A' | b'1' | b'F' => {}
+                b'l' => long = true,
+                _ => valid = false,
+            }
+        }
+        if !valid {
+            console::write(b"ls: invalid option\r\n");
+            return false;
+        }
+        index += 1;
+    }
+    let path = tokens.word(index).unwrap_or(shell.current_directory());
     let Some((resolved, length)) = resolve_path(shell, path) else {
         print_path_error(b"ls", path, b"No such file or directory");
         return false;
     };
     let path = &resolved[..length];
-    if vfs::lookup(path).is_some() {
-        console::write(path);
-        console::write(b"\r\n");
+    if let Some(data) = vfs::lookup(path) {
+        if long {
+            write_long_entry(path, data.len(), false);
+        } else {
+            console::write(path);
+            console::write(b"\r\n");
+        }
         return true;
     }
     let Some((entries, count)) = vfs::directory_entries(path) else {
@@ -4594,13 +4740,40 @@ fn print_listing(shell: &Shell, arguments: &[u8]) -> bool {
         return false;
     };
     for entry in &entries[..count] {
-        console::write(&entry.name[..entry.name_length]);
-        if entry.directory {
-            console::write(b"/");
+        let name = &entry.name[..entry.name_length];
+        if long {
+            let mut child = [0u8; 128];
+            let mut child_length = 0usize;
+            if path.len() + 1 + name.len() <= child.len() {
+                child[..path.len()].copy_from_slice(path);
+                child[path.len()] = b'/';
+                child[path.len() + 1..path.len() + 1 + name.len()].copy_from_slice(name);
+                child_length = path.len() + 1 + name.len();
+            }
+            let child = &child[..child_length];
+            let size = vfs::lookup(child).map_or(0, |data| data.len());
+            write_long_entry(name, size, entry.directory);
+        } else {
+            console::write(name);
+            if entry.directory {
+                console::write(b"/");
+            }
+            console::write(b"\r\n");
         }
-        console::write(b"\r\n");
     }
     true
+}
+
+fn write_long_entry(name: &[u8], size: usize, directory: bool) {
+    if directory {
+        console::write(b"drwxr-xr-x root root   - ");
+    } else {
+        console::write(b"-rw-r--r-- root root ");
+        console::write_number(size as u64);
+        console::write(b" ");
+    }
+    console::write(name);
+    console::write(b"\r\n");
 }
 
 fn print_cat(shell: &Shell, arguments: &[u8]) -> bool {
@@ -4609,7 +4782,35 @@ fn print_cat(shell: &Shell, arguments: &[u8]) -> bool {
         console::write(b"cat: missing file operand\r\n");
         return false;
     }
-    for path in tokens.words(0, tokens.count) {
+    let mut number = false;
+    let mut index = 0usize;
+    while let Some(word) = tokens.word(index) {
+        if word == b"--" {
+            index += 1;
+            break;
+        }
+        if word.len() >= 2 && word[0] == b'-' {
+            let mut valid = true;
+            for option in &word[1..] {
+                if *option != b'n' {
+                    valid = false;
+                }
+            }
+            if !valid {
+                console::write(b"cat: invalid option\r\n");
+                return false;
+            }
+            number = true;
+            index += 1;
+        } else {
+            break;
+        }
+    }
+    if index == tokens.count {
+        console::write(b"cat: missing file operand\r\n");
+        return false;
+    }
+    for path in tokens.words(index, tokens.count) {
         let Some((resolved, length)) = resolve_path(shell, path) else {
             print_path_error(b"cat", path, b"No such file or directory");
             return false;
@@ -4627,7 +4828,11 @@ fn print_cat(shell: &Shell, arguments: &[u8]) -> bool {
             print_path_error(b"cat", path, b"binary file");
             return false;
         }
-        print_lines(data);
+        if number {
+            print_numbered_lines(data);
+        } else {
+            print_lines(data);
+        }
     }
     true
 }
@@ -4640,6 +4845,714 @@ fn print_tail(shell: &Shell, arguments: &[u8]) -> bool {
     print_head_or_tail(shell, arguments, false)
 }
 
+const MAX_SLEEP_MICROSECONDS: u64 = 86_400 * 1_000_000;
+
+fn sleep_command(arguments: &[u8]) -> bool {
+    let tokens = tokenize(arguments);
+    if tokens.count == 0 {
+        console::write(b"sleep: missing operand\r\n");
+        return false;
+    }
+    let mut total_microseconds = 0u64;
+    for index in 0..tokens.count {
+        let Some(microseconds) = parse_seconds(tokens.word(index).unwrap_or(b"")) else {
+            console::write(b"sleep: invalid time interval\r\n");
+            return false;
+        };
+        total_microseconds = total_microseconds.saturating_add(microseconds);
+    }
+    let total_microseconds = total_microseconds.min(MAX_SLEEP_MICROSECONDS);
+    if total_microseconds != 0 && !uefi::stall(total_microseconds) {
+        console::write(b"sleep: timing is not available\r\n");
+        return false;
+    }
+    true
+}
+
+fn parse_seconds(value: &[u8]) -> Option<u64> {
+    let (whole, fraction) = match value.split_once(|&byte| byte == b'.') {
+        Some((whole, fraction)) => (whole, fraction),
+        None => (value, b"".as_slice()),
+    };
+    let seconds = if whole.is_empty() {
+        0u64
+    } else {
+        parse_usize(whole)? as u64
+    };
+    let mut microseconds = seconds.saturating_mul(1_000_000);
+    if !fraction.is_empty() {
+        if fraction.len() > 6 || fraction.iter().any(|byte| !byte.is_ascii_digit()) {
+            return None;
+        }
+        let mut multiplier = 1_000_000u64;
+        for byte in fraction {
+            multiplier /= 10;
+            microseconds += u64::from(byte - b'0') * multiplier;
+        }
+    }
+    Some(microseconds)
+}
+
+fn print_seq(arguments: &[u8]) -> bool {
+    let tokens = tokenize(arguments);
+    if tokens.count == 0 || tokens.count > 3 {
+        console::write(b"seq: usage: seq [FIRST [INCREMENT]] LAST\r\n");
+        return false;
+    }
+    let parsed = [
+        tokens.word(0).and_then(parse_i64),
+        tokens.word(1).and_then(parse_i64),
+        tokens.word(2).and_then(parse_i64),
+    ];
+    let (first, increment, last) = match tokens.count {
+        1 => (Some(1i64), Some(1i64), parsed[0]),
+        2 => (parsed[0], Some(1i64), parsed[1]),
+        _ => (parsed[0], parsed[1], parsed[2]),
+    };
+    let (Some(first), Some(increment), Some(last)) = (first, increment, last) else {
+        console::write(b"seq: invalid number\r\n");
+        return false;
+    };
+    if increment == 0 {
+        console::write(b"seq: increment must not be zero\r\n");
+        return false;
+    }
+    let mut value = first;
+    loop {
+        if (increment > 0 && value > last) || (increment < 0 && value < last) {
+            break;
+        }
+        write_signed_number_line(value);
+        match value.checked_add(increment) {
+            Some(next) => value = next,
+            None => break,
+        }
+    }
+    true
+}
+
+fn write_signed_number_line(value: i64) {
+    if value < 0 {
+        console::write(b"-");
+    }
+    console::write_number(value.unsigned_abs());
+    console::write(b"\r\n");
+}
+
+fn print_basename(arguments: &[u8]) -> bool {
+    let tokens = tokenize(arguments);
+    if tokens.count == 0 {
+        console::write(b"basename: missing operand\r\n");
+        return false;
+    }
+    if tokens.count > 2 {
+        console::write(b"basename: extra operand\r\n");
+        return false;
+    }
+    let path = tokens.word(0).unwrap_or(b"");
+    let mut name = basename_component(path);
+    if let Some(suffix) = tokens.word(1) {
+        name = strip_name_suffix(name, suffix);
+    }
+    console::write(name);
+    console::write(b"\r\n");
+    true
+}
+
+fn basename_component(path: &[u8]) -> &[u8] {
+    let trimmed = trim_trailing_slashes(path);
+    if trimmed.is_empty() || trimmed == b"/" {
+        return b"/";
+    }
+    match trimmed.iter().rposition(|&byte| byte == b'/') {
+        Some(index) => &trimmed[index + 1..],
+        None => trimmed,
+    }
+}
+
+fn strip_name_suffix<'a>(name: &'a [u8], suffix: &[u8]) -> &'a [u8] {
+    if suffix.is_empty() || name.len() <= suffix.len() || !name.ends_with(suffix) {
+        return name;
+    }
+    &name[..name.len() - suffix.len()]
+}
+
+fn trim_trailing_slashes(path: &[u8]) -> &[u8] {
+    let mut end = path.len();
+    while end > 1 && path[end - 1] == b'/' {
+        end -= 1;
+    }
+    if path == b"/" {
+        return path;
+    }
+    &path[..end]
+}
+
+fn print_dirname(arguments: &[u8]) -> bool {
+    let tokens = tokenize(arguments);
+    if tokens.count == 0 {
+        console::write(b"dirname: missing operand\r\n");
+        return false;
+    }
+    if tokens.count > 1 {
+        console::write(b"dirname: extra operand\r\n");
+        return false;
+    }
+    let trimmed = trim_trailing_slashes(tokens.word(0).unwrap_or(b""));
+    let directory = match trimmed.iter().rposition(|&byte| byte == b'/') {
+        None => b".".as_slice(),
+        Some(0) => b"/".as_slice(),
+        Some(index) => {
+            let mut end = index;
+            while end > 0 && trimmed[end - 1] == b'/' {
+                end -= 1;
+            }
+            if end == 0 {
+                b"/".as_slice()
+            } else {
+                &trimmed[..end]
+            }
+        }
+    };
+    console::write(directory);
+    console::write(b"\r\n");
+    true
+}
+
+const WHICH_DIRECTORIES: [&[u8]; 3] = [b"/bin", b"/usr/bin", b"/sbin"];
+
+fn print_which(_shell: &Shell, arguments: &[u8]) -> bool {
+    let tokens = tokenize(arguments);
+    if tokens.count == 0 {
+        console::write(b"which: missing operand\r\n");
+        return false;
+    }
+    let mut all = false;
+    let mut index = 0usize;
+    while let Some(word) = tokens.word(index) {
+        if word == b"--" {
+            index += 1;
+            break;
+        }
+        if word.len() >= 2 && word[0] == b'-' {
+            let mut valid = true;
+            for option in &word[1..] {
+                if *option != b'a' {
+                    valid = false;
+                }
+            }
+            if !valid {
+                console::write(b"which: invalid option\r\n");
+                return false;
+            }
+            all = true;
+            index += 1;
+        } else {
+            break;
+        }
+    }
+    let mut found = true;
+    for name in tokens.words(index, tokens.count) {
+        let mut located = false;
+        if is_builtin(name) {
+            console::write(name);
+            console::write(b": shell builtin\r\n");
+            located = true;
+        } else {
+            for directory in WHICH_DIRECTORIES {
+                let mut candidate = [0u8; 64];
+                if directory.len() + 1 + name.len() > candidate.len() {
+                    continue;
+                }
+                candidate[..directory.len()].copy_from_slice(directory);
+                candidate[directory.len()] = b'/';
+                candidate[directory.len() + 1..directory.len() + 1 + name.len()]
+                    .copy_from_slice(name);
+                let candidate = &candidate[..directory.len() + 1 + name.len()];
+                if vfs::lookup(candidate).is_some() && !vfs::is_directory(candidate) {
+                    console::write(candidate);
+                    console::write(b"\r\n");
+                    located = true;
+                    if !all {
+                        break;
+                    }
+                }
+            }
+        }
+        if !located {
+            found = false;
+        }
+    }
+    found
+}
+
+const FIND_DEPTH_LIMIT: usize = 6;
+const FIND_RESULT_LIMIT: usize = 256;
+
+fn print_find(shell: &Shell, arguments: &[u8]) -> bool {
+    let tokens = tokenize(arguments);
+    let mut index = 0usize;
+    let mut start_word: Option<&[u8]> = None;
+    if let Some(word) = tokens.word(0) {
+        if !word.starts_with(b"-") {
+            start_word = Some(word);
+            index = 1;
+        }
+    }
+    let mut pattern: Option<&[u8]> = None;
+    let mut file_type: Option<u8> = None;
+    while let Some(word) = tokens.word(index) {
+        match word {
+            b"-name" => {
+                let Some(next) = tokens.word(index + 1) else {
+                    console::write(b"find: missing pattern after -name\r\n");
+                    return false;
+                };
+                pattern = Some(next);
+                index += 2;
+            }
+            b"-type" => {
+                let Some(next) = tokens.word(index + 1) else {
+                    console::write(b"find: missing type after -type\r\n");
+                    return false;
+                };
+                match next {
+                    b"f" | b"d" => file_type = Some(next[0]),
+                    _ => {
+                        console::write(b"find: invalid -type argument\r\n");
+                        return false;
+                    }
+                }
+                index += 2;
+            }
+            _ => {
+                console::write(b"find: unsupported option\r\n");
+                return false;
+            }
+        }
+    }
+    let start = match start_word {
+        Some(word) => word,
+        None => shell.current_directory(),
+    };
+    let Some((resolved, length)) = resolve_path(shell, start) else {
+        print_path_error(b"find", start, b"No such file or directory");
+        return false;
+    };
+    let resolved = &resolved[..length];
+    if !vfs::is_directory(resolved) && vfs::lookup(resolved).is_none() {
+        print_path_error(b"find", resolved, b"No such file or directory");
+        return false;
+    }
+    let mut count = 0usize;
+    find_walk(resolved, pattern, file_type, &mut count, 0);
+    true
+}
+
+fn find_walk(
+    path: &[u8],
+    pattern: Option<&[u8]>,
+    file_type: Option<u8>,
+    count: &mut usize,
+    depth: usize,
+) {
+    if *count >= FIND_RESULT_LIMIT || depth > FIND_DEPTH_LIMIT {
+        return;
+    }
+    let is_directory = vfs::is_directory(path);
+    if matches_type(is_directory, file_type) {
+        let name = basename_component(path);
+        let matches = pattern.is_none_or(|pattern| wildcard_match(pattern, name));
+        if matches {
+            console::write(path);
+            console::write(b"\r\n");
+            *count += 1;
+        }
+    }
+    if !is_directory {
+        return;
+    }
+    let Some((entries, entry_count)) = vfs::directory_entries(path) else {
+        return;
+    };
+    for entry in &entries[..entry_count] {
+        let name = &entry.name[..entry.name_length];
+        let mut child = [0u8; 128];
+        if path.len() + 1 + name.len() > child.len() {
+            continue;
+        }
+        child[..path.len()].copy_from_slice(path);
+        if path != b"/" {
+            child[path.len()] = b'/';
+        }
+        let mut child_length = path.len() + usize::from(path != b"/");
+        child[child_length..child_length + name.len()].copy_from_slice(name);
+        child_length += name.len();
+        find_walk(&child[..child_length], pattern, file_type, count, depth + 1);
+    }
+}
+
+fn matches_type(is_directory: bool, file_type: Option<u8>) -> bool {
+    match file_type {
+        Some(b'f') => !is_directory,
+        Some(b'd') => is_directory,
+        _ => true,
+    }
+}
+
+const TEXT_LINE_LIMIT: usize = 512;
+const TEXT_LINE_LENGTH: usize = 128;
+
+struct TextLines {
+    lines: [[u8; TEXT_LINE_LENGTH]; TEXT_LINE_LIMIT],
+    lengths: [usize; TEXT_LINE_LIMIT],
+    count: usize,
+    truncated: bool,
+}
+
+impl TextLines {
+    fn new() -> Self {
+        Self {
+            lines: [[0; TEXT_LINE_LENGTH]; TEXT_LINE_LIMIT],
+            lengths: [0; TEXT_LINE_LIMIT],
+            count: 0,
+            truncated: false,
+        }
+    }
+
+    fn push(&mut self, line: &[u8]) {
+        if self.count == TEXT_LINE_LIMIT {
+            self.truncated = true;
+            return;
+        }
+        let length = line.len().min(TEXT_LINE_LENGTH);
+        self.lines[self.count][..length].copy_from_slice(&line[..length]);
+        self.lengths[self.count] = length;
+        self.count += 1;
+    }
+
+    fn line(&self, index: usize) -> &[u8] {
+        &self.lines[index][..self.lengths[index]]
+    }
+}
+
+fn load_text_lines(shell: &Shell, command: &[u8], path: &[u8]) -> Option<TextLines> {
+    let Some((resolved, length)) = resolve_path(shell, path) else {
+        print_path_error(command, path, b"No such file or directory");
+        return None;
+    };
+    let resolved = &resolved[..length];
+    if vfs::is_directory(resolved) {
+        print_path_error(command, resolved, b"Is a directory");
+        return None;
+    }
+    let Some(data) = vfs::lookup(resolved) else {
+        print_path_error(command, resolved, b"No such file or directory");
+        return None;
+    };
+    if is_binary(data) {
+        print_path_error(command, resolved, b"binary file");
+        return None;
+    }
+    let mut lines = TextLines::new();
+    let text = data.strip_suffix(b"\n").unwrap_or(data);
+    for line in text.split(|&byte| byte == b'\n') {
+        lines.push(line.strip_suffix(b"\r").unwrap_or(line));
+    }
+    if lines.truncated {
+        console::write(command);
+        console::write(b": too many lines; only the first 512 are considered\r\n");
+    }
+    Some(lines)
+}
+
+fn print_sort(shell: &Shell, arguments: &[u8]) -> bool {
+    let tokens = tokenize(arguments);
+    let mut reverse = false;
+    let mut unique = false;
+    let mut numeric = false;
+    let mut index = 0usize;
+    while let Some(word) = tokens.word(index) {
+        if word.len() < 2 || word[0] != b'-' {
+            break;
+        }
+        let mut valid = true;
+        for option in &word[1..] {
+            match option {
+                b'r' => reverse = true,
+                b'u' => unique = true,
+                b'n' => numeric = true,
+                _ => valid = false,
+            }
+        }
+        if !valid {
+            console::write(b"sort: invalid option\r\n");
+            return false;
+        }
+        index += 1;
+    }
+    let Some(path) = tokens.word(index) else {
+        console::write(b"sort: missing file\r\n");
+        return false;
+    };
+    if tokens.word(index + 1).is_some() {
+        console::write(b"sort: only one input file is supported\r\n");
+        return false;
+    }
+    let Some(lines) = load_text_lines(shell, b"sort", path) else {
+        return false;
+    };
+    let mut order = [0usize; TEXT_LINE_LIMIT];
+    for (position, item) in order.iter_mut().enumerate().take(lines.count) {
+        *item = position;
+    }
+    for slot in 1..lines.count {
+        let current = order[slot];
+        let mut position = slot;
+        while position > 0 {
+            let previous = order[position - 1];
+            let mut ordering = if numeric {
+                compare_numeric(lines.line(current), lines.line(previous))
+            } else {
+                lines.line(current).cmp(lines.line(previous))
+            };
+            if reverse {
+                ordering = ordering.reverse();
+            }
+            if ordering == core::cmp::Ordering::Less {
+                order[position] = previous;
+                position -= 1;
+            } else {
+                break;
+            }
+        }
+        order[position] = current;
+    }
+    let mut previous_line: Option<&[u8]> = None;
+    for &item in order[..lines.count].iter() {
+        let line = lines.line(item);
+        if unique && previous_line == Some(line) {
+            continue;
+        }
+        console::write(line);
+        console::write(b"\r\n");
+        previous_line = Some(line);
+    }
+    true
+}
+
+fn compare_numeric(left: &[u8], right: &[u8]) -> core::cmp::Ordering {
+    let left_value = parse_numeric_prefix(left);
+    let right_value = parse_numeric_prefix(right);
+    left_value.cmp(&right_value).then(left.cmp(right))
+}
+
+fn parse_numeric_prefix(value: &[u8]) -> i64 {
+    let value = if let Some(rest) = value.strip_prefix(b"-") {
+        rest
+    } else {
+        value
+    };
+    let digits_end = value
+        .iter()
+        .position(|byte| !byte.is_ascii_digit())
+        .unwrap_or(value.len());
+    let digits = &value[..digits_end];
+    let magnitude = if digits.is_empty() {
+        0i64
+    } else {
+        parse_i64(digits).unwrap_or(i64::MAX)
+    };
+    if value.len() < digits.len() {
+        -magnitude
+    } else {
+        magnitude
+    }
+}
+
+fn print_uniq(shell: &Shell, arguments: &[u8]) -> bool {
+    let tokens = tokenize(arguments);
+    let mut show_counts = false;
+    let mut repeated_only = false;
+    let mut unique_only = false;
+    let mut index = 0usize;
+    while let Some(word) = tokens.word(index) {
+        if word.len() < 2 || word[0] != b'-' {
+            break;
+        }
+        let mut valid = true;
+        for option in &word[1..] {
+            match option {
+                b'c' => show_counts = true,
+                b'd' => repeated_only = true,
+                b'u' => unique_only = true,
+                _ => valid = false,
+            }
+        }
+        if !valid {
+            console::write(b"uniq: invalid option\r\n");
+            return false;
+        }
+        index += 1;
+    }
+    let Some(path) = tokens.word(index) else {
+        console::write(b"uniq: missing file\r\n");
+        return false;
+    };
+    let Some(lines) = load_text_lines(shell, b"uniq", path) else {
+        return false;
+    };
+    let mut position = 0usize;
+    while position < lines.count {
+        let line = lines.line(position);
+        let mut run_length = 1usize;
+        while position + run_length < lines.count && lines.line(position + run_length) == line {
+            run_length += 1;
+        }
+        let repeated = run_length > 1;
+        if (repeated_only && repeated)
+            || (unique_only && !repeated)
+            || (!repeated_only && !unique_only)
+        {
+            if show_counts {
+                console::write_number(run_length as u64);
+                console::write(b" ");
+            }
+            console::write(line);
+            console::write(b"\r\n");
+        }
+        position += run_length;
+    }
+    true
+}
+
+const CUT_FIELD_LIMIT: usize = 64;
+
+fn print_cut(shell: &Shell, arguments: &[u8]) -> bool {
+    let tokens = tokenize(arguments);
+    let mut delimiter: Option<&[u8]> = None;
+    let mut fields: Option<&[u8]> = None;
+    let mut index = 0usize;
+    while let Some(word) = tokens.word(index) {
+        if word == b"-d" {
+            let Some(next) = tokens.word(index + 1) else {
+                console::write(b"cut: missing delimiter after -d\r\n");
+                return false;
+            };
+            delimiter = Some(next);
+            index += 2;
+        } else if word == b"-f" {
+            let Some(next) = tokens.word(index + 1) else {
+                console::write(b"cut: missing field list after -f\r\n");
+                return false;
+            };
+            fields = Some(next);
+            index += 2;
+        } else if let Some(value) = word.strip_prefix(b"-d") {
+            if value.is_empty() {
+                console::write(b"cut: missing delimiter after -d\r\n");
+                return false;
+            }
+            delimiter = Some(value);
+            index += 1;
+        } else if let Some(value) = word.strip_prefix(b"-f") {
+            if value.is_empty() {
+                console::write(b"cut: missing field list after -f\r\n");
+                return false;
+            }
+            fields = Some(value);
+            index += 1;
+        } else if word.starts_with(b"-") && word.len() > 1 {
+            console::write(b"cut: invalid option\r\n");
+            return false;
+        } else {
+            break;
+        }
+    }
+    let Some(delimiter) = delimiter.filter(|value| value.len() == 1) else {
+        console::write(b"cut: exactly one delimiter character is required\r\n");
+        return false;
+    };
+    let Some(fields) = fields else {
+        console::write(b"cut: you must specify a list of fields\r\n");
+        return false;
+    };
+    let Some(path) = tokens.word(index) else {
+        console::write(b"cut: missing file\r\n");
+        return false;
+    };
+    let Some(selected) = parse_field_list(fields) else {
+        console::write(b"cut: invalid field list\r\n");
+        return false;
+    };
+    let Some(lines) = load_text_lines(shell, b"cut", path) else {
+        return false;
+    };
+    for position in 0..lines.count {
+        let line = lines.line(position);
+        if !line.contains(&delimiter[0]) {
+            console::write(line);
+            console::write(b"\r\n");
+            continue;
+        }
+        let mut printed = 0usize;
+        let mut field = 0usize;
+        let mut start = 0usize;
+        loop {
+            let end = line[start..]
+                .iter()
+                .position(|&byte| byte == delimiter[0])
+                .map_or(line.len(), |offset| start + offset);
+            field += 1;
+            if field <= CUT_FIELD_LIMIT && selected[field - 1] {
+                if printed != 0 {
+                    console::write(delimiter);
+                }
+                console::write(&line[start..end]);
+                printed += 1;
+            }
+            if end == line.len() {
+                break;
+            }
+            start = end + 1;
+        }
+        console::write(b"\r\n");
+    }
+    true
+}
+
+fn parse_field_list(specification: &[u8]) -> Option<[bool; CUT_FIELD_LIMIT]> {
+    let mut selected = [false; CUT_FIELD_LIMIT];
+    let mut any = false;
+    for part in specification.split(|&byte| byte == b',') {
+        if part.is_empty() {
+            return None;
+        }
+        let (start, end) = match part.split_once(|&byte| byte == b'-') {
+            Some((start, end)) => (
+                parse_usize(start)?,
+                if end.is_empty() {
+                    CUT_FIELD_LIMIT
+                } else {
+                    parse_usize(end)?
+                },
+            ),
+            None => {
+                let value = parse_usize(part)?;
+                (value, value)
+            }
+        };
+        if start == 0 || start > CUT_FIELD_LIMIT || end < start {
+            return None;
+        }
+        for field in start..=end.min(CUT_FIELD_LIMIT) {
+            selected[field - 1] = true;
+            any = true;
+        }
+    }
+    any.then_some(selected)
+}
+
 fn print_head_or_tail(shell: &Shell, arguments: &[u8], head: bool) -> bool {
     let command = if head {
         b"head".as_slice()
@@ -4649,14 +5562,28 @@ fn print_head_or_tail(shell: &Shell, arguments: &[u8], head: bool) -> bool {
     let tokens = tokenize(arguments);
     let mut count = 10usize;
     let mut index = 0usize;
-    if tokens.word(0) == Some(b"-n".as_slice()) {
-        let Some(parsed) = tokens.word(1).and_then(parse_usize) else {
-            console::write(command);
-            console::write(b": invalid line count\r\n");
-            return false;
-        };
-        count = parsed;
-        index = 2;
+    while let Some(word) = tokens.word(index) {
+        if word == b"-n" {
+            let Some(parsed) = tokens.word(index + 1).and_then(parse_usize) else {
+                console::write(command);
+                console::write(b": invalid line count\r\n");
+                return false;
+            };
+            count = parsed;
+            index += 2;
+            continue;
+        }
+        if word.len() >= 2 && word[0] == b'-' && word[1..].iter().all(u8::is_ascii_digit) {
+            let Some(parsed) = parse_usize(&word[1..]) else {
+                console::write(command);
+                console::write(b": invalid line count\r\n");
+                return false;
+            };
+            count = parsed;
+            index += 1;
+            continue;
+        }
+        break;
     }
     let Some(path) = tokens.word(index) else {
         console::write(command);
@@ -5481,6 +6408,16 @@ fn print_lines(data: &[u8]) {
     }
 }
 
+fn print_numbered_lines(data: &[u8]) {
+    let text = data.strip_suffix(b"\n").unwrap_or(data);
+    for (index, line) in text.split(|&byte| byte == b'\n').enumerate() {
+        write_padded_number(index as u64 + 1, 6);
+        console::write(b"\t");
+        console::write(line.strip_suffix(b"\r").unwrap_or(line));
+        console::write(b"\r\n");
+    }
+}
+
 fn is_binary(data: &[u8]) -> bool {
     data.iter()
         .any(|byte| *byte == 0 || (*byte < 9 && !matches!(*byte, b'\n' | b'\r' | b'\t')))
@@ -6075,6 +7012,19 @@ const BUILTIN_NAMES: &[&[u8]] = &[
     b"chown",
     b"dd",
     b"tee",
+    b"hostname",
+    b"id",
+    b"groups",
+    b"which",
+    b"seq",
+    b"basename",
+    b"dirname",
+    b"sort",
+    b"uniq",
+    b"cut",
+    b"find",
+    b"sleep",
+    b"nano",
 ];
 
 const HELP_EXTRA_NAMES: &[&[u8]] = &[b"!", b"((", b"{", b"variables"];
@@ -6098,9 +7048,9 @@ enum InputAction {
 mod tests {
     use super::{
         contains_ascii_case, contains_pipeline, format_decimal, format_unsigned, help_topic,
-        is_builtin, memory_unit, parse_i64, print_prompt, redraw_line, resolve_path, split_command,
-        test_expression, tokenize, uname_value, version, InputAction, SerialInput, Shell,
-        BUILTIN_NAMES, HELP_EXTRA_NAMES, MAX_HISTORY, MAX_LINE_LENGTH, MAX_WORD_LENGTH,
+        is_builtin, memory_unit, parse_i64, parse_seconds, print_prompt, redraw_line, resolve_path,
+        split_command, test_expression, tokenize, uname_value, version, InputAction, SerialInput,
+        Shell, BUILTIN_NAMES, HELP_EXTRA_NAMES, MAX_HISTORY, MAX_LINE_LENGTH, MAX_WORD_LENGTH,
     };
     use crate::{console, keyboard::KeyEvent};
 
@@ -6923,5 +7873,199 @@ mod tests {
         assert_eq!(shell.last_status, 2);
         assert!(shell.execute_line(b"printf '%d' nope"));
         assert_eq!(shell.last_status, 2);
+    }
+
+    #[test]
+    fn identity_and_which_commands_report_root_and_command_paths() {
+        console::take_output();
+        let mut shell = Shell::new();
+        assert!(shell.execute_line(b"hostname"));
+        assert_eq!(console::take_output(), b"LibraryOS\r\n");
+        assert!(shell.execute_line(b"id"));
+        assert_eq!(
+            console::take_output(),
+            b"uid=0(root) gid=0(root) groups=0(root)\r\n"
+        );
+        assert!(shell.execute_line(b"groups"));
+        assert_eq!(console::take_output(), b"root\r\n");
+        assert!(shell.execute_line(b"which ls"));
+        assert_eq!(console::take_output(), b"ls: shell builtin\r\n");
+        assert!(shell.execute_line(b"which libraryos"));
+        assert_eq!(console::take_output(), b"/bin/libraryos\r\n");
+        assert!(shell.execute_line(b"which missing"));
+        assert_eq!(shell.last_status, 1);
+        assert!(console::take_output().is_empty());
+    }
+
+    #[test]
+    fn seq_basename_and_dirname_follow_coreutils_shapes() {
+        console::take_output();
+        let mut shell = Shell::new();
+        assert!(shell.execute_line(b"seq 3"));
+        assert_eq!(console::take_output(), b"1\r\n2\r\n3\r\n");
+        assert!(shell.execute_line(b"seq 1 2 7"));
+        assert_eq!(console::take_output(), b"1\r\n3\r\n5\r\n7\r\n");
+        assert!(shell.execute_line(b"seq 0"));
+        assert!(console::take_output().is_empty());
+        assert_eq!(shell.last_status, 0);
+        assert!(shell.execute_line(b"seq x"));
+        assert_eq!(shell.last_status, 1);
+        assert_eq!(console::take_output(), b"seq: invalid number\r\n");
+        assert!(shell.execute_line(b"basename /etc/os-release"));
+        assert_eq!(console::take_output(), b"os-release\r\n");
+        assert!(shell.execute_line(b"basename /tmp/libraryos-source-return.sh .sh"));
+        assert_eq!(console::take_output(), b"libraryos-source-return\r\n");
+        assert!(shell.execute_line(b"basename /"));
+        assert_eq!(console::take_output(), b"/\r\n");
+        assert!(shell.execute_line(b"dirname /etc/os-release"));
+        assert_eq!(console::take_output(), b"/etc\r\n");
+        assert!(shell.execute_line(b"dirname file"));
+        assert_eq!(console::take_output(), b".\r\n");
+    }
+
+    #[test]
+    fn sort_uniq_and_cut_transform_vfs_lines() {
+        console::take_output();
+        let mut shell = Shell::new();
+        assert!(shell.execute_line(b"sort /etc/versions"));
+        assert_eq!(
+            console::take_output(),
+            b"1.0\r\n1.0\r\n2.0\r\n2.0\r\n3.2\r\n"
+        );
+        assert!(shell.execute_line(b"sort -u /etc/versions"));
+        assert_eq!(console::take_output(), b"1.0\r\n2.0\r\n3.2\r\n");
+        assert!(shell.execute_line(b"sort -r /etc/versions"));
+        assert_eq!(
+            console::take_output(),
+            b"3.2\r\n2.0\r\n2.0\r\n1.0\r\n1.0\r\n"
+        );
+        assert!(shell.execute_line(b"uniq /etc/versions"));
+        assert_eq!(console::take_output(), b"3.2\r\n1.0\r\n2.0\r\n1.0\r\n");
+        assert!(shell.execute_line(b"uniq -c /etc/versions"));
+        assert_eq!(
+            console::take_output(),
+            b"1 3.2\r\n1 1.0\r\n2 2.0\r\n1 1.0\r\n"
+        );
+        assert!(shell.execute_line(b"uniq -d /etc/versions"));
+        assert_eq!(console::take_output(), b"2.0\r\n");
+        assert!(shell.execute_line(b"cut -d= -f1 /etc/os-release"));
+        assert_eq!(console::take_output(), b"NAME\r\n");
+        assert!(shell.execute_line(b"cut -d= -f2 /etc/os-release"));
+        assert_eq!(console::take_output(), b"LibraryOS\r\n");
+        assert!(shell.execute_line(b"cut -d\"=\" -f2 /etc/os-release"));
+        assert_eq!(console::take_output(), b"LibraryOS\r\n");
+        assert!(shell.execute_line(b"cut /etc/os-release"));
+        assert_eq!(shell.last_status, 1);
+    }
+
+    #[test]
+    fn find_walks_the_vfs_tree_with_filters() {
+        console::take_output();
+        let mut shell = Shell::new();
+        assert!(shell.execute_line(b"find / -type d"));
+        assert_eq!(console::take_output(), b"/\r\n/etc\r\n");
+        assert!(shell.execute_line(b"find / -type f"));
+        assert_eq!(console::take_output(), b"/etc/os-release\r\n");
+        assert!(shell.execute_line(b"find / -name \"os-release\""));
+        assert_eq!(console::take_output(), b"/etc/os-release\r\n");
+        assert!(shell.execute_line(b"find /etc"));
+        assert_eq!(console::take_output(), b"/etc\r\n/etc/os-release\r\n");
+        assert!(shell.execute_line(b"find / -type z"));
+        assert_eq!(shell.last_status, 1);
+    }
+
+    #[test]
+    fn cat_head_and_tail_support_numbering_and_short_counts() {
+        console::take_output();
+        let mut shell = Shell::new();
+        assert!(shell.execute_line(b"cat -n /etc/os-release"));
+        assert_eq!(console::take_output(), b"     1\tNAME=LibraryOS\r\n");
+        assert!(shell.execute_line(b"head -n 1 /etc/os-release"));
+        assert_eq!(console::take_output(), b"NAME=LibraryOS\r\n");
+        assert!(shell.execute_line(b"head -2 /etc/os-release"));
+        assert_eq!(console::take_output(), b"NAME=LibraryOS\r\n");
+        assert!(shell.execute_line(b"tail -1 /etc/os-release"));
+        assert_eq!(console::take_output(), b"NAME=LibraryOS\r\n");
+        assert!(shell.execute_line(b"head -0 /etc/os-release"));
+        assert!(console::take_output().is_empty());
+        assert!(shell.execute_line(b"head -n x /etc/os-release"));
+        assert_eq!(shell.last_status, 1);
+        assert_eq!(console::take_output(), b"head: invalid line count\r\n");
+        assert!(shell.execute_line(b"ls -l /etc"));
+        assert_eq!(
+            console::take_output(),
+            b"-rw-r--r-- root root 15 os-release\r\n"
+        );
+        assert!(shell.execute_line(b"ls -l /"));
+        assert_eq!(console::take_output(), b"drwxr-xr-x root root   - etc\r\n");
+    }
+
+    #[test]
+    fn sleep_reports_zero_waits_and_invalid_intervals() {
+        console::take_output();
+        let mut shell = Shell::new();
+        assert_eq!(parse_seconds(b"0"), Some(0));
+        assert_eq!(parse_seconds(b"0.5"), Some(500_000));
+        assert_eq!(parse_seconds(b"1.000001"), Some(1_000_001));
+        assert_eq!(parse_seconds(b"0.1234567"), None);
+        assert_eq!(parse_seconds(b"1x"), None);
+        assert!(shell.execute_line(b"sleep 0"));
+        assert_eq!(shell.last_status, 0);
+        assert!(console::take_output().is_empty());
+        assert!(shell.execute_line(b"sleep 0.0"));
+        assert_eq!(shell.last_status, 0);
+        assert!(console::take_output().is_empty());
+        assert!(shell.execute_line(b"sleep 0.5"));
+        assert_eq!(shell.last_status, 1);
+        assert_eq!(
+            console::take_output(),
+            b"sleep: timing is not available\r\n"
+        );
+        assert!(shell.execute_line(b"sleep x"));
+        assert_eq!(shell.last_status, 1);
+        assert_eq!(console::take_output(), b"sleep: invalid time interval\r\n");
+        assert!(shell.execute_line(b"sleep"));
+        assert_eq!(shell.last_status, 1);
+        assert_eq!(console::take_output(), b"sleep: missing operand\r\n");
+    }
+
+    #[test]
+    fn nano_opens_a_new_buffer_on_missing_files_but_not_on_consoles() {
+        console::take_output();
+        let mut shell = Shell::new();
+        assert!(shell.execute_line(b"nano"));
+        assert_eq!(
+            console::take_output(),
+            b"nano: the editor needs a graphical console\r\n"
+        );
+        assert_eq!(shell.last_status, 0);
+        assert!(shell.execute_line(b"nano /etc/missing"));
+        assert_eq!(
+            console::take_output(),
+            b"nano: the editor needs a graphical console\r\n"
+        );
+        assert_eq!(shell.last_status, 0);
+        assert!(shell.execute_line(b"nano /etc/os-release extra"));
+        assert_eq!(console::take_output(), b"nano: too many file arguments\r\n");
+        assert_eq!(shell.last_status, 2);
+    }
+
+    #[test]
+    fn delete_and_page_keys_edit_and_are_ignored_for_history() {
+        let mut shell = Shell::new();
+        for &byte in b"abc" {
+            shell.input(byte);
+        }
+        assert_eq!(shell.input_event(KeyEvent::Home), InputAction::Redraw);
+        assert_eq!(shell.input_event(KeyEvent::Delete), InputAction::Redraw);
+        assert_eq!(shell.line(), b"bc");
+        assert_eq!(shell.input_event(KeyEvent::PageUp), InputAction::None);
+        assert_eq!(shell.line(), b"bc");
+        let mut input = SerialInput::new();
+        let mut decoded = None;
+        for &byte in b"\x1b[3~" {
+            decoded = input.decode_serial(byte).or(decoded);
+        }
+        assert_eq!(decoded, Some(KeyEvent::Delete));
     }
 }
