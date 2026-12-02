@@ -39,8 +39,27 @@ rustc --edition 2021 -O tools/mkimage.rs -o build/mkimage
 QEMU (portable toolchain lives in `build/tools/qemu/` and `build/tools/ovmf/`):
 
 ```bash
-python tools/shell_smoke.py   # boots build/LibraryOS.img, drives the live shell over TCP serial
+bash build.sh run                        # build + graphical QEMU window (keyboard via UEFI ConIn)
+bash build.sh test                       # build + automated serial smoke test (TCP port 45454)
+LIBRARYOS_BOOT=iso bash build.sh run     # boot build/LibraryOS.iso instead of the disk
+python tools/shell_smoke.py              # headless boot of build/LibraryOS.img driven over TCP serial
 ```
+
+Manual boot needs a **fresh copy** of the OVMF vars file every run:
+
+```bash
+cp build/tools/ovmf/OVMF_VARS.fd build/OVMF_VARS.fd
+build/tools/qemu/qemu-system-x86_64.exe -machine q35 -m 256M -cpu max -vga std \
+  -no-reboot -no-shutdown \
+  -drive if=pflash,format=raw,readonly=on,file=build/tools/ovmf/OVMF_CODE.fd \
+  -drive if=pflash,format=raw,file=build/OVMF_VARS.fd \
+  -drive format=raw,file=build/LibraryOS.img
+```
+
+First boot enters the live UEFI shell (prompt `LibraryOS / >`); `install` opens the
+installer UI, `run-init` executes `/init` into the kernel shell. The shell also reads
+COM1, so `-serial tcp:127.0.0.1:PORT,server=on,wait=off` with `-display none` works for
+headless automation (see `tools/shell_smoke.py`).
 
 ## Architecture map (`LibraryOS_Linux/src/`)
 

@@ -27,8 +27,15 @@ rustc --test tools/install.rs --edition=2021 -o build/install-tests && build/ins
 
 Images: `rustc --edition 2021 -O tools/mkimage.rs -o build/mkimage` then
 `./build/mkimage target/x86_64-unknown-uefi/release/libraryos.efi build/init build`
-(mkimage reads `build/version.txt` from the output dir). QEMU smoke test for shell work:
-`python tools/shell_smoke.py` (portable QEMU/OVMF live in `build/tools/`).
+(mkimage reads `build/version.txt` from the output dir).
+
+QEMU boot (portable toolchain in `build/tools/`): `bash build.sh run` (graphical window),
+`bash build.sh test` (automated serial smoke, port 45454),
+`LIBRARYOS_BOOT=iso bash build.sh run` (boot the ISO), `python tools/shell_smoke.py`
+(headless automation). Manual boot requires a fresh copy of
+`build/tools/ovmf/OVMF_VARS.fd` per run plus pflash OVMF_CODE, then
+`-drive format=raw,file=build/LibraryOS.img`; first boot enters the live UEFI shell
+(`LibraryOS / >`), `install` opens the installer, `run-init` runs `/init`.
 
 ## Shell builtins (`src/shell.rs`)
 

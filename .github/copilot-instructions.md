@@ -21,6 +21,30 @@
   `./build/mkimage target/x86_64-unknown-uefi/release/libraryos.efi build/init build`.
 - Shell/QEMU smoke test: `python tools/shell_smoke.py`.
 
+## Boot in QEMU
+
+- Easiest: `bash build.sh run` — builds everything, then boots `build/LibraryOS.img` in a
+  graphical QEMU window (keyboard input reaches the live shell through UEFI ConIn).
+  `bash build.sh test` builds and runs the automated serial smoke test (TCP port 45454).
+  Boot the ISO instead with `LIBRARYOS_BOOT=iso bash build.sh run`.
+- The portable toolchain is used automatically: `build/tools/qemu/qemu-system-x86_64.exe`,
+  `build/tools/ovmf/OVMF_CODE.fd` and `build/tools/ovmf/OVMF_VARS.fd` (override with the
+  `OVMF_CODE` / `OVMF_VARS` environment variables).
+- Manual boot — copy a fresh OVMF vars file every run, then:
+  ```bash
+  cp build/tools/ovmf/OVMF_VARS.fd build/OVMF_VARS.fd
+  build/tools/qemu/qemu-system-x86_64.exe \
+    -machine q35 -m 256M -cpu max -vga std -no-reboot -no-shutdown \
+    -drive if=pflash,format=raw,readonly=on,file=build/tools/ovmf/OVMF_CODE.fd \
+    -drive if=pflash,format=raw,file=build/OVMF_VARS.fd \
+    -drive format=raw,file=build/LibraryOS.img
+  ```
+- First boot enters the **live UEFI shell** (orange title bar, prompt `LibraryOS / >`);
+  `install` opens the full-screen installer, `run-init` executes `/init` and drops to the
+  kernel shell. The shell also reads COM1, so automation can add
+  `-serial tcp:127.0.0.1:PORT,server=on,wait=off` and `-display none` for headless runs —
+  see `tools/shell_smoke.py` for the working pattern.
+
 ## Shell builtins (`LibraryOS_Linux/src/shell.rs`)
 
 Adding a builtin requires all of: `BUILTIN_NAMES` entry, `help_topic()` entry (enforced by
