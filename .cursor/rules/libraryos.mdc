@@ -1,0 +1,61 @@
+---
+description: LibraryOS UEFI kernel — build, tests, shell conventions, disk safety
+globs:
+alwaysApply: true
+---
+
+# LibraryOS rules
+
+- The active project is `LibraryOS_Linux/` (Rust UEFI kernel, x86_64). Run all cargo/rustc
+  commands there. `LibraryOS_MacOS/` and `LibraryOS_Windows/` are empty placeholders.
+- Cargo default target is `x86_64-unknown-uefi` via `.cargo/config.toml`. Never pass
+  `--target x86_64-unknown-none` — it produces a bogus entry-symbol linker error.
+- Kernel shell code is no_std / no-allocation: no `String`/`to_string()`; format numbers
+  with digit loops (see `write_padded_number` in `src/shell.rs`).
+
+## Validation before publishing any change
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --release --target x86_64-unknown-uefi -- -D warnings
+rustc --test tools/shell_tests.rs --edition=2021 -o build/shell-tests && build/shell-tests
+rustc --test tools/installer_tests.rs --edition=2021 -o build/installer-tests && build/installer-tests
+rustc --test tools/keyboard_tests.rs --edition=2021 -o build/keyboard-tests && build/keyboard-tests
+rustfmt --edition 2021 --check tools/install.rs
+rustc --test tools/install.rs --edition=2021 -o build/install-tests && build/install-tests
+```
+
+Images: `rustc --edition 2021 -O tools/mkimage.rs -o build/mkimage` then
+`./build/mkimage target/x86_64-unknown-uefi/release/libraryos.efi build/init build`
+(mkimage reads `build/version.txt` from the output dir). QEMU smoke test for shell work:
+`python tools/shell_smoke.py` (portable QEMU/OVMF live in `build/tools/`).
+
+## Shell builtins (`src/shell.rs`)
+
+A new builtin needs: `BUILTIN_NAMES` entry, `help_topic()` entry (test
+`every_builtin_and_grammar_topic_has_help` enforces it), a `print_help()` listing line,
+an `execute_command` match arm, and a host test in `tools/shell_tests.rs`.
+Arm pattern — the `!` matters because `print_*` helpers return `true` on success:
+
+```rust
+b"cmd" => self.last_status = i64::from(!print_cmd(self, arguments)),
+```
+
+`execute_line` returns "shell still alive", not command status; use `last_status`.
+Mock VFS in tests ≠ real image VFS: `/etc/versions` exists only in the mock; real
+`/etc/os-release` is four quoted lines.
+
+## Disk writes (`tools/install.rs`) — destructive
+
+Whole-disk image writes refuse system/boot disks and mounted volumes and require
+`LIBRARYOS_CONFIRM` to match the target. The USB disk number changes between sessions
+(currently PhysicalDrive1, `LIBRARYOS` volume on `F:`) — always run `Get-Disk` first,
+then run `build/write-usb.cmd` elevated. For elevated PowerShell work use a `.ps1` file;
+inline quoting through Bash breaks on `&`, `?` and braces.
+
+## Workflow
+
+Validate → update `README.md` (Traditional Chinese) → source-only commit (`build/` is
+untracked, short imperative subject) → push `origin/main` (never force-push) → rebuild
+images → refresh USB. Commit author identity is passed per commit:
+`git -c user.name=LibraryOS -c user.email=devcarson88888@users.noreply.github.com commit`.
