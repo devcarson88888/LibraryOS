@@ -144,7 +144,20 @@ fn install_to_disk(source: &Path, disk: &Path, yes: bool) -> Result<(), String> 
     println!("Target disk:  {} ({capacity} bytes)", disk.display());
     println!("WARNING: existing boot sectors and partitions on the target will be overwritten.");
     confirm_disk(disk, yes)?;
-    write_image(source, &mut target)?;
+    #[cfg(windows)]
+    if is_windows_physical_drive(disk) {
+        let disk_number = windows_disk_number(disk).expect("validated physical drive path");
+        let mut locks = dismount_windows_volumes(disk_number)?;
+        let result = write_image_deferring_boot_sector(source, &mut target);
+        locks.release();
+        result?;
+    } else {
+        write_image(source, &mut target)?;
+    }
+    #[cfg(not(windows))]
+    {
+        write_image(source, &mut target)?;
+    }
     println!("LibraryOS installed to {}.", disk.display());
     Ok(())
 }
@@ -181,10 +194,40 @@ fn confirmation_matches(target: &str, provided: &str) -> bool {
 }
 
 fn write_image(source: &Path, target: &mut File) -> Result<(), String> {
+    write_image_buffered(source, target, false)
+}
+
+/// Windows re-detects partitions as soon as a new boot sector lands on disk,
+/// and the freshly mounted volume then denies raw writes into its region.
+/// Deferring the first block to the end keeps the write session volume-free.
+fn write_image_deferring_boot_sector(source: &Path, target: &mut File) -> Result<(), String> {
+    write_image_buffered(source, target, true)
+}
+
+fn write_image_buffered(
+    source: &Path,
+    target: &mut File,
+    defer_boot_sector: bool,
+) -> Result<(), String> {
+    use std::io::Seek;
+    use std::io::SeekFrom;
     let mut source =
         File::open(source).map_err(|error| format!("cannot open {}: {error}", source.display()))?;
     let mut buffer = [0u8; 64 * 1024];
     let mut written = 0u64;
+    let mut deferred: Option<Vec<u8>> = None;
+    if defer_boot_sector {
+        let count = source
+            .read(&mut buffer)
+            .map_err(|error| format!("cannot read source image: {error}"))?;
+        if count > 0 {
+            deferred = Some(buffer[..count].to_vec());
+            written = count as u64;
+            target
+                .seek(SeekFrom::Start(written))
+                .map_err(|error| format!("cannot skip boot sector on target: {error}"))?;
+        }
+    }
     loop {
         let count = source
             .read(&mut buffer)
@@ -196,6 +239,14 @@ fn write_image(source: &Path, target: &mut File) -> Result<(), String> {
             .write_all(&buffer[..count])
             .map_err(|error| format!("disk write failed at byte {written}: {error}"))?;
         written += count as u64;
+    }
+    if let Some(block) = deferred {
+        target
+            .seek(SeekFrom::Start(0))
+            .map_err(|error| format!("cannot rewind target disk: {error}"))?;
+        target
+            .write_all(&block)
+            .map_err(|error| format!("disk write failed at byte 0: {error}"))?;
     }
     target
         .sync_all()
@@ -363,6 +414,207 @@ fn open_disk(disk: &Path) -> Result<File, String> {
     options
         .open(disk)
         .map_err(|error| format!("cannot open {} for writing: {error}; run as administrator and ensure the disk is not in use", disk.display()))
+}
+
+#[cfg(windows)]
+struct WindowsVolumeLocks {
+    handles: Vec<std::os::windows::io::RawHandle>,
+}
+
+#[cfg(windows)]
+impl WindowsVolumeLocks {
+    fn release(&mut self) {
+        for &handle in &self.handles {
+            unsafe { CloseHandle(handle) };
+        }
+        self.handles.clear();
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WindowsVolumeLocks {
+    fn drop(&mut self) {
+        self.release();
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "system" {
+    fn FindFirstVolumeW(name: *mut u16, length: u32) -> *mut core::ffi::c_void;
+    fn FindNextVolumeW(handle: *mut core::ffi::c_void, name: *mut u16, length: u32) -> i32;
+    fn FindVolumeClose(handle: *mut core::ffi::c_void) -> i32;
+    fn CreateFileW(
+        name: *const u16,
+        access: u32,
+        share: u32,
+        security: *const core::ffi::c_void,
+        disposition: u32,
+        flags: u32,
+        template: *mut core::ffi::c_void,
+    ) -> *mut core::ffi::c_void;
+    fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+}
+
+/// Dismount (and lock) every volume that lives on `disk_number` so raw disk
+/// writes into its sectors are permitted. Handles stay open until released,
+/// which keeps the volumes dismounted for the duration of the write.
+#[cfg(windows)]
+fn dismount_windows_volumes(disk_number: u32) -> Result<WindowsVolumeLocks, String> {
+    use std::os::raw::c_void;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct DiskExtent {
+        disk_number: u32,
+        starting_offset: i64,
+        extent_length: i64,
+    }
+    #[repr(C)]
+    struct VolumeDiskExtents {
+        number_of_extents: u32,
+        extents: [DiskExtent; 8],
+    }
+
+    const GENERIC_READ: u32 = 0x8000_0000;
+    const GENERIC_WRITE: u32 = 0x4000_0000;
+    const OPEN_EXISTING: u32 = 3;
+    const FSCTL_LOCK_VOLUME: u32 = 0x0009_0018;
+    const FSCTL_DISMOUNT_VOLUME: u32 = 0x0009_0020;
+    const IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS: u32 = 0x0056_0000;
+    const ERROR_NO_MORE_FILES: i32 = 18;
+
+    unsafe extern "C" {
+        fn DeviceIoControl(
+            device: *mut c_void,
+            control_code: u32,
+            input: *const c_void,
+            input_size: u32,
+            output: *mut c_void,
+            output_size: u32,
+            returned: *mut u32,
+            overlapped: *mut c_void,
+        ) -> i32;
+    }
+
+    let mut locks = WindowsVolumeLocks {
+        handles: Vec::new(),
+    };
+    let mut name = [0u16; 64];
+    let search = unsafe { FindFirstVolumeW(name.as_mut_ptr(), name.len() as u32) };
+    if search as isize == -1 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_NO_MORE_FILES) {
+            return Ok(locks);
+        }
+        return Err(format!("cannot enumerate volumes: {error}"));
+    }
+    let enumerate = |name: &mut [u16; 64]| -> Result<bool, String> {
+        let result = unsafe { FindNextVolumeW(search, name.as_mut_ptr(), name.len() as u32) };
+        if result != 0 {
+            return Ok(true);
+        }
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() == Some(ERROR_NO_MORE_FILES) {
+            return Ok(false);
+        }
+        Err(format!("cannot enumerate volumes: {error}"))
+    };
+    loop {
+        let length = name
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(name.len());
+        if length > 0 {
+            let mut path = name[..length].to_vec();
+            path.push(0);
+            let display = String::from_utf16_lossy(&name[..length]);
+            let handle = unsafe {
+                CreateFileW(
+                    path.as_ptr(),
+                    GENERIC_READ | GENERIC_WRITE,
+                    3,
+                    core::ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    core::ptr::null_mut(),
+                )
+            };
+            if handle.is_null() {
+                eprintln!("warning: cannot open volume {display} to check its disk");
+            } else {
+                let mut extents = VolumeDiskExtents {
+                    number_of_extents: 0,
+                    extents: [DiskExtent {
+                        disk_number: 0,
+                        starting_offset: 0,
+                        extent_length: 0,
+                    }; 8],
+                };
+                let mut returned = 0u32;
+                let matched = unsafe {
+                    DeviceIoControl(
+                        handle,
+                        IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+                        core::ptr::null(),
+                        0,
+                        &mut extents as *mut VolumeDiskExtents as *mut c_void,
+                        core::mem::size_of::<VolumeDiskExtents>() as u32,
+                        &mut returned,
+                        core::ptr::null_mut(),
+                    )
+                } != 0;
+                let matches_disk = matched
+                    && extents.extents[..(extents.number_of_extents as usize).min(8)]
+                        .iter()
+                        .any(|extent| extent.disk_number == disk_number);
+                if matches_disk {
+                    if unsafe {
+                        DeviceIoControl(
+                            handle,
+                            FSCTL_DISMOUNT_VOLUME,
+                            core::ptr::null(),
+                            0,
+                            core::ptr::null_mut(),
+                            0,
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                        )
+                    } == 0
+                    {
+                        let error = io::Error::last_os_error();
+                        unsafe { CloseHandle(handle) };
+                        locks.release();
+                        return Err(format!(
+                            "cannot dismount a volume on disk {disk_number}: {error}; close any program using it or run diskpart clean first"
+                        ));
+                    }
+                    unsafe {
+                        DeviceIoControl(
+                            handle,
+                            FSCTL_LOCK_VOLUME,
+                            core::ptr::null(),
+                            0,
+                            core::ptr::null_mut(),
+                            0,
+                            core::ptr::null_mut(),
+                            core::ptr::null_mut(),
+                        )
+                    };
+                    locks.handles.push(handle);
+                } else {
+                    unsafe { CloseHandle(handle) };
+                }
+            }
+        }
+        name = [0u16; 64];
+        if !enumerate(&mut name)? {
+            break;
+        }
+    }
+    unsafe {
+        FindVolumeClose(search);
+    }
+    Ok(locks)
 }
 
 fn disk_size(disk: &File) -> Result<u64, String> {
@@ -575,6 +827,27 @@ mod tests {
         write_image(&source, &mut target).unwrap();
         drop(target);
         assert_eq!(fs::read(destination).unwrap(), data);
+        fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn deferred_boot_sector_write_matches_plain_write() {
+        let directory = env::temp_dir().join(format!("libraryos-defer-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&directory);
+        fs::create_dir_all(&directory).unwrap();
+        let source = directory.join("source.img");
+        let data: Vec<u8> = (0..200_000).map(|index| (index % 241) as u8).collect();
+        fs::write(&source, &data).unwrap();
+        let direct = directory.join("direct.img");
+        let mut target = File::create(&direct).unwrap();
+        write_image(&source, &mut target).unwrap();
+        drop(target);
+        let deferred = directory.join("deferred.img");
+        let mut target = File::create(&deferred).unwrap();
+        write_image_deferring_boot_sector(&source, &mut target).unwrap();
+        drop(target);
+        assert_eq!(fs::read(deferred).unwrap(), data);
+        assert_eq!(fs::read(direct).unwrap(), data);
         fs::remove_dir_all(directory).unwrap();
     }
 

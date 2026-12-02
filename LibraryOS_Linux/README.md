@@ -349,7 +349,7 @@ bash -n install.sh
 
 packager 測試檢查 FAT32 BPB、FSInfo、備份 sectors、32-bit FAT 鏈結、8.3 名稱、ISO9660 描述項、路徑表、目錄、El Torito catalog 與完整 ESP 內容，並單獨驗證 ISO 的 FAT16 live stub；shell 測試檢查輸入與游標編輯、quoted token、目錄／變數／alias 狀態、函數與區域變數、位置參數、控制流、算術、陣列、glob、參數擴張、多行續輸、`seq`／`basename`／`dirname`／`sort`／`uniq`／`cut`／`find`／`sleep`／`nano` 等內建命令、nano 編輯與游標事件、錯誤狀態與單程序限制診斷；UEFI installer 測試檢查 FAT 名稱、動態 FAT 配置、MBR primary partition 邊界、空白 FAT32 磁碟區、volume 確認、cluster 配置、FAT／directory 鏈結、數字輸入與 VFS 安裝計畫；keyboard 測試檢查 scancode 解碼；主機端 installer 測試檢查映像複製、實體磁碟路徑與確認比對。
 
-`build/shell-smoke.py` 會用可攜版 QEMU 開機 `build/LibraryOS.img`，透過 TCP serial 驅動 live shell，依序驗證 `seq`、`basename`、`dirname`、`hostname`、`id`、`which`、`sleep 0`、`cat -n`、`head`、`tail`、`ls -l`、`find`、nano 開啟與 Ctrl+X 離開，最後檢查 `help` 列出新命令。
+`tools/shell_smoke.py` 會用可攜版 QEMU 開機 `build/LibraryOS.img`，透過 TCP serial 驅動 live shell，依序驗證 `seq`、`basename`、`dirname`、`hostname`、`id`、`which`、`sleep 0`、`cat -n`、`head`、`tail`、`ls -l`、`find`、nano 開啟與 Ctrl+X 離開，最後檢查 `help` 列出新命令。
 
 ## 專案內可攜 QEMU 與 OVMF
 
