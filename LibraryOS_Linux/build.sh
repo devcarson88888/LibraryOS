@@ -8,15 +8,17 @@ INIT="$BUILD/init"
 DISK="$BUILD/LibraryOS.img"
 ISO="$BUILD/LibraryOS.iso"
 LOCAL_QEMU="$BUILD/tools/qemu/qemu-system-x86_64.exe"
+LOCAL_QEMU_IMG="$BUILD/tools/qemu/qemu-img.exe"
 LOCAL_OVMF_CODE="$BUILD/tools/ovmf/OVMF_CODE.fd"
 LOCAL_OVMF_VARS="$BUILD/tools/ovmf/OVMF_VARS.fd"
 MODE="${1:-build}"
 
 usage() {
-    printf 'Usage: bash build.sh [build|run|test]\n'
+    printf 'Usage: bash build.sh [build|run|test|vmware]\n'
     printf '  build  Build EFI, init ELF, FAT32 ESP disk and El Torito ISO\n'
     printf '  run    Build, then boot the ESP disk in QEMU + OVMF\n'
     printf '  test   Build, then run a QEMU smoke test and check output markers\n'
+    printf '  vmware Build, then convert the disk to VMDK and write a VMware VMX\n'
     printf '\nEnvironment: OVMF_CODE, OVMF_VARS, LIBRARYOS_BOOT=disk|iso\n'
     printf '  LIBRARYOS_QEMU_PORT    TCP serial port used by the smoke test (default: 45454)\n'
     printf '  LIBRARYOS_INIT       Override the Linux init ELF\n'
@@ -317,10 +319,82 @@ test_qemu() {
     return 1
 }
 
+find_qemu_img() {
+    if command -v qemu-img >/dev/null; then
+        command -v qemu-img
+        return
+    fi
+    if [[ -f "$LOCAL_QEMU_IMG" ]]; then
+        printf '%s' "$LOCAL_QEMU_IMG"
+        return
+    fi
+    return 1
+}
+
+build_vmware() {
+    build_images
+    local qemu_img
+    qemu_img="$(find_qemu_img)" || { printf 'error: qemu-img is required; place it in build/tools/qemu or PATH\n' >&2; exit 1; }
+
+    local vmware="$BUILD/vmware"
+    mkdir -p "$vmware"
+    rm -f "$vmware/LibraryOS.vmdk" "$vmware/LibraryOS.vmx" "$vmware/serial.log"
+    "$qemu_img" convert -f raw -O vmdk "$DISK" "$vmware/LibraryOS.vmdk"
+
+    cat > "$vmware/LibraryOS.vmx" <<'VMX'
+.encoding = "UTF-8"
+config.version = "8"
+virtualHW.version = "19"
+displayName = "LibraryOS"
+guestOS = "other-64"
+firmware = "efi"
+memsize = "512"
+numvcpus = "1"
+hpet0.present = "TRUE"
+vmci0.present = "TRUE"
+pciBridge0.present = "TRUE"
+pciBridge4.present = "TRUE"
+pciBridge4.virtualDev = "pcieRootPort"
+pciBridge4.functions = "8"
+pciBridge5.present = "TRUE"
+pciBridge5.virtualDev = "pcieRootPort"
+pciBridge5.functions = "8"
+pciBridge6.present = "TRUE"
+pciBridge6.virtualDev = "pcieRootPort"
+pciBridge6.functions = "8"
+pciBridge7.present = "TRUE"
+pciBridge7.virtualDev = "pcieRootPort"
+pciBridge7.functions = "8"
+sata0.present = "TRUE"
+sata0:0.present = "TRUE"
+sata0:0.fileName = "LibraryOS.vmdk"
+sata0:0.deviceType = "disk"
+sata0:0.startConnected = "TRUE"
+serial0.present = "TRUE"
+serial0.fileType = "file"
+serial0.fileName = "serial.log"
+serial0.tryNoRxLoss = "FALSE"
+ethernet0.present = "TRUE"
+ethernet0.virtualDev = "e1000e"
+ethernet0.connectionType = "nat"
+ethernet0.addressType = "generated"
+tools.syncTime = "FALSE"
+powerType.powerOff = "soft"
+powerType.suspend = "soft"
+powerType.reset = "soft"
+VMX
+
+    printf '\nVMware VM written:\n'
+    ls -lh "$vmware/LibraryOS.vmdk" "$vmware/LibraryOS.vmx"
+    printf '\nOpen %s in VMware Workstation and power on (EFI firmware).\n' "$vmware/LibraryOS.vmx"
+    printf 'Console output is also captured in %s/serial.log after shutdown.\n' "$vmware"
+}
+
 case "$MODE" in
     build|--build) build_images ;;
     run|--run) build_images; run_qemu ;;
     test|--test) build_images; test_qemu ;;
+    vmware|--vmware) build_vmware ;;
     -h|--help|help) usage ;;
     *) usage >&2; exit 2 ;;
 esac

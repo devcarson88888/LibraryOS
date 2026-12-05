@@ -119,7 +119,7 @@ LibraryOS/
 
 - Rust nightly（`alloc_error_handler` 目前需要 nightly feature）。
 - Rust targets：`x86_64-unknown-uefi`、`x86_64-unknown-none`。
-- QEMU：`qemu-system-x86_64`。
+- QEMU：`qemu-system-x86_64`；`vmware` 模式另需 `qemu-img`（放在 `build/tools/qemu/` 會自動使用）。
 - OVMF：`OVMF_CODE.fd`，建議搭配 `OVMF_VARS.fd`。
 - Git Bash / WSL / Linux shell 來執行 `build.sh`。
 - GNU Make 可選，僅用於 `make install`；Windows 也可直接用 `bash install.sh`。
@@ -142,6 +142,7 @@ bash build.sh
 - `build/LibraryOS.iso`：ISO9660，內嵌 16 MiB FAT16 ESP 作為 OVMF El Torito boot image，並在根目錄提供完整的 `LIBRARYOS.IMG;1`（內容等同 FAT32 的 `LibraryOS.img`）。ISO／IMG 的 live installer 可另外安裝到既有 GPT 或 MBR ESP。
 - `build/LibraryOS.update`：離線更新套件；映像內的 `/LIBOS/UPDATE.BIN` 是同一份套件，`/LIBOS/VERSION` 是版本檔。
 - `build/staging/`：與 ESP 內容相同的檔案樹。
+- `build/vmware/`：`bash build.sh vmware` 產生的 VMware 磁碟與 VM 設定。
 
 只執行 `cargo build --release` 也會編譯 EFI 和內嵌的 init ELF，但不會打包磁碟 / ISO。
 
@@ -412,6 +413,21 @@ bash build.sh test
 ```
 
 `build.sh` 會把 OVMF vars 複製到 `build/OVMF_VARS.fd`，避免修改系統共用的 firmware vars。序列輸出位於 `build/qemu-serial.log`；磁碟與 ISO 測試另保留 `build/qemu-serial-disk.log` 和 `build/qemu-serial-iso.log`。smoke test 預設使用 TCP port 45454；若被占用，可用 `LIBRARYOS_QEMU_PORT` 指定其他 port。
+
+## VMware Workstation
+
+```bash
+bash build.sh vmware
+```
+
+這個模式會先重建磁碟與 ISO，把 `build/LibraryOS.img` 轉成 VMDK，並在 `build/vmware/` 寫出可直接開啟的 VM：
+
+- `build/vmware/LibraryOS.vmdk`：由 MBR + FAT32 ESP 磁碟映像轉換的 VMware 磁碟。
+- `build/vmware/LibraryOS.vmx`：`firmware = "efi"`、512 MiB 記憶體、SATA 磁碟、e1000e NAT 網路，序號埠輸出到 `serial.log`。
+
+在 VMware Workstation 直接開啟 `LibraryOS.vmx` 並開機，就會進入與 QEMU 相同的 live shell 與開機 log。VMware 的 UEFI 會提供 SNP、DHCP4、TCP4 與 DNS4，`dhcp`／`ssh` 的行為和 QEMU 一致；關機後 `build/vmware/serial.log` 保留完整 console 輸出。也可以在 VM 設定中把 `build/LibraryOS.iso` 掛成 CD/DVD 改從 ISO 開機，同樣會進入 live shell。
+
+`vmware` 模式需要 `qemu-img`；不在 PATH 時會自動使用 `build/tools/qemu/qemu-img.exe`。VMX 是純文字檔，可直接調整記憶體、CPU 數量或改接其他虛擬網路。
 
 ## 互動 shell
 
