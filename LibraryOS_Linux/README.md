@@ -450,7 +450,7 @@ shell 是有狀態的內核元件，不是使用者程序。它維護自己的�
 - 算術：`let`、`(( ... ))`、`$(( ... ))` 與 `for ((...;...;...))`；支援整數常值、指定、遞增遞減、比較、邏輯、位元、移位、三元與逗號運算。
 - 擴張：`$NAME`、`$?`、`$$`、位置參數、`${#NAME}`、`${NAME:-...}`、`${NAME:+...}`、`${array[index]}`、`${array[@]}` 與檔案名稱 glob；單引號與反斜線轉義的字元不會再次擴張，未加引號的展開會依 `IFS` 分欄。
 - Shell 選項：`set -e`、`set -u`、allexport、xtrace、noclobber 與 nullglob 有可觀察行為；`set -o` 可查詢或切換支援的選項。
-- Live UEFI：`install` 開啟磁碟區／磁碟安裝介面；`update [PACKAGE]` 驗證並比較離線更新套件；`upgrade [PACKAGE]` 將較新套件安裝到另一個 EFI 分割區；`wifi [status|scan|connect SSID|disconnect]` 管理 firmware WiFi2；`ssh [USER@]HOST[:PORT]` 以內建 SSH-2.0 用戶端透過 UEFI TCP4 連線；`run-init` 離開 live mode 並在核心模式執行 `/init`。
+- Live UEFI：`install` 開啟磁碟區／磁碟安裝介面；`update [PACKAGE]` 驗證並比較離線更新套件；`upgrade [PACKAGE]` 將較新套件安裝到另一個 EFI 分割區；`wifi [status|scan|connect SSID|disconnect]` 管理 firmware WiFi2；`ssh [USER@]HOST[:PORT]` 以內建 SSH-2.0 用戶端透過 UEFI TCP4 連線；`run-init` 離開 live mode 並在核心模式執行 `/init`；`safe_mode` 進入受限的記憶體安全模式。
 
 例如：
 
@@ -496,6 +496,25 @@ Bash 風格的程序與語言功能仍有限制：
 - Shell script 上限為 4096 bytes、256 個 AST 節點與 64 層 parser 深度；單次執行最多 10,000 個節點，避免無窮迴圈。
 - `mkdir`、`rmdir`、`rm`、`touch`、`cp`、`mv`、`ln`、`chmod`、`chown`、`dd`、`tee` 等會回報檔案系統唯讀，不會假裝成功；`nano` 只編輯記憶體緩衝區，離開時不會存回檔案，也沒有搜尋與多重緩衝區。
 - `exit` 停止 CPU；需手動關閉 QEMU 視窗。
+
+## Safe Mode（記憶體安全模式）
+
+懷疑記憶體內容受損時，在 live UEFI shell 輸入 `safe_mode`，會拋棄目前 shell 狀態、重新從開機媒體把檔案系統載入 RAM 快照，並進入受限的 LibraryOS Safe Mode：
+
+```text
+LibraryOS / > safe_mode
+LibraryOS: preloaded boot filesystem into ram(safe)
+LibraryOS: Just shell, not kernel!
+
+LibraryOS Safe Mode, Welcome!
+
+LibraryOS > 
+```
+
+- 重新掃描 ESP 成為新的記憶體快照（`ram(safe)`）；重新載入失敗時保留原有 VFS 並明確提示。
+- 不執行 init、不呼叫 `ExitBootServices`，所以 `run-init`、`install`、`update`、`upgrade` 在此模式停用，避免以可能受損的記憶體狀態切換核心或寫入磁碟。
+- shell 變數、alias、歷史與工作目錄全部重置；唯讀 VFS 工具、`dhcp`、`ssh` 仍可使用，提示字元改為 `LibraryOS >`。
+- 再次輸入 `safe_mode` 可重新載入快照；離開安全模式需重新開機。
 
 ## 目前限制
 

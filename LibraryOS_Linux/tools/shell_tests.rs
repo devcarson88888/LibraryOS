@@ -176,6 +176,10 @@ mod vfs {
         Some((output, path.len()))
     }
 
+    pub unsafe fn reload() -> bool {
+        false
+    }
+
     pub fn lookup(path: &[u8]) -> Option<&'static [u8]> {
         match path {
             b"/etc/os-release" => Some(b"NAME=LibraryOS\n"),

@@ -39,6 +39,7 @@ type UefiInput = Option<core::ptr::NonNull<uefi::SimpleTextInputProtocol>>;
 pub enum ShellExit {
     Halt,
     StartKernel,
+    RestartSafeMode,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -125,8 +126,8 @@ impl SerialInput {
 }
 
 pub fn run() -> ! {
-    match run_shell(false, None) {
-        ShellExit::Halt => x86_64::halt_forever(),
+    match run_shell(false, None, false) {
+        ShellExit::Halt | ShellExit::RestartSafeMode => x86_64::halt_forever(),
         ShellExit::StartKernel => {
             console::write(b"shell: run-init is only available in the live UEFI shell\r\n");
             x86_64::halt_forever();
@@ -135,19 +136,45 @@ pub fn run() -> ! {
 }
 
 pub fn run_live(con_in: *mut uefi::SimpleTextInputProtocol) -> ShellExit {
-    run_shell(true, core::ptr::NonNull::new(con_in))
+    let input = core::ptr::NonNull::new(con_in);
+    let mut safe_mode = false;
+    loop {
+        match run_shell(true, input, safe_mode) {
+            ShellExit::RestartSafeMode => {
+                enter_safe_mode();
+                safe_mode = true;
+            }
+            exit => return exit,
+        }
+    }
 }
 
-fn run_shell(live: bool, uefi_input: UefiInput) -> ShellExit {
+fn enter_safe_mode() {
+    if unsafe { vfs::reload() } {
+        console::write(b"LibraryOS: preloaded boot filesystem into ram(safe)\r\n");
+    } else {
+        console::write(
+            b"LibraryOS: could not reload the boot filesystem; keeping the current in-memory copy\r\n",
+        );
+    }
+    console::write(b"LibraryOS: Just shell, not kernel!\r\n");
+    console::write(b"\r\nLibraryOS Safe Mode, Welcome!\r\n\r\n");
+}
+
+fn run_shell(live: bool, uefi_input: UefiInput, safe_mode: bool) -> ShellExit {
     let mut shell = Shell::new();
     shell.uefi_input = uefi_input;
+    shell.live = live;
+    shell.safe_mode = safe_mode;
     let mut keyboard_input = keyboard::Keyboard::new();
     let mut serial_input = SerialInput::new();
     if uefi_input.is_none() {
         keyboard_input.init();
     }
     if live {
-        console::write(b"\r\nLibraryOS live shell\r\nType 'help' for available commands.\r\n");
+        if !safe_mode {
+            console::write(b"\r\nLibraryOS live shell\r\nType 'help' for available commands.\r\n");
+        }
     } else {
         console::write(b"\r\nLibraryOS kernel shell\r\nType 'help' for available commands.\r\n");
     }
@@ -181,7 +208,9 @@ fn run_shell(live: bool, uefi_input: UefiInput) -> ShellExit {
             InputAction::Execute => {
                 console::write(b"\r\n");
                 if !shell.execute_current() {
-                    return if shell.start_kernel {
+                    return if shell.restart_safe_mode {
+                        ShellExit::RestartSafeMode
+                    } else if shell.start_kernel {
                         ShellExit::StartKernel
                     } else {
                         ShellExit::Halt
@@ -214,6 +243,10 @@ fn write_prompt(shell: &Shell) {
         return;
     }
     console::write(OS_NAME);
+    if shell.safe_mode {
+        console::write(b" > ");
+        return;
+    }
     console::write(b" ");
     let directory = shell.current_directory();
     console::write(directory);
@@ -461,6 +494,9 @@ struct Shell {
     script_depth: usize,
     source_depth: usize,
     start_kernel: bool,
+    live: bool,
+    safe_mode: bool,
+    restart_safe_mode: bool,
     uefi_input: UefiInput,
 }
 
@@ -531,6 +567,9 @@ impl Shell {
             script_depth: 0,
             source_depth: 0,
             start_kernel: false,
+            live: false,
+            safe_mode: false,
+            restart_safe_mode: false,
             uefi_input: None,
         };
         shell.current_directory[0] = b'/';
@@ -2081,7 +2120,10 @@ impl Shell {
             }
             b"hash" => self.last_status = print_hash(arguments),
             b"install" => {
-                if trim_spaces(arguments) == b"--help" {
+                if self.safe_mode {
+                    console::write(b"install: disabled in LibraryOS Safe Mode\r\n");
+                    self.last_status = 1;
+                } else if trim_spaces(arguments) == b"--help" {
                     console::write(
                         b"install: open the LibraryOS volume/disk installation interface\r\n",
                     );
@@ -2098,7 +2140,10 @@ impl Shell {
             }
             b"update" => {
                 let tokens = tokenize(arguments);
-                if tokens.word(0) == Some(b"--help".as_slice()) && tokens.count == 1 {
+                if self.safe_mode {
+                    console::write(b"update: disabled in LibraryOS Safe Mode\r\n");
+                    self.last_status = 1;
+                } else if tokens.word(0) == Some(b"--help".as_slice()) && tokens.count == 1 {
                     console::write(
                         b"update [PACKAGE]: compare the running version with a verified offline package\r\n",
                     );
@@ -2118,7 +2163,10 @@ impl Shell {
             }
             b"upgrade" => {
                 let tokens = tokenize(arguments);
-                if tokens.word(0) == Some(b"--help".as_slice()) && tokens.count == 1 {
+                if self.safe_mode {
+                    console::write(b"upgrade: disabled in LibraryOS Safe Mode\r\n");
+                    self.last_status = 1;
+                } else if tokens.word(0) == Some(b"--help".as_slice()) && tokens.count == 1 {
                     console::write(
                         b"upgrade [PACKAGE]: format a separate LibraryOS EFI partition from a newer verified package\r\n",
                     );
@@ -2200,13 +2248,35 @@ impl Shell {
                 }
             }
             b"run-init" => {
-                if !trim_spaces(arguments).is_empty() {
+                if self.safe_mode {
+                    console::write(b"run-init: disabled in LibraryOS Safe Mode\r\n");
+                    self.last_status = 1;
+                } else if !trim_spaces(arguments).is_empty() {
                     console::write(b"run-init: this command takes no arguments\r\n");
                     self.last_status = 2;
                 } else {
                     console::write(b"LibraryOS: leaving live shell and starting kernel mode\r\n");
                     self.last_status = 0;
                     self.start_kernel = true;
+                    return false;
+                }
+            }
+            b"safe_mode" => {
+                let argument = trim_spaces(arguments);
+                if argument == b"--help" {
+                    console::write(
+                        b"safe_mode: enter LibraryOS Safe Mode (shell only, no kernel)\r\n",
+                    );
+                    self.last_status = 0;
+                } else if !argument.is_empty() {
+                    console::write(b"safe_mode: this command takes no arguments\r\n");
+                    self.last_status = 2;
+                } else if !self.live {
+                    console::write(b"safe_mode: only available in the live UEFI shell\r\n");
+                    self.last_status = 1;
+                } else {
+                    self.last_status = 0;
+                    self.restart_safe_mode = true;
                     return false;
                 }
             }
@@ -4414,7 +4484,7 @@ fn print_help() {
   mapfile / readarray / trap / shopt\r\n\
   complete / compgen / compopt / bind\r\n\
   umask / ulimit / times / time / hash\r\n\
-  install / update / upgrade / wifi / dhcp / ssh / run-init / exit / logout\r\n\
+  install / update / upgrade / wifi / dhcp / ssh / run-init / safe_mode / exit / logout\r\n\
   jobs / fg / bg / wait / disown / suspend / coproc / kill / exec\r\n\
   mkdir / rmdir / rm / touch / cp / mv / ln / chmod / chown / dd / tee\r\n\
   hostname / id / groups / which / seq / basename / dirname\r\n\
@@ -4550,6 +4620,9 @@ fn help_topic(name: &[u8]) -> Option<&'static [u8]> {
         b"dhcp" => b"dhcp: acquire an IPv4 lease with UEFI DHCP4 in live mode\r\n".as_slice(),
         b"ssh" => b"ssh [user@]host[:port]: connect with SSH-2.0 in live mode\r\n".as_slice(),
         b"run-init" => b"run-init: leave live mode and execute /init in kernel mode\r\n".as_slice(),
+        b"safe_mode" => {
+            b"safe_mode: enter LibraryOS Safe Mode (shell only, no kernel)\r\n".as_slice()
+        }
         b"jobs" | b"fg" | b"bg" | b"wait" | b"disown" | b"suspend" | b"coproc" => {
             b"No jobs are available in the single-process kernel.\r\n".as_slice()
         }
@@ -6986,6 +7059,7 @@ const BUILTIN_NAMES: &[&[u8]] = &[
     b"dhcp",
     b"ssh",
     b"run-init",
+    b"safe_mode",
     b"jobs",
     b"fg",
     b"bg",
@@ -7675,6 +7749,42 @@ mod tests {
         assert!(shell.start_kernel);
         assert!(is_builtin(b"install"));
         assert!(is_builtin(b"run-init"));
+    }
+
+    #[test]
+    fn safe_mode_requires_live_shell_and_blocks_kernel_transitions() {
+        console::take_output();
+        let mut shell = Shell::new();
+        assert!(shell.execute_line(b"safe_mode"));
+        assert_eq!(shell.last_status, 1);
+        assert_eq!(
+            console::take_output(),
+            b"safe_mode: only available in the live UEFI shell\r\n"
+        );
+        shell.live = true;
+        shell.safe_mode = true;
+        assert!(shell.execute_line(b"run-init"));
+        assert_eq!(shell.last_status, 1);
+        assert!(!shell.start_kernel);
+        assert_eq!(
+            console::take_output(),
+            b"run-init: disabled in LibraryOS Safe Mode\r\n"
+        );
+        assert!(shell.execute_line(b"install"));
+        assert_eq!(shell.last_status, 1);
+        assert_eq!(
+            console::take_output(),
+            b"install: disabled in LibraryOS Safe Mode\r\n"
+        );
+        assert!(shell.execute_line(b"update"));
+        assert_eq!(shell.last_status, 1);
+        assert!(shell.execute_line(b"upgrade"));
+        assert_eq!(shell.last_status, 1);
+        console::take_output();
+        shell.safe_mode = false;
+        assert!(!shell.execute_line(b"safe_mode"));
+        assert!(shell.restart_safe_mode);
+        assert!(is_builtin(b"safe_mode"));
     }
 
     #[test]
