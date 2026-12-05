@@ -76,43 +76,11 @@ const EMPTY_FILE: StoredFile = StoredFile {
 static mut FILES: [StoredFile; MAX_FILES] = [EMPTY_FILE; MAX_FILES];
 static mut FILE_COUNT: usize = 0;
 static mut TOTAL_BYTES: usize = 0;
-static mut IMAGE_HANDLE: *mut core::ffi::c_void = core::ptr::null_mut();
-static mut FILES_BACKUP: [StoredFile; MAX_FILES] = [EMPTY_FILE; MAX_FILES];
-static mut FILE_COUNT_BACKUP: usize = 0;
-static mut TOTAL_BYTES_BACKUP: usize = 0;
-
-const MAX_EMBEDDED: usize = 8;
-
-#[derive(Clone, Copy)]
-struct EmbeddedFile {
-    path: StoredPath,
-    data: *const u8,
-    length: usize,
-}
-
-const EMPTY_EMBEDDED: EmbeddedFile = EmbeddedFile {
-    path: StoredPath::empty(),
-    data: core::ptr::null(),
-    length: 0,
-};
-
-static mut EMBEDDED: [EmbeddedFile; MAX_EMBEDDED] = [EMPTY_EMBEDDED; MAX_EMBEDDED];
-static mut EMBEDDED_COUNT: usize = 0;
 
 pub unsafe fn preload(
     image_handle: *mut core::ffi::c_void,
     boot_services: &mut BootServices,
     console: &UefiConsole,
-) -> Result<&'static [u8], ()> {
-    IMAGE_HANDLE = image_handle;
-    let init = scan_boot_volume(image_handle, boot_services)?;
-    console.print(b"LibraryOS: preloaded boot filesystem into read-only VFS\n");
-    Ok(init)
-}
-
-unsafe fn scan_boot_volume(
-    image_handle: *mut core::ffi::c_void,
-    boot_services: &mut BootServices,
 ) -> Result<&'static [u8], ()> {
     FILE_COUNT = 0;
     TOTAL_BYTES = 0;
@@ -148,64 +116,15 @@ unsafe fn scan_boot_volume(
     let _ = ((*root).close)(root);
     result?;
 
+    console.print(b"LibraryOS: preloaded boot filesystem into read-only VFS\n");
     lookup(b"/LIBOS/INIT").ok_or(())
-}
-
-/// Re-scan the boot volume and replace the in-memory filesystem snapshot.
-///
-/// # Safety
-///
-/// Only valid in live mode before `exit_boot_services`; the previous
-/// snapshot is restored when the rescan fails.
-pub unsafe fn reload() -> bool {
-    let handle = (&raw const IMAGE_HANDLE).read();
-    if handle.is_null() {
-        return false;
-    }
-    let Some(boot_services) = crate::uefi::boot_services() else {
-        return false;
-    };
-    FILE_COUNT_BACKUP = FILE_COUNT;
-    TOTAL_BYTES_BACKUP = TOTAL_BYTES;
-    for index in 0..FILE_COUNT {
-        FILES_BACKUP[index] = FILES[index];
-    }
-    if scan_boot_volume(handle, boot_services).is_err() {
-        FILE_COUNT = FILE_COUNT_BACKUP;
-        TOTAL_BYTES = TOTAL_BYTES_BACKUP;
-        for index in 0..FILE_COUNT_BACKUP {
-            FILES[index] = FILES_BACKUP[index];
-        }
-        return false;
-    }
-    let embedded = &raw const EMBEDDED as *const EmbeddedFile;
-    for index in 0..EMBEDDED_COUNT {
-        let entry = *embedded.add(index);
-        let _ = add_file(entry.path.as_slice(), entry.data, entry.length);
-    }
-    true
 }
 
 pub fn add_embedded(path: &[u8], data: &'static [u8]) {
     if lookup(path).is_some() {
         return;
     }
-    if add_file(path, data.as_ptr(), data.len()).is_err() {
-        return;
-    }
-    let Some(normalized) = normalize(path) else {
-        return;
-    };
-    unsafe {
-        if EMBEDDED_COUNT < MAX_EMBEDDED {
-            EMBEDDED[EMBEDDED_COUNT] = EmbeddedFile {
-                path: normalized,
-                data: data.as_ptr(),
-                length: data.len(),
-            };
-            EMBEDDED_COUNT += 1;
-        }
-    }
+    let _ = add_file(path, data.as_ptr(), data.len());
 }
 
 pub fn lookup(path: &[u8]) -> Option<&'static [u8]> {

@@ -37,6 +37,10 @@ mod console {
         INPUT.with(|input| input.borrow_mut().pop_front())
     }
 
+    pub fn serial_pending() -> bool {
+        INPUT.with(|input| !input.borrow().is_empty())
+    }
+
     #[derive(Clone, Copy)]
     pub struct InstallerLayout {
         pub left: usize,
@@ -174,10 +178,6 @@ mod vfs {
             return Some((output, length));
         }
         Some((output, path.len()))
-    }
-
-    pub unsafe fn reload() -> bool {
-        false
     }
 
     pub fn lookup(path: &[u8]) -> Option<&'static [u8]> {

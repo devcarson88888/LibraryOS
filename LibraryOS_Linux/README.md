@@ -450,7 +450,7 @@ shell 是有狀態的內核元件，不是使用者程序。它維護自己的�
 - 算術：`let`、`(( ... ))`、`$(( ... ))` 與 `for ((...;...;...))`；支援整數常值、指定、遞增遞減、比較、邏輯、位元、移位、三元與逗號運算。
 - 擴張：`$NAME`、`$?`、`$$`、位置參數、`${#NAME}`、`${NAME:-...}`、`${NAME:+...}`、`${array[index]}`、`${array[@]}` 與檔案名稱 glob；單引號與反斜線轉義的字元不會再次擴張，未加引號的展開會依 `IFS` 分欄。
 - Shell 選項：`set -e`、`set -u`、allexport、xtrace、noclobber 與 nullglob 有可觀察行為；`set -o` 可查詢或切換支援的選項。
-- Live UEFI：`install` 開啟磁碟區／磁碟安裝介面；`update [PACKAGE]` 驗證並比較離線更新套件；`upgrade [PACKAGE]` 將較新套件安裝到另一個 EFI 分割區；`wifi [status|scan|connect SSID|disconnect]` 管理 firmware WiFi2；`ssh [USER@]HOST[:PORT]` 以內建 SSH-2.0 用戶端透過 UEFI TCP4 連線；`run-init` 離開 live mode 並在核心模式執行 `/init`；`safe_mode` 進入受限的記憶體安全模式。
+- Live UEFI：`install` 開啟磁碟區／磁碟安裝介面；`update [PACKAGE]` 驗證並比較離線更新套件；`upgrade [PACKAGE]` 將較新套件安裝到另一個 EFI 分割區；`wifi [status|scan|connect SSID|disconnect]` 管理 firmware WiFi2；`ssh [USER@]HOST[:PORT]` 以內建 SSH-2.0 用戶端透過 UEFI TCP4 連線；`run-init` 離開 live mode 並在核心模式執行 `/init`；`safe_mode` 寫入一次性 NVRAM 旗標並重新開機，下次開機進入低記憶體 ASCII 安全模式。
 
 例如：
 
@@ -499,22 +499,26 @@ Bash 風格的程序與語言功能仍有限制：
 
 ## Safe Mode（記憶體安全模式）
 
-懷疑記憶體內容受損時，在 live UEFI shell 輸入 `safe_mode`，會拋棄目前 shell 狀態、重新從開機媒體把檔案系統載入 RAM 快照，並進入受限的 LibraryOS Safe Mode：
+懷疑記憶體內容受損時，在 live UEFI shell 輸入 `safe_mode`，LibraryOS 會在 UEFI NVRAM 寫入一次性開機旗標並立即重新開機（`ResetSystem` 冷重置）。下一次開機偵測到旗標後改走最低記憶體、純 ASCII 的救援路徑：
 
 ```text
 LibraryOS / > safe_mode
-LibraryOS: preloaded boot filesystem into ram(safe)
-LibraryOS: Just shell, not kernel!
+LibraryOS: rebooting into Safe Mode (low memory, ASCII shell only)
+
+（機器重新開機後）
+LibraryOS: safe boot flag found and cleared
+LibraryOS: low-memory ASCII shell only; no framebuffer, VFS or drivers
 
 LibraryOS Safe Mode, Welcome!
+Type 'help' for built-in commands; reboot to return to normal boot.
 
 LibraryOS > 
 ```
 
-- 重新掃描 ESP 成為新的記憶體快照（`ram(safe)`）；重新載入失敗時保留原有 VFS 並明確提示。
-- 不執行 init、不呼叫 `ExitBootServices`，所以 `run-init`、`install`、`update`、`upgrade` 在此模式停用，避免以可能受損的記憶體狀態切換核心或寫入磁碟。
-- shell 變數、alias、歷史與工作目錄全部重置；唯讀 VFS 工具、`dhcp`、`ssh` 仍可使用，提示字元改為 `LibraryOS >`。
-- 再次輸入 `safe_mode` 可重新載入快照；離開安全模式需重新開機。
+- 開機旗標存放在 UEFI NVRAM 變數（`LibraryOS-SafeMode`），讀取後立即刪除，只生效一次；正常開機完全不受影響。
+- 安全模式不定位 framebuffer、不載入開機檔案系統（VFS）、不初始化 installer／WiFi／網路，輸出只走 UEFI console 與 COM1，把記憶體用量降到最低。
+- 不執行 init、不呼叫 `ExitBootServices`；`run-init`、`install`、`update`、`upgrade`、`wifi`、`dhcp`、`ssh` 在此模式停用，避免以可能受損的記憶體狀態切換核心、寫入磁碟或驅動網路。
+- 提示字元為 `LibraryOS >`；`exit` 停止 CPU。離開安全模式只需再次重新開機（旗標已清除，會回到一般 live 開機）。
 
 ## 目前限制
 

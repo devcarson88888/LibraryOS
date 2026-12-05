@@ -39,7 +39,6 @@ type UefiInput = Option<core::ptr::NonNull<uefi::SimpleTextInputProtocol>>;
 pub enum ShellExit {
     Halt,
     StartKernel,
-    RestartSafeMode,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -60,6 +59,10 @@ impl SerialInput {
             escape: SerialEscape::None,
             idle: 0,
         }
+    }
+
+    fn is_escape_pending(&self) -> bool {
+        self.escape != SerialEscape::None
     }
 
     fn poll(&mut self) -> Option<keyboard::KeyEvent> {
@@ -127,7 +130,7 @@ impl SerialInput {
 
 pub fn run() -> ! {
     match run_shell(false, None, false) {
-        ShellExit::Halt | ShellExit::RestartSafeMode => x86_64::halt_forever(),
+        ShellExit::Halt => x86_64::halt_forever(),
         ShellExit::StartKernel => {
             console::write(b"shell: run-init is only available in the live UEFI shell\r\n");
             x86_64::halt_forever();
@@ -136,29 +139,12 @@ pub fn run() -> ! {
 }
 
 pub fn run_live(con_in: *mut uefi::SimpleTextInputProtocol) -> ShellExit {
-    let input = core::ptr::NonNull::new(con_in);
-    let mut safe_mode = false;
-    loop {
-        match run_shell(true, input, safe_mode) {
-            ShellExit::RestartSafeMode => {
-                enter_safe_mode();
-                safe_mode = true;
-            }
-            exit => return exit,
-        }
-    }
+    run_shell(true, core::ptr::NonNull::new(con_in), false)
 }
 
-fn enter_safe_mode() {
-    if unsafe { vfs::reload() } {
-        console::write(b"LibraryOS: preloaded boot filesystem into ram(safe)\r\n");
-    } else {
-        console::write(
-            b"LibraryOS: could not reload the boot filesystem; keeping the current in-memory copy\r\n",
-        );
-    }
-    console::write(b"LibraryOS: Just shell, not kernel!\r\n");
-    console::write(b"\r\nLibraryOS Safe Mode, Welcome!\r\n\r\n");
+/// Minimal safe-mode shell: no VFS, networking or kernel transitions.
+pub fn run_safe(con_in: *mut uefi::SimpleTextInputProtocol) -> ShellExit {
+    run_shell(true, core::ptr::NonNull::new(con_in), true)
 }
 
 fn run_shell(live: bool, uefi_input: UefiInput, safe_mode: bool) -> ShellExit {
@@ -168,6 +154,7 @@ fn run_shell(live: bool, uefi_input: UefiInput, safe_mode: bool) -> ShellExit {
     shell.safe_mode = safe_mode;
     let mut keyboard_input = keyboard::Keyboard::new();
     let mut serial_input = SerialInput::new();
+    let mut serial_latched = false;
     if uefi_input.is_none() {
         keyboard_input.init();
     }
@@ -181,12 +168,34 @@ fn run_shell(live: bool, uefi_input: UefiInput, safe_mode: bool) -> ShellExit {
     print_prompt(&mut shell);
 
     loop {
+        // COM1 may be served by the firmware terminal driver (input then
+        // arrives via ConIn) or not (VMware); prefer ConIn and only take a
+        // serial byte once the firmware declines to claim it, so one byte is
+        // never consumed twice.
         let event = if let Some(input) = uefi_input {
-            keyboard_input.poll_event_uefi(input.as_ptr())
+            match keyboard_input.poll_event_uefi(input.as_ptr()) {
+                Some(event) => Some(event),
+                None if serial_input.is_escape_pending() => serial_input.poll(),
+                None if serial_latched && console::serial_pending() => serial_input.poll(),
+                None if console::serial_pending() => {
+                    let claimed = wait_for_conin(input.as_ptr(), CONIN_SETTLE_MILLIS);
+                    let event = if claimed {
+                        keyboard_input.poll_event_uefi(input.as_ptr())
+                    } else {
+                        None
+                    };
+                    if let Some(event) = event {
+                        Some(event)
+                    } else {
+                        serial_latched = true;
+                        serial_input.poll()
+                    }
+                }
+                None => None,
+            }
         } else {
-            keyboard_input.poll_event()
-        }
-        .or_else(|| serial_input.poll());
+            keyboard_input.poll_event().or_else(|| serial_input.poll())
+        };
         let Some(event) = event else {
             unsafe { x86_64::pause() };
             continue;
@@ -208,9 +217,7 @@ fn run_shell(live: bool, uefi_input: UefiInput, safe_mode: bool) -> ShellExit {
             InputAction::Execute => {
                 console::write(b"\r\n");
                 if !shell.execute_current() {
-                    return if shell.restart_safe_mode {
-                        ShellExit::RestartSafeMode
-                    } else if shell.start_kernel {
+                    return if shell.start_kernel {
                         ShellExit::StartKernel
                     } else {
                         ShellExit::Halt
@@ -230,6 +237,20 @@ fn run_shell(live: bool, uefi_input: UefiInput, safe_mode: bool) -> ShellExit {
             }
         }
     }
+}
+
+const CONIN_SETTLE_MILLIS: usize = 50;
+
+fn wait_for_conin(con_in: *mut uefi::SimpleTextInputProtocol, millis: usize) -> bool {
+    for _ in 0..millis {
+        if unsafe { uefi::conin_event_ready(con_in) } {
+            return true;
+        }
+        if !uefi::stall(1000) {
+            return false;
+        }
+    }
+    unsafe { uefi::conin_event_ready(con_in) }
 }
 
 fn print_prompt(shell: &mut Shell) {
@@ -496,7 +517,6 @@ struct Shell {
     start_kernel: bool,
     live: bool,
     safe_mode: bool,
-    restart_safe_mode: bool,
     uefi_input: UefiInput,
 }
 
@@ -569,7 +589,6 @@ impl Shell {
             start_kernel: false,
             live: false,
             safe_mode: false,
-            restart_safe_mode: false,
             uefi_input: None,
         };
         shell.current_directory[0] = b'/';
@@ -2196,6 +2215,11 @@ impl Shell {
                 }
             }
             b"wifi" => {
+                if self.safe_mode {
+                    console::write(b"wifi: disabled in LibraryOS Safe Mode\r\n");
+                    self.last_status = 1;
+                    return true;
+                }
                 let tokens = tokenize(arguments);
                 self.last_status = match (tokens.word(0), tokens.count) {
                     (None, 0) => wifi::status(),
@@ -2227,7 +2251,10 @@ impl Shell {
             }
             b"dhcp" => {
                 let argument = trim_spaces(arguments);
-                if argument == b"--help" || argument == b"help" {
+                if self.safe_mode {
+                    console::write(b"dhcp: disabled in LibraryOS Safe Mode\r\n");
+                    self.last_status = 1;
+                } else if argument == b"--help" || argument == b"help" {
                     console::write(b"dhcp: acquire an IPv4 lease with UEFI DHCP4 in live mode\r\n");
                     self.last_status = 0;
                 } else if !argument.is_empty() {
@@ -2239,7 +2266,10 @@ impl Shell {
             }
             b"ssh" => {
                 let argument = trim_spaces(arguments);
-                if argument == b"--help" || argument == b"help" {
+                if self.safe_mode {
+                    console::write(b"ssh: disabled in LibraryOS Safe Mode\r\n");
+                    self.last_status = 1;
+                } else if argument == b"--help" || argument == b"help" {
                     console::write(b"ssh: connect to a host with SSH-2.0\r\n");
                     console::write(b"usage: ssh [user@]host[:port]\r\n");
                     self.last_status = 0;
@@ -2265,7 +2295,7 @@ impl Shell {
                 let argument = trim_spaces(arguments);
                 if argument == b"--help" {
                     console::write(
-                        b"safe_mode: enter LibraryOS Safe Mode (shell only, no kernel)\r\n",
+                        b"safe_mode: reboot into low-memory ASCII Safe Mode (shell only, no kernel)\r\n",
                     );
                     self.last_status = 0;
                 } else if !argument.is_empty() {
@@ -2274,10 +2304,23 @@ impl Shell {
                 } else if !self.live {
                     console::write(b"safe_mode: only available in the live UEFI shell\r\n");
                     self.last_status = 1;
-                } else {
+                } else if self.safe_mode {
+                    console::write(b"safe_mode: already in Safe Mode; reboot to leave\r\n");
                     self.last_status = 0;
-                    self.restart_safe_mode = true;
-                    return false;
+                } else {
+                    console::write(
+                        b"LibraryOS: rebooting into Safe Mode (low memory, ASCII shell only)\r\n",
+                    );
+                    match unsafe { uefi::reboot_into_safe_mode() } {
+                        Ok(()) => {
+                            self.last_status = 0;
+                            return false;
+                        }
+                        Err(()) => {
+                            console::write(b"safe_mode: cannot write the boot flag to NVRAM\r\n");
+                            self.last_status = 1;
+                        }
+                    }
                 }
             }
             b"jobs" | b"fg" | b"bg" | b"wait" | b"disown" | b"suspend" | b"coproc" => {
@@ -4621,7 +4664,7 @@ fn help_topic(name: &[u8]) -> Option<&'static [u8]> {
         b"ssh" => b"ssh [user@]host[:port]: connect with SSH-2.0 in live mode\r\n".as_slice(),
         b"run-init" => b"run-init: leave live mode and execute /init in kernel mode\r\n".as_slice(),
         b"safe_mode" => {
-            b"safe_mode: enter LibraryOS Safe Mode (shell only, no kernel)\r\n".as_slice()
+            b"safe_mode: reboot into low-memory ASCII Safe Mode (shell only, no kernel)\r\n".as_slice()
         }
         b"jobs" | b"fg" | b"bg" | b"wait" | b"disown" | b"suspend" | b"coproc" => {
             b"No jobs are available in the single-process kernel.\r\n".as_slice()
@@ -7781,9 +7824,21 @@ mod tests {
         assert!(shell.execute_line(b"upgrade"));
         assert_eq!(shell.last_status, 1);
         console::take_output();
+        shell.safe_mode = true;
+        assert!(shell.execute_line(b"safe_mode"));
+        assert_eq!(shell.last_status, 0);
+        assert_eq!(
+            console::take_output(),
+            b"safe_mode: already in Safe Mode; reboot to leave\r\n"
+        );
         shell.safe_mode = false;
-        assert!(!shell.execute_line(b"safe_mode"));
-        assert!(shell.restart_safe_mode);
+        assert!(shell.execute_line(b"safe_mode"));
+        assert_eq!(shell.last_status, 1);
+        assert_eq!(
+            console::take_output(),
+            b"LibraryOS: rebooting into Safe Mode (low memory, ASCII shell only)\r\n\
+safe_mode: cannot write the boot flag to NVRAM\r\n"
+        );
         assert!(is_builtin(b"safe_mode"));
     }
 

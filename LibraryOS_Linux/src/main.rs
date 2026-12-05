@@ -60,6 +60,7 @@ pub unsafe extern "win64" fn efi_main(
     let system_table = &mut *system_table;
     let boot_services = &mut *system_table.boot_services;
     unsafe { uefi::remember_boot_services(system_table.boot_services) };
+    unsafe { uefi::remember_runtime_services(system_table.runtime_services.cast()) };
     let uefi_console = console::UefiConsole::new(system_table.con_out);
     console::serial_init();
     console::install_uefi_output(system_table.con_out);
@@ -73,6 +74,18 @@ pub unsafe extern "win64" fn efi_main(
 
     uefi_console.print(b"LibraryOS: from-scratch x86_64 UEFI kernel\n");
     uefi_console.print(b"LibraryOS: not Linux; Linux x86_64 ABI compatibility layer\n");
+
+    if unsafe { uefi::take_safe_mode_flag() } {
+        uefi_console.print(b"LibraryOS: safe boot flag found and cleared\n");
+        uefi_console
+            .print(b"LibraryOS: low-memory ASCII shell only; no framebuffer, VFS or drivers\n");
+        uefi_console.print(b"\nLibraryOS Safe Mode, Welcome!\n");
+        uefi_console
+            .print(b"Type 'help' for built-in commands; reboot to return to normal boot.\n\n");
+        let _ = shell::run_safe(system_table.con_in);
+        console::clear_uefi_output();
+        x86_64::halt_forever();
+    }
 
     let framebuffer = console::locate_framebuffer(boot_services);
     let init = match unsafe { vfs::preload(image_handle, boot_services, &uefi_console) } {

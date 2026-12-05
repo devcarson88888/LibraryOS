@@ -266,6 +266,111 @@ pub unsafe fn boot_services() -> Option<&'static mut BootServices> {
     (&raw const BOOT_SERVICES_POINTER).read().as_mut()
 }
 
+/// True when the firmware reports queued keyboard or terminal input on ConIn.
+///
+/// # Safety
+///
+/// `con_in` must be the firmware-provided SimpleTextInputProtocol.
+pub unsafe fn conin_event_ready(con_in: *mut SimpleTextInputProtocol) -> bool {
+    if con_in.is_null() {
+        return false;
+    }
+    let event = (*con_in).wait_for_key as *mut c_void;
+    if event.is_null() {
+        return false;
+    }
+    let Some(boot_services) = boot_services() else {
+        return false;
+    };
+    (boot_services.check_event())(event) == EFI_SUCCESS
+}
+
+static mut RUNTIME_SERVICES_POINTER: *mut RuntimeServices = core::ptr::null_mut();
+
+/// # Safety
+///
+/// `runtime_services` must be the firmware-provided table; it also stays valid
+/// after `exit_boot_services`.
+pub unsafe fn remember_runtime_services(runtime_services: *mut RuntimeServices) {
+    RUNTIME_SERVICES_POINTER = runtime_services;
+}
+
+unsafe fn runtime_services() -> Option<&'static mut RuntimeServices> {
+    (&raw const RUNTIME_SERVICES_POINTER).read().as_mut()
+}
+
+/// Vendor GUID for the LibraryOS one-shot boot flags.
+pub const LIBRARYOS_VARIABLE_GUID: Guid = Guid {
+    data1: 0x5b7f_a3c2,
+    data2: 0x9d4e,
+    data3: 0x4f6a,
+    data4: [0xb2, 0x31, 0xaa, 0x70, 0xcd, 0x48, 0x77, 0x19],
+};
+
+const SAFE_MODE_VARIABLE: [u16; 19] = [
+    0x004c, 0x0069, 0x0062, 0x0072, 0x0061, 0x0072, 0x0079, 0x004f, 0x0053, 0x002d, 0x0053, 0x0061,
+    0x0066, 0x0065, 0x004d, 0x006f, 0x0064, 0x0065, 0x0000,
+];
+
+const VARIABLE_ATTRIBUTES_NON_VOLATILE: u32 = 0x1 | 0x2 | 0x4;
+const RESET_COLD: u32 = 0;
+
+/// Arm the one-shot Safe Mode flag in NVRAM, then reset the machine.
+///
+/// # Safety
+///
+/// Must be called while boot services are still active.
+pub unsafe fn reboot_into_safe_mode() -> Result<(), ()> {
+    let Some(runtime) = runtime_services() else {
+        return Err(());
+    };
+    let value = 1u8;
+    let status = (runtime.set_variable())(
+        SAFE_MODE_VARIABLE.as_ptr(),
+        &LIBRARYOS_VARIABLE_GUID,
+        VARIABLE_ATTRIBUTES_NON_VOLATILE,
+        1,
+        &value as *const u8 as *const c_void,
+    );
+    if status != EFI_SUCCESS {
+        return Err(());
+    }
+    (runtime.reset_system())(RESET_COLD, EFI_SUCCESS, 0, core::ptr::null_mut());
+    Ok(())
+}
+
+/// Consume the one-shot Safe Mode flag; it is deleted when present.
+///
+/// # Safety
+///
+/// Must be called while boot services are still active.
+pub unsafe fn take_safe_mode_flag() -> bool {
+    let Some(runtime) = runtime_services() else {
+        return false;
+    };
+    let mut attributes = 0u32;
+    let mut size = 1usize;
+    let mut value = 0u8;
+    let status = (runtime.get_variable())(
+        SAFE_MODE_VARIABLE.as_ptr(),
+        &LIBRARYOS_VARIABLE_GUID,
+        &mut attributes,
+        &mut size,
+        &mut value as *mut u8 as *mut c_void,
+    );
+    if status != EFI_SUCCESS || size != 1 || value == 0 {
+        return false;
+    }
+    let _ = (runtime.set_variable())(
+        SAFE_MODE_VARIABLE.as_ptr(),
+        &LIBRARYOS_VARIABLE_GUID,
+        0,
+        0,
+        core::ptr::null(),
+    );
+    true
+}
+
 #[repr(C)]
 pub struct SystemTable {
     pub header: TableHeader,
@@ -282,6 +387,39 @@ pub struct SystemTable {
     pub boot_services: *mut BootServices,
     pub number_of_table_entries: usize,
     pub configuration_table: *mut c_void,
+}
+
+#[repr(C)]
+pub struct RuntimeServices {
+    header: TableHeader,
+    functions: [usize; 14],
+}
+
+impl RuntimeServices {
+    pub unsafe fn get_variable(
+        &mut self,
+    ) -> unsafe extern "win64" fn(
+        *const u16,
+        *const Guid,
+        *mut u32,
+        *mut usize,
+        *mut c_void,
+    ) -> EfiStatus {
+        mem::transmute(self.functions[6])
+    }
+
+    pub unsafe fn set_variable(
+        &mut self,
+    ) -> unsafe extern "win64" fn(*const u16, *const Guid, u32, usize, *const c_void) -> EfiStatus
+    {
+        mem::transmute(self.functions[8])
+    }
+
+    pub unsafe fn reset_system(
+        &mut self,
+    ) -> unsafe extern "win64" fn(u32, EfiStatus, usize, *mut c_void) {
+        mem::transmute(self.functions[10])
+    }
 }
 
 #[repr(C)]
