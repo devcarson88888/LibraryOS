@@ -1,5 +1,6 @@
 use crate::{
-    arch::x86_64, console, installer, keyboard, memory, rtc, uefi, upgrade, version, vfs, wifi,
+    arch::x86_64, console, installer, keyboard, memory, net, rtc, ssh, uefi, upgrade, version, vfs,
+    wifi,
 };
 
 #[path = "shell/arithmetic.rs"]
@@ -2175,6 +2176,28 @@ impl Shell {
                         2
                     }
                 };
+            }
+            b"dhcp" => {
+                let argument = trim_spaces(arguments);
+                if argument == b"--help" || argument == b"help" {
+                    console::write(b"dhcp: acquire an IPv4 lease with UEFI DHCP4 in live mode\r\n");
+                    self.last_status = 0;
+                } else if !argument.is_empty() {
+                    console::write(b"dhcp: usage: dhcp [--help]\r\n");
+                    self.last_status = 2;
+                } else {
+                    self.last_status = net::dhcp_command();
+                }
+            }
+            b"ssh" => {
+                let argument = trim_spaces(arguments);
+                if argument == b"--help" || argument == b"help" {
+                    console::write(b"ssh: connect to a host with SSH-2.0\r\n");
+                    console::write(b"usage: ssh [user@]host[:port]\r\n");
+                    self.last_status = 0;
+                } else {
+                    self.last_status = ssh::ssh_command(argument, self.uefi_input);
+                }
             }
             b"run-init" => {
                 if !trim_spaces(arguments).is_empty() {
@@ -4391,7 +4414,7 @@ fn print_help() {
   mapfile / readarray / trap / shopt\r\n\
   complete / compgen / compopt / bind\r\n\
   umask / ulimit / times / time / hash\r\n\
-  install / update / upgrade / wifi / run-init / exit / logout\r\n\
+  install / update / upgrade / wifi / dhcp / ssh / run-init / exit / logout\r\n\
   jobs / fg / bg / wait / disown / suspend / coproc / kill / exec\r\n\
   mkdir / rmdir / rm / touch / cp / mv / ln / chmod / chown / dd / tee\r\n\
   hostname / id / groups / which / seq / basename / dirname\r\n\
@@ -4524,6 +4547,8 @@ fn help_topic(name: &[u8]) -> Option<&'static [u8]> {
         b"update" => b"update [PACKAGE]: check current and available versions without writing\r\n".as_slice(),
         b"upgrade" => b"upgrade [PACKAGE]: install a newer verified package to a separate EFI partition\r\n".as_slice(),
         b"wifi" => b"wifi [status|scan|connect SSID|disconnect]: manage firmware WiFi2 in live mode\r\n".as_slice(),
+        b"dhcp" => b"dhcp: acquire an IPv4 lease with UEFI DHCP4 in live mode\r\n".as_slice(),
+        b"ssh" => b"ssh [user@]host[:port]: connect with SSH-2.0 in live mode\r\n".as_slice(),
         b"run-init" => b"run-init: leave live mode and execute /init in kernel mode\r\n".as_slice(),
         b"jobs" | b"fg" | b"bg" | b"wait" | b"disown" | b"suspend" | b"coproc" => {
             b"No jobs are available in the single-process kernel.\r\n".as_slice()
@@ -6958,6 +6983,8 @@ const BUILTIN_NAMES: &[&[u8]] = &[
     b"update",
     b"upgrade",
     b"wifi",
+    b"dhcp",
+    b"ssh",
     b"run-init",
     b"jobs",
     b"fg",
@@ -7668,9 +7695,47 @@ mod tests {
         assert_eq!(shell.last_status, 0);
         assert!(shell.execute_line(b"wifi status"));
         assert_eq!(shell.last_status, 0);
+        assert!(shell.execute_line(b"dhcp --help"));
+        assert_eq!(shell.last_status, 0);
+        assert!(shell.execute_line(b"dhcp extra"));
+        assert_eq!(shell.last_status, 2);
+        console::take_output();
+        assert!(shell.execute_line(b"dhcp"));
+        assert_eq!(shell.last_status, 0);
+        assert_eq!(
+            console::take_output(),
+            b"dhcp: lease acquired\r\n\
+             dhcp: client address: 10.0.2.15\r\n\
+             dhcp: subnet mask:     255.255.255.0\r\n\
+             dhcp: router:          10.0.2.2\r\n\
+             dhcp: dns server:      10.0.2.3\r\n"
+        );
         assert!(is_builtin(b"update"));
         assert!(is_builtin(b"upgrade"));
         assert!(is_builtin(b"wifi"));
+        assert!(is_builtin(b"dhcp"));
+        assert!(is_builtin(b"ssh"));
+    }
+
+    #[test]
+    fn ssh_builtin_reports_usage_and_forwards_targets() {
+        console::take_output();
+        let mut shell = Shell::new();
+        assert!(shell.execute_line(b"ssh --help"));
+        assert_eq!(shell.last_status, 0);
+        assert_eq!(
+            console::take_output(),
+            b"ssh: connect to a host with SSH-2.0\r\nusage: ssh [user@]host[:port]\r\n"
+        );
+        assert!(shell.execute_line(b"ssh"));
+        assert_eq!(shell.last_status, 2);
+        console::take_output();
+        assert!(shell.execute_line(b"ssh user@example.test"));
+        assert_eq!(shell.last_status, 1);
+        assert_eq!(
+            console::take_output(),
+            b"ssh: resolving user@example.test\r\n"
+        );
     }
 
     #[test]

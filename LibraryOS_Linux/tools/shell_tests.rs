@@ -317,6 +317,33 @@ mod wifi {
     }
 }
 
+mod net {
+    pub fn dhcp_command() -> i64 {
+        crate::console::write(b"dhcp: lease acquired\r\n");
+        crate::console::write(b"dhcp: client address: 10.0.2.15\r\n");
+        crate::console::write(b"dhcp: subnet mask:     255.255.255.0\r\n");
+        crate::console::write(b"dhcp: router:          10.0.2.2\r\n");
+        crate::console::write(b"dhcp: dns server:      10.0.2.3\r\n");
+        0
+    }
+}
+
+mod ssh {
+    pub fn ssh_command(
+        arguments: &[u8],
+        _uefi_input: Option<core::ptr::NonNull<crate::uefi::SimpleTextInputProtocol>>,
+    ) -> i64 {
+        if arguments.is_empty() {
+            crate::console::write(b"ssh: usage: ssh [user@]host[:port]\r\n");
+            return 2;
+        }
+        crate::console::write(b"ssh: resolving ");
+        crate::console::write(arguments);
+        crate::console::write(b"\r\n");
+        1
+    }
+}
+
 #[path = "../src/uefi.rs"]
 mod uefi;
 

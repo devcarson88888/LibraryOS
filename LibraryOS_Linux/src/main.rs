@@ -8,15 +8,18 @@ use core::panic::PanicInfo;
 
 mod arch;
 mod console;
+mod crypto;
 mod elf;
 mod font;
 mod installer;
 mod keyboard;
 mod memory;
+mod net;
 mod rtc;
 mod scheduler;
 mod sha256;
 mod shell;
+mod ssh;
 mod syscall;
 mod uefi;
 mod upgrade;
@@ -97,6 +100,8 @@ pub unsafe extern "win64" fn efi_main(
     installer::init(image_handle, boot_services);
     unsafe { wifi::init(boot_services) };
     boot_log(framebuffer.is_some());
+    unsafe { net::connect_all(boot_services) };
+    unsafe { net::probe_report(boot_services) };
     loop {
         if shell::run_live(system_table.con_in) == shell::ShellExit::Halt {
             x86_64::halt_forever();
@@ -107,6 +112,7 @@ pub unsafe extern "win64" fn efi_main(
         console::write(b"LibraryOS: WiFi firmware is still busy; returning to the live shell\r\n");
     }
     installer::deinit();
+    net::deinit();
     console::clear_uefi_output();
 
     let (memory_map, memory_map_size, memory_map_key, descriptor_size) =

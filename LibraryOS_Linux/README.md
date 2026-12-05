@@ -91,6 +91,9 @@ LibraryOS/
     │   ├── sha256.rs         # 無配置 SHA-256 更新套件檢查
     │   ├── upgrade.rs        # 離線更新套件解析與版本比較
     │   ├── wifi.rs           # live UEFI WiFi2 掃描／連線／中斷
+    │   ├── net.rs            # live UEFI DHCP4／DNS4／TCP4 網路連線
+    │   ├── ssh.rs            # OpenSSH 風格 SSH-2.0 用戶端（live UEFI）
+    │   ├── crypto.rs         # 無配置 Curve25519／Ed25519／ChaCha20-Poly1305／SHA-512
     │   ├── installer.rs      # live UEFI Block I/O 磁碟區／磁碟安裝器
     │   ├── shell.rs          # live / 核心互動 shell、AST 執行與內建命令
     │   ├── shell/parse.rs    # Bash 風格 tokenizer、多行 parser 與 AST
@@ -272,6 +275,30 @@ LibraryOS / > wifi disconnect
 
 核心模式沒有 PCIe WiFi 驅動、802.11、WPA 或 TCP/IP 堆疊；Realtek 8822CE／rtw88 等硬體不能在核心模式直接使用。
 
+## SSH（live UEFI）
+
+`ssh` 是內建的 OpenSSH 風格用戶端，只在 `ExitBootServices` 前的 live shell 可用；它直接使用 UEFI `EFI_DHCP4_PROTOCOL`、`EFI_DNS4_PROTOCOL` 與 `EFI_TCP4_PROTOCOL`，不依賴核心網路堆疊：
+
+```text
+LibraryOS / > ssh ssh.github.com
+ssh: resolving ssh.github.com
+ssh: connecting to 20.205.243.160:22
+ssh: exchanging keys
+ssh: host key fingerprint: SHA256:+DiY3wvvV6TuJJhbpZisF/zLDA0zPMSvHdkr4UvCOqU
+ssh: accept host key for ssh.github.com:22? (y/n) y
+ssh: login: git
+ssh: password for git:
+```
+
+語法為 `ssh [USER@]HOST[:PORT]`，預設連線埠 22。必要時會先取得 DHCP 租約，並以 firmware 的 IP4 設定寫入手動位址、預設閘道與 DNS 伺服器，因此可連到同網段以外的伺服器。
+
+- 金鑰交換使用 `curve25519-sha256`，主機金鑰使用 `ssh-ed25519`；加密為 `chacha20-poly1305@openssh.com`。
+- 第一次連線會顯示 OpenSSH 格式的 SHA-256 指紋並要求 `y/n` 確認（TOFU），確認後才送出 NEWKEYS。
+- 認證方式只有 `password`，最多嘗試 3 次；不支援公鑰、agent 或 keyboard-interactive。
+- 認證成功後要求 `xterm` pty（80×24）與 shell，直接轉送鍵盤輸入與畫面輸出；輸入 `~.` 可強制結束連線。
+- 伺服器若只允許公鑰認證（例如 GitHub 的 `git` 使用者），密碼認證會如預期顯示 `ssh: authentication failed`。
+- 目前不會儲存主機金鑰（沒有 known_hosts），每次連線都會重新詢問；核心模式沒有 TCP/IP 或 SSH 堆疊。
+
 ## 主機端寫入安裝映像
 
 如果要在主機端產生安裝媒體或直接寫入實體磁碟，仍可使用：
@@ -407,7 +434,7 @@ shell 是有狀態的內核元件，不是使用者程序。它維護自己的�
 - 算術：`let`、`(( ... ))`、`$(( ... ))` 與 `for ((...;...;...))`；支援整數常值、指定、遞增遞減、比較、邏輯、位元、移位、三元與逗號運算。
 - 擴張：`$NAME`、`$?`、`$$`、位置參數、`${#NAME}`、`${NAME:-...}`、`${NAME:+...}`、`${array[index]}`、`${array[@]}` 與檔案名稱 glob；單引號與反斜線轉義的字元不會再次擴張，未加引號的展開會依 `IFS` 分欄。
 - Shell 選項：`set -e`、`set -u`、allexport、xtrace、noclobber 與 nullglob 有可觀察行為；`set -o` 可查詢或切換支援的選項。
-- Live UEFI：`install` 開啟磁碟區／磁碟安裝介面；`update [PACKAGE]` 驗證並比較離線更新套件；`upgrade [PACKAGE]` 將較新套件安裝到另一個 EFI 分割區；`wifi [status|scan|connect SSID|disconnect]` 管理 firmware WiFi2；`run-init` 離開 live mode 並在核心模式執行 `/init`。
+- Live UEFI：`install` 開啟磁碟區／磁碟安裝介面；`update [PACKAGE]` 驗證並比較離線更新套件；`upgrade [PACKAGE]` 將較新套件安裝到另一個 EFI 分割區；`wifi [status|scan|connect SSID|disconnect]` 管理 firmware WiFi2；`ssh [USER@]HOST[:PORT]` 以內建 SSH-2.0 用戶端透過 UEFI TCP4 連線；`run-init` 離開 live mode 並在核心模式執行 `/init`。
 
 例如：
 

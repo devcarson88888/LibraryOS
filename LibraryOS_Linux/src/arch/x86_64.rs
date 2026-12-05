@@ -693,3 +693,13 @@ pub unsafe fn inb(port: u16) -> u8 {
 pub unsafe fn pause() {
     asm!("pause", options(nomem, nostack));
 }
+
+/// Processor timestamp counter; used as a timing entropy source.
+pub fn cycle_counter() -> u64 {
+    let low: u32;
+    let high: u32;
+    unsafe {
+        asm!("rdtsc", out("eax") low, out("edx") high, options(nomem, nostack));
+    }
+    ((high as u64) << 32) | low as u64
+}

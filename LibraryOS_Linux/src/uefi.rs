@@ -76,12 +76,13 @@ pub const WIRELESS_MAC_CONNECTION_II_PROTOCOL_GUID: Guid = Guid {
 };
 
 pub const EVT_NOTIFY_SIGNAL: u32 = 0x0000_0200;
+pub const EVT_TIMER: u32 = 0x8000_0000;
 pub const TPL_CALLBACK: usize = 8;
 pub const TIMER_RELATIVE: u32 = 2;
 pub const EFI_NOT_FOUND: EfiStatus = EFI_ERROR | 14;
 pub const EFI_DEVICE_ERROR: EfiStatus = EFI_ERROR | 7;
-pub const EFI_TIMEOUT: EfiStatus = EFI_ERROR | 2;
-pub const EFI_NOT_READY: EfiStatus = EFI_ERROR | 9;
+pub const EFI_TIMEOUT: EfiStatus = EFI_ERROR | 18;
+pub const EFI_NOT_READY: EfiStatus = EFI_ERROR | 6;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -219,6 +220,13 @@ impl BootServices {
     pub unsafe fn stall(&mut self) -> unsafe extern "win64" fn(usize) -> EfiStatus {
         mem::transmute(self.functions[28])
     }
+
+    pub unsafe fn connect_controller(
+        &mut self,
+    ) -> unsafe extern "win64" fn(*mut c_void, *mut *mut c_void, *mut c_void, bool) -> EfiStatus
+    {
+        mem::transmute(self.functions[30])
+    }
 }
 
 static mut BOOT_SERVICES_POINTER: *mut BootServices = core::ptr::null_mut();
@@ -247,6 +255,15 @@ pub fn stall(microseconds: u64) -> bool {
         remaining -= chunk;
     }
     true
+}
+
+/// Shared access to the remembered boot-services table while in live mode.
+///
+/// # Safety
+///
+/// Only valid between `efi_main` and `exit_boot_services`.
+pub unsafe fn boot_services() -> Option<&'static mut BootServices> {
+    (&raw const BOOT_SERVICES_POINTER).read().as_mut()
 }
 
 #[repr(C)]
